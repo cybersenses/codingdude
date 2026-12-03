@@ -229,3 +229,95 @@ def test_boot_skips_when_index_fresh(tmp_path):
     status = boot_codegraph(tmp_path, runner=_runner(), cli_path="/fake")
     assert status == {"status": "skipped", "reason": None}
 
+
+# --- ancestor index resolution (#459) ----------------------------------------
+#
+# codegraph resolves a project by walking UP to the nearest `.codegraph`, so a
+# workdir under an indexed parent is served by the PARENT's index. Reading only
+# `workdir/.codegraph` made boot see "no index": it initialised a duplicate
+# nested one and never refreshed the index actually in use.
+
+def _ancestor_fixture(tmp_path):
+    """A parent holding the index and a child holding the source."""
+    import os
+    import time
+
+    parent = tmp_path / "mono"
+    child = parent / "app"
+    child.mkdir(parents=True)
+    (parent / ".codegraph").mkdir()
+    idx = parent / ".codegraph" / "codegraph.db"  # a project index, not global state
+    idx.write_bytes(b"x")
+    src = child / "app.py"
+    src.write_text("x = 1", encoding="utf-8")
+    return parent, child, idx, src, os, time
+
+
+def test_boot_honours_an_ancestor_index(tmp_path):
+    parent, child, idx, src, os, time = _ancestor_fixture(tmp_path)
+    now = time.time()
+    os.utime(src, (now - 100, now - 100))
+    os.utime(idx, (now, now))  # index newer than every source
+    calls = []
+    status = boot_codegraph(
+        child, runner=lambda cmd, cwd, timeout=None: calls.append(cmd),
+        cli_path="/fake",
+    )
+    assert status == {"status": "skipped", "reason": None}
+    assert calls == []  # no duplicate `init` in the child
+
+
+def test_boot_syncs_the_ancestor_index_not_the_workdir(tmp_path):
+    parent, child, idx, src, os, time = _ancestor_fixture(tmp_path)
+    now = time.time()
+    os.utime(idx, (now - 100, now - 100))
+    os.utime(src, (now, now))  # source newer than the index that serves it
+    calls = []
+
+    def runner(cmd, cwd, timeout=None):
+        calls.append((cmd, cwd))
+        return SimpleNamespace(returncode=0, stdout="synced")
+
+    status = boot_codegraph(child, runner=runner, cli_path="/fake")
+    assert status["status"] == "ok"
+    assert "stale" in status["reason"]
+    assert calls, "expected a refresh"
+    assert "sync" in calls[0][0]
+    assert calls[0][0][-1] == str(parent)  # targeted at the real index root
+    assert calls[0][1] == parent
+
+
+def test_refresh_targets_the_ancestor_index(tmp_path):
+    from codingdude.codegraph_boot import refresh_codegraph_index
+
+    parent, child, idx, src, os, time = _ancestor_fixture(tmp_path)
+    calls = []
+
+    def runner(cmd, cwd, timeout=None):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="synced")
+
+    assert refresh_codegraph_index(child, runner=runner, cli_path="/fake") == "synced"
+    assert calls[0][-1] == str(parent)
+
+
+def test_global_state_is_not_a_project_index(tmp_path):
+    """`~/.codegraph` is the CLI's global state (daemons/, telemetry, update
+    checks) and holds no `codegraph.db`. Treating any ancestor `.codegraph` as
+    an index root would bind every un-indexed project on the machine to the
+    user's home directory and suppress its own `init`."""
+    parent = tmp_path / "home"
+    child = parent / "proj"
+    child.mkdir(parents=True)
+    (parent / ".codegraph" / "daemons").mkdir(parents=True)
+    (parent / ".codegraph" / "update-check.json").write_text("{}", encoding="utf-8")
+    calls = []
+
+    def runner(cmd, cwd, timeout=None):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="indexed")
+
+    status = boot_codegraph(child, runner=runner, cli_path="/fake")
+    assert status == {"status": "ok", "reason": None}
+    assert "init" in calls[0] and calls[0][-1] == str(child)
+

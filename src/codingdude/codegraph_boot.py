@@ -43,22 +43,66 @@ _FALLBACK_CMD = (
 _INDEX_EXTRAS = {'.codegraph', '.codingdude', 'dist'}
 
 
+def _index_root(workdir: Path) -> Path | None:
+    """The directory holding the index that serves `workdir` (#459).
+
+    codegraph resolves a project by walking up from the working directory to
+    the nearest `.codegraph`, so a workdir under an indexed parent is served by
+    the PARENT's index — `G:\\ZAI_Provisional_Tax_Project\\.codegraph` serves
+    `protax`, whose own `.codegraph` does not exist. Reading only
+    `workdir/.codegraph` made boot conclude "no index", which is how a session
+    ended up initialising a duplicate nested index and never refreshing the one
+    actually in use.
+
+    The workdir's own `.codegraph` counts when non-empty; an ANCESTOR's must
+    hold `codegraph.db`. `~/.codegraph` is the CLI's *global* state —
+    `daemons/`, `telemetry-queue.jsonl`, `update-check.json`, `beta-signup.json`
+    on this machine — and contains no database, so "any ancestor with a
+    `.codegraph`" would bind every un-indexed project on the machine to the
+    user's home directory. Both real indexes here (the harness and protax's
+    parent) hold `codegraph.db`.
+
+    Nearest ancestor wins, workdir first; None when nothing up the tree is
+    indexed. One existence check per ancestor — no traversal.
+    """
+    workdir = Path(workdir)
+    own = workdir / '.codegraph'
+    try:
+        if own.exists() and any(own.iterdir()):
+            return workdir
+    except OSError:
+        pass  # unreadable: fall through to the ancestors
+    for candidate in workdir.parents:
+        try:
+            if (candidate / '.codegraph' / 'codegraph.db').exists():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def index_is_stale(workdir: Path) -> bool:
     """#203: is the codegraph index older than the newest source file?
 
     A wedged/long-lived daemon keeps serving whatever index it booted with;
     if any project source file is newer than the newest index file, the
-    graph is stale and `codegraph init` should re-run before the agent
+    graph is stale and the index should be refreshed before the agent
     navigates with it. Cheap directory scan, no subprocess.
+
+    #459: the index consulted is the one at `_index_root(workdir)`, which may
+    be an ancestor — that is the index the server actually reads. The scan
+    itself stays on the workdir tree: that is where edits happen, and an
+    ancestor's tree has no natural bound.
     """
-    workdir = Path(workdir)
-    index_dir = workdir / '.codegraph'
-    if not index_dir.exists() or not any(index_dir.iterdir()):
+    root = _index_root(workdir)
+    if root is None:
         return False  # missing/empty is boot_codegraph's problem, not staleness
+    index_dir = root / '.codegraph'
     try:
         index_newest = max(f.stat().st_mtime for f in index_dir.rglob('*') if f.is_file())
-    except OSError:
+    except (OSError, ValueError):
         return True  # unreadable index — assume stale so boot re-inits
+    workdir = Path(workdir)
     for dirpath, dirnames, filenames in os.walk(workdir):
         dirnames[:] = [
             d for d in dirnames if not skip_dir(d) and d not in _INDEX_EXTRAS
@@ -116,18 +160,26 @@ def _update_index(
     """R75: update an existing index. `sync` first (incremental, fast); on
     failure fall back to `index` (full rebuild — the only command that
     actually rebuilds, since `init` no-ops on an existing index).
-    Returns (ok, cli_output, method) with method in {'sync', 'index'}."""
-    ok, detail = _run_codegraph('sync', workdir, runner, cli_path, timeout)
+    Returns (ok, cli_output, method) with method in {'sync', 'index'}.
+
+    #459: the update targets `_index_root(workdir)`, which may be an ancestor —
+    the index that actually serves this workdir. Syncing `workdir` instead
+    would either fail (nothing indexed there) and rebuild a duplicate nested
+    index, or leave the served index drifting.
+    """
+    target = _index_root(workdir) or Path(workdir)
+    ok, detail = _run_codegraph('sync', target, runner, cli_path, timeout)
     if ok:
         return True, detail, 'sync'
-    ok, detail = _run_codegraph('index', workdir, runner, cli_path, timeout)
+    ok, detail = _run_codegraph('index', target, runner, cli_path, timeout)
     return ok, detail, 'index'
 
 
 def _has_healthy_index(workdir: Path) -> bool:
-    """An index exists *and* is non-empty (partial/corrupt dirs re-init)."""
-    index_dir = workdir / '.codegraph'
-    return index_dir.exists() and any(index_dir.iterdir())
+    """An index for this workdir exists *and* is non-empty (partial/corrupt
+    dirs re-init). #459: it may live at an ancestor, where codegraph resolves
+    it from."""
+    return _index_root(workdir) is not None
 
 
 def boot_codegraph(
@@ -151,6 +203,11 @@ def boot_codegraph(
             if ok:
                 reason = 'index was stale; synced' if method == 'sync' \
                     else 'index was stale; rebuilt'
+                root = _index_root(workdir)
+                if root is not None and root != Path(workdir):
+                    # #459: name the ancestor — "synced" against a path the
+                    # user does not see is otherwise unattributable.
+                    reason = f'{reason} (ancestor index at {root})'
                 return {'status': 'ok', 'reason': reason}
             return {'status': 'failed', 'reason': f'stale index refresh failed: {detail}'}
         return {'status': 'skipped', 'reason': None}

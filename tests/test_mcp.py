@@ -86,6 +86,60 @@ def test_disabled_server_yields_no_toolset(home, workdir):
     assert load_merged_mcp_toolsets(home, workdir) == []  # global-only stays disabled
 
 
+def _capture_spawn_config(monkeypatch):
+    """Capture the config pydantic-ai is actually handed, without spawning."""
+    seen = {}
+
+    def capture(config_path):
+        seen.update(json.loads(Path(config_path).read_text(encoding='utf-8')))
+        return []
+
+    monkeypatch.setattr('codingdude.mcp_config.mcp.load_mcp_toolsets', capture)
+    return seen
+
+
+def test_stdio_servers_spawn_inside_the_project(home, workdir, monkeypatch):
+    """#459: an unbound stdio child inherits the SERVER's cwd (the install
+    checkout), so a server that resolves its project from cwd — codegraph —
+    answered every project with the harness's graph. Measured: with no cwd and
+    no `-p`, `boot_codegraph` resolved to src/codingdude/codegraph_boot.py:133
+    while the fixtures beside it were invisible."""
+    setup_configs(home, workdir)
+    seen = _capture_spawn_config(monkeypatch)
+    load_merged_mcp_toolsets(home, workdir)
+    assert seen['mcpServers']['echo']['cwd'] == str(workdir)
+
+
+def test_authored_cwd_is_not_overridden(home, workdir, monkeypatch):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'mcp.json').write_text(json.dumps({
+        'mcpServers': {'pinned': {**SERVER_CMD, 'cwd': r'C:\elsewhere'}},
+        'disabled': [],
+    }))
+    seen = _capture_spawn_config(monkeypatch)
+    load_merged_mcp_toolsets(home, workdir)
+    assert seen['mcpServers']['pinned']['cwd'] == r'C:\elsewhere'
+
+
+def test_remote_servers_gain_no_cwd(home, workdir, monkeypatch):
+    """A `url` entry has no child process — there is nothing to bind."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'mcp.json').write_text(json.dumps({
+        'mcpServers': {'remote': {'type': 'http', 'url': 'https://example.test/mcp'}},
+        'disabled': [],
+    }))
+    seen = _capture_spawn_config(monkeypatch)
+    load_merged_mcp_toolsets(home, workdir)
+    assert 'cwd' not in seen['mcpServers']['remote']
+
+
+def test_binding_does_not_rewrite_the_display_config(home, workdir):
+    """The injected cwd is a spawn-time fact, not a config edit: the settings
+    surface must keep showing what the user authored."""
+    setup_configs(home, workdir)
+    assert 'cwd' not in merged_mcp_config(home, workdir)['mcpServers']['echo']
+
+
 async def test_engine_uses_mcp_tool(home, workdir):
     setup_configs(home, workdir)
     from helpers import scripted
