@@ -1943,7 +1943,7 @@ Out of scope: any change to what the stamp displays or where it renders.
 #364 (closed, `6f74425`) — added the dirty check this item now has to scope. Reuse that seam; do not add a second stamp builder.
 
 ## R105 — MCP servers spawn in the wrong project — every run is navigated against the harness
-**Status:** open
+**Status:** done
 
 **Problem.** Every MCP server CodingDude spawns inherits the *server's* cwd (the install checkout), because `load_merged_mcp_toolsets` hands pydantic-ai an entry with no `cwd` and pydantic-ai passes no `roots` (`MCPToolset(transport, id=name)`, mcp.py:2416). codegraph's MCP mode documents `-p, --path` as optional precisely because it expects `rootUri` from the client; with neither, it resolves its project from its own cwd — the harness. So a session working in any other project gets CodingDude's graph back, with no error and no hint that the answer belongs to another codebase.
 
