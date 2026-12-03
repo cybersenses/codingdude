@@ -17,7 +17,9 @@
 
 Each process start appends one `spawn\\n` line to MARKER_FILE (config env),
 optionally sleeping SLEEP_SECONDS first (pre-flight concurrency test) and
-exiting 1 on the very first start when FAIL_FIRST is set (retry test).
+exiting 1 on the very first start when FAIL_FIRST is set (retry test). The
+line records the child's own `os.getcwd()` so a test can prove which project
+directory an MCP server was actually spawned in (#459).
 """
 
 import os
@@ -35,10 +37,12 @@ if sleep_seconds:
     time.sleep(sleep_seconds)
 if marker:
     with open(marker, 'a', encoding='utf-8') as f:
-        f.write(f'spawn pid={os.getpid()} ppid={os.getppid()}\n')
+        f.write(f'spawn pid={os.getpid()} ppid={os.getppid()} cwd={os.getcwd()}\n')
 if os.environ.get('FAIL_FIRST') and marker:
     with open(marker, encoding='utf-8') as f:
-        first_spawn = f.read().count('spawn') == 1
+        # Count marker LINES, not the substring: a recorded cwd or a pytest tmp
+        # directory can itself contain "spawn" (#459).
+        first_spawn = sum(1 for line in f if line.startswith('spawn ')) == 1
     if first_spawn:
         # First-ever start of this config: die so the client's first attempt fails.
         sys.exit(1)

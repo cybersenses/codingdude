@@ -13,6 +13,12 @@ navigation, GitHub, …). Config is JSON, merged **global + project**:
 Toggle servers per session in the **MCP** panel (enable/disable). A server
 that fails to start is reported; it never silently disappears from a run.
 
+Each server's process starts with **your project as its working directory**,
+unless its entry sets its own `cwd`. That matters for servers that resolve
+"which project am I looking at?" from their working directory — codegraph does,
+and without the binding it answers about whatever directory CodingDude itself
+was launched from.
+
 ## Skills
 
 A skill is a directory with a `SKILL.md` — a procedure the agent loads by

@@ -168,6 +168,29 @@ def set_mcp_disabled(home: Path, workdir: Path, name: str, disabled: bool) -> bo
     return True
 
 
+def _with_project_cwd(conf: dict, workdir: Path) -> dict:
+    """#459: bind a spawned stdio server's process to the project it serves.
+
+    A child spawned with no `cwd` inherits CodingDude's own working directory —
+    the install checkout — and pydantic-ai's config loader passes no MCP
+    `roots` (`MCPToolset(transport, id=name)`, mcp.py:2416). A server that
+    resolves its project from cwd therefore answered every project with the
+    harness's graph; codegraph does exactly that, which is why navigation
+    landed in CodingDude whatever workdir was open (measured: no cwd + no `-p`
+    resolved `boot_codegraph` to src/codingdude/codegraph_boot.py:133 while the
+    fixtures beside it were invisible).
+
+    An authored `cwd` wins — the user's config is not second-guessed — and a
+    `url` entry spawns no process, so there is nothing to bind. The path is
+    resolved here rather than trusting callers: a relative workdir would
+    otherwise resolve against the server's own directory, which is the exact
+    defect this binding exists to remove.
+    """
+    if 'command' not in conf or conf.get('cwd'):
+        return conf
+    return {**conf, 'cwd': str(Path(workdir).resolve())}
+
+
 def load_merged_mcp_toolsets(home: Path, workdir: Path) -> list:
     """Toolsets for every enabled MCP server; empty list when none configured.
 
@@ -175,10 +198,16 @@ def load_merged_mcp_toolsets(home: Path, workdir: Path) -> list:
     which speaks the same mcpServers JSON shape. Spawn happens lazily at
     agent enter time, so a broken server would otherwise kill the run
     mid-flight — see `verify_mcp_toolsets`.
+
+    Each stdio entry is bound to `workdir` first (`_with_project_cwd`). The
+    binding happens here, not in `merged_mcp_config`, so the settings surface
+    keeps showing what the user authored; it is also why the temp file's digest
+    is per-workdir — two projects with identical config must not share one
+    temp file, or the second would inherit the first's cwd.
     """
     config = merged_mcp_config(home, workdir)
     enabled_servers = {
-        name: conf
+        name: _with_project_cwd(conf, workdir)
         for name, conf in config['mcpServers'].items()
         if name not in config['disabled']
     }

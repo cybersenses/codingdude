@@ -86,6 +86,94 @@ def test_disabled_server_yields_no_toolset(home, workdir):
     assert load_merged_mcp_toolsets(home, workdir) == []  # global-only stays disabled
 
 
+def _capture_spawn_config(monkeypatch):
+    """Capture the config pydantic-ai is actually handed, without spawning."""
+    seen = {}
+
+    def capture(config_path):
+        seen.update(json.loads(Path(config_path).read_text(encoding='utf-8')))
+        return []
+
+    monkeypatch.setattr('codingdude.mcp_config.mcp.load_mcp_toolsets', capture)
+    return seen
+
+
+def test_stdio_servers_spawn_inside_the_project(home, workdir, monkeypatch):
+    """#459: an unbound stdio child inherits the SERVER's cwd (the install
+    checkout), so a server that resolves its project from cwd — codegraph —
+    answered every project with the harness's graph. Measured: with no cwd and
+    no `-p`, `boot_codegraph` resolved to src/codingdude/codegraph_boot.py:133
+    while the fixtures beside it were invisible."""
+    setup_configs(home, workdir)
+    seen = _capture_spawn_config(monkeypatch)
+    load_merged_mcp_toolsets(home, workdir)
+    assert seen['mcpServers']['echo']['cwd'] == str(workdir)
+
+
+def test_authored_cwd_is_not_overridden(home, workdir, monkeypatch):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'mcp.json').write_text(json.dumps({
+        'mcpServers': {'pinned': {**SERVER_CMD, 'cwd': r'C:\elsewhere'}},
+        'disabled': [],
+    }))
+    seen = _capture_spawn_config(monkeypatch)
+    load_merged_mcp_toolsets(home, workdir)
+    assert seen['mcpServers']['pinned']['cwd'] == r'C:\elsewhere'
+
+
+def test_remote_servers_gain_no_cwd(home, workdir, monkeypatch):
+    """A `url` entry has no child process — there is nothing to bind."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'mcp.json').write_text(json.dumps({
+        'mcpServers': {'remote': {'type': 'http', 'url': 'https://example.test/mcp'}},
+        'disabled': [],
+    }))
+    seen = _capture_spawn_config(monkeypatch)
+    load_merged_mcp_toolsets(home, workdir)
+    assert 'cwd' not in seen['mcpServers']['remote']
+
+
+def test_binding_does_not_rewrite_the_display_config(home, workdir):
+    """The injected cwd is a spawn-time fact, not a config edit: the settings
+    surface must keep showing what the user authored."""
+    setup_configs(home, workdir)
+    assert 'cwd' not in merged_mcp_config(home, workdir)['mcpServers']['echo']
+
+
+def test_spawned_child_runs_in_the_project(home, workdir):
+    """#459: the binding must reach the process, not just the config JSON.
+
+    `test_stdio_servers_spawn_inside_the_project` only proves the temp config
+    carries a `cwd` key; this one enters the real path — loader → transport →
+    child — and reads the working directory the child reports for itself.
+    Without the fix the child reports the directory CodingDude runs from.
+    """
+    import asyncio
+    import os
+
+    marker = home / 'spawns.log'
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'mcp.json').write_text(json.dumps({
+        'mcpServers': {'marker': marker_server_cmd(marker)},
+        'disabled': [],
+    }), encoding='utf-8')
+
+    names = merged_mcp_server_names(home, workdir)
+    toolsets = load_merged_mcp_toolsets(home, workdir)
+    healthy, report = asyncio.run(verify_mcp_toolsets(names, toolsets, attempts=1))
+    assert len(healthy) == 1, report
+
+    recorded = [
+        line.split('cwd=', 1)[1]
+        for line in marker.read_text(encoding='utf-8').splitlines()
+        if 'cwd=' in line
+    ]
+    assert recorded, 'marker server recorded no cwd'
+    assert os.path.normcase(recorded[-1]) == os.path.normcase(
+        str(Path(workdir).resolve())
+    )
+
+
 async def test_engine_uses_mcp_tool(home, workdir):
     setup_configs(home, workdir)
     from helpers import scripted
@@ -373,7 +461,14 @@ async def test_preflight_spawn_is_reused_by_agent_run(home, workdir, tmp_path):
     engine = Engine(config=load_config(), db=Database.connect(home))
     outcome = await engine.run(prompt='ping the marker server', workdir=workdir, model=scripted(pinger))
     assert 'pong' in outcome.output  # the live session actually answered a tool call
-    assert marker.read_text().count('spawn') == 1  # verify's spawn IS the run's spawn
+    # Count marker LINES: the recorded cwd contains the pytest tmp directory,
+    # whose name holds this test's own name ("..._spawn_is_reused0"), so a
+    # substring count reads 2 for a single spawn (#459).
+    spawns = [
+        line for line in marker.read_text(encoding='utf-8').splitlines()
+        if line.startswith('spawn ')
+    ]
+    assert len(spawns) == 1  # verify's spawn IS the run's spawn
 
 
 def test_preflight_verifies_servers_concurrently(home, tmp_path):

@@ -1910,3 +1910,53 @@ Known boundary, recorded rather than claimed: the walk that proved #380 opened t
 - Its scanner is heuristic - the false positive above is the proof. Any generated verdict needs arbitration before it reaches the user as fact.
 - The built map document is 2.6 MB. It is served from disk rather than stored as an artifact, so the size hits neither the artifacts table nor a poll; the panel's state route reports the byte count so the cost is visible rather than assumed.
 
+## R104 — Build stamp truthfulness: scope the dirty flag to the UI, and stop shipping a bundle that cannot match HEAD
+**Status:** open
+
+## Problem
+
+The footer build stamp (`ui v0.4.0+<sha>-dirty <time>`) has two ways to misdescribe the running code. #364 fixed the third one (a bundle built from uncommitted code called itself a clean commit); these are what remains.
+
+**1. The dirty flag is repo-wide, so it cannot mean "the UI differs from HEAD".**
+`frontend/buildStamp.js:44` runs `git status --porcelain` with no path argument. Any uncommitted file anywhere — a `ROADMAP.md` bookkeeping edit, a test docstring, an unrelated `src/` change — stamps a byte-identical UI build `<sha>-dirty`. The flag answers "is the repo clean?", not "does this bundle match the commit it names?". Consequence seen 2026-11-22: the served footer read `ui v0.4.0+<rewritten-sha>-dirty` while the UI sources were untouched by the dirty work.
+
+**2. Nothing ties the bundle to HEAD, so the stamp silently ages out.**
+`frontend/dist` is gitignored and built on demand. There is no build step on `HEAD` change, so the served stamp keeps naming an old commit and an old timestamp until somebody remembers to rebuild. Measured: after a merge landed, `frontend/src` had 6 files newer than every `dist/assets` file; after an explicit rebuild, 0.
+
+Together they make the stamp unreliable in both directions: it can cry dirty on a clean UI, and it can name a commit that is not the code being served.
+
+## Evidence
+
+- `frontend/buildStamp.js:44` — `status --porcelain`, no pathspec.
+- `frontend/buildStamp.test.js:51-56` pins the wiring (that `status` is called at all), not its scope.
+- 2026-11-22 rebuild on a clean tree at `5105c14`: stamp `5105c14`, `-dirty` absent, `GET /assets/Workspace-DU4QKQS5.js` 200 carrying `5105c14`, old asset 404. The previous bundle stamped the rewritten-away R103 branch commit as `-dirty`; that commit is reachable from no ref, so its sha is recorded in #382 rather than in this living document.
+
+## Direction (not started)
+
+- Scope defect 1: run `status --porcelain` restricted to the paths that actually feed the bundle (`frontend/src`, `frontend/*.js`, `frontend/*.json`), or derive dirty from a content hash of those inputs. Either way the flag must mean "this bundle's inputs differ from `<sha>`".
+- Scope defect 2: either build as part of whatever lands a merge, or make the footer state its own staleness (compare embedded build time against the serving process's start/HEAD) rather than silently presenting an old stamp as current.
+
+Out of scope: any change to what the stamp displays or where it renders.
+
+## Precedent
+
+#364 (closed, `6f74425`) — added the dirty check this item now has to scope. Reuse that seam; do not add a second stamp builder.
+
+## R105 — MCP servers spawn in the wrong project — every run is navigated against the harness
+**Status:** open
+
+**Problem.** Every MCP server CodingDude spawns inherits the *server's* cwd (the install checkout), because `load_merged_mcp_toolsets` hands pydantic-ai an entry with no `cwd` and pydantic-ai passes no `roots` (`MCPToolset(transport, id=name)`, mcp.py:2416). codegraph's MCP mode documents `-p, --path` as optional precisely because it expects `rootUri` from the client; with neither, it resolves its project from its own cwd — the harness. So a session working in any other project gets CodingDude's graph back, with no error and no hint that the answer belongs to another codebase.
+
+Measured (probe: `.scratch/probe_cgbind2.py`, four spawn conditions, fixtures `alpha`/`beta` both indexed):
+
+| condition | `boot_codegraph` (harness-only symbol) | fixture symbols |
+|---|---|---|
+| no `cwd`, no `-p` (today) | found — `src/codingdude/codegraph_boot.py:133` | invisible |
+| `cwd=<project>` | not found | served |
+| `-p <project>` | not found | served |
+
+Real tree: with `cwd` set to protax the server returned protax's own modules (its FastAPI import sites) and no harness symbols.
+
+**Second defect - found, then taken back out of scope.** `codegraph_boot` reads only `workdir/.codegraph`, so a workdir under an already-indexed parent looks un-indexed and boot `init`s a nested index there. I first treated that as the bug and made boot target the ancestor index instead; the pre-push review killed that change. codegraph resolves to the NEAREST index, so creating one in the workdir is precisely what makes the served index the project's own - the nested index is the fix, not the defect. Measured: `codegraph init` inside an indexed ancestor creates a nested index that is then the one served. Targeting the ancestor would instead run `sync` (and the full-rebuild fallback) on a tree the session does not own, and measure staleness from an ancestor's index mtimes while scanning only the workdir. Reverted; the four ancestor tests went with it. What stays open is only the disk cost of a second index when an ancestor is already indexed - no correctness defect, so it stays open deliberately rather than being fixed blind.
+
+**Scope.** Bind the spawn (generic `cwd`, authored value wins, `url` entries untouched, display config unmodified) and prove it reaches the child process, not just the config JSON. The stale-index refresh keeps its workdir-only meaning: boot guarantees a workdir index exists, so the index it refreshes is the one codegraph will serve. Not in scope: `roots=` plumbing, and the CLI version (v1.5.0 installed, v1.6.7 available - a vendor upgrade is a separate decision).
