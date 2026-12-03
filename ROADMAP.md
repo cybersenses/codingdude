@@ -1918,7 +1918,7 @@ Known boundary, recorded rather than claimed: the walk that proved #380 opened t
 The footer build stamp (`ui v0.4.0+<sha>-dirty <time>`) has two ways to misdescribe the running code. #364 fixed the third one (a bundle built from uncommitted code called itself a clean commit); these are what remains.
 
 **1. The dirty flag is repo-wide, so it cannot mean "the UI differs from HEAD".**
-`frontend/buildStamp.js:44` runs `git status --porcelain` with no path argument. Any uncommitted file anywhere — a `ROADMAP.md` bookkeeping edit, a test docstring, an unrelated `src/` change — stamps a byte-identical UI build `<sha>-dirty`. The flag answers "is the repo clean?", not "does this bundle match the commit it names?". Consequence seen 2026-11-22: the served footer read `ui v0.4.0+0452167-dirty` while the UI sources were untouched by the dirty work.
+`frontend/buildStamp.js:44` runs `git status --porcelain` with no path argument. Any uncommitted file anywhere — a `ROADMAP.md` bookkeeping edit, a test docstring, an unrelated `src/` change — stamps a byte-identical UI build `<sha>-dirty`. The flag answers "is the repo clean?", not "does this bundle match the commit it names?". Consequence seen 2026-11-22: the served footer read `ui v0.4.0+<rewritten-sha>-dirty` while the UI sources were untouched by the dirty work.
 
 **2. Nothing ties the bundle to HEAD, so the stamp silently ages out.**
 `frontend/dist` is gitignored and built on demand. There is no build step on `HEAD` change, so the served stamp keeps naming an old commit and an old timestamp until somebody remembers to rebuild. Measured: after a merge landed, `frontend/src` had 6 files newer than every `dist/assets` file; after an explicit rebuild, 0.
@@ -1929,7 +1929,7 @@ Together they make the stamp unreliable in both directions: it can cry dirty on 
 
 - `frontend/buildStamp.js:44` — `status --porcelain`, no pathspec.
 - `frontend/buildStamp.test.js:51-56` pins the wiring (that `status` is called at all), not its scope.
-- 2026-11-22 rebuild on a clean tree at `5105c14`: stamp `5105c14`, `-dirty` absent, `GET /assets/Workspace-DU4QKQS5.js` 200 carrying `5105c14`, old asset 404. The previous bundle stamped `0452167-dirty`, where `0452167` was a rewritten-away R103 branch commit reachable from no ref.
+- 2026-11-22 rebuild on a clean tree at `5105c14`: stamp `5105c14`, `-dirty` absent, `GET /assets/Workspace-DU4QKQS5.js` 200 carrying `5105c14`, old asset 404. The previous bundle stamped the rewritten-away R103 branch commit as `-dirty`; that commit is reachable from no ref, so its sha is recorded in #382 rather than in this living document.
 
 ## Direction (not started)
 
