@@ -140,6 +140,40 @@ def test_binding_does_not_rewrite_the_display_config(home, workdir):
     assert 'cwd' not in merged_mcp_config(home, workdir)['mcpServers']['echo']
 
 
+def test_spawned_child_runs_in_the_project(home, workdir):
+    """#459: the binding must reach the process, not just the config JSON.
+
+    `test_stdio_servers_spawn_inside_the_project` only proves the temp config
+    carries a `cwd` key; this one enters the real path — loader → transport →
+    child — and reads the working directory the child reports for itself.
+    Without the fix the child reports the directory CodingDude runs from.
+    """
+    import asyncio
+    import os
+
+    marker = home / 'spawns.log'
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'mcp.json').write_text(json.dumps({
+        'mcpServers': {'marker': marker_server_cmd(marker)},
+        'disabled': [],
+    }), encoding='utf-8')
+
+    names = merged_mcp_server_names(home, workdir)
+    toolsets = load_merged_mcp_toolsets(home, workdir)
+    healthy, report = asyncio.run(verify_mcp_toolsets(names, toolsets, attempts=1))
+    assert len(healthy) == 1, report
+
+    recorded = [
+        line.split('cwd=', 1)[1]
+        for line in marker.read_text(encoding='utf-8').splitlines()
+        if 'cwd=' in line
+    ]
+    assert recorded, 'marker server recorded no cwd'
+    assert os.path.normcase(recorded[-1]) == os.path.normcase(
+        str(Path(workdir).resolve())
+    )
+
+
 async def test_engine_uses_mcp_tool(home, workdir):
     setup_configs(home, workdir)
     from helpers import scripted
@@ -427,7 +461,14 @@ async def test_preflight_spawn_is_reused_by_agent_run(home, workdir, tmp_path):
     engine = Engine(config=load_config(), db=Database.connect(home))
     outcome = await engine.run(prompt='ping the marker server', workdir=workdir, model=scripted(pinger))
     assert 'pong' in outcome.output  # the live session actually answered a tool call
-    assert marker.read_text().count('spawn') == 1  # verify's spawn IS the run's spawn
+    # Count marker LINES: the recorded cwd contains the pytest tmp directory,
+    # whose name holds this test's own name ("..._spawn_is_reused0"), so a
+    # substring count reads 2 for a single spawn (#459).
+    spawns = [
+        line for line in marker.read_text(encoding='utf-8').splitlines()
+        if line.startswith('spawn ')
+    ]
+    assert len(spawns) == 1  # verify's spawn IS the run's spawn
 
 
 def test_preflight_verifies_servers_concurrently(home, tmp_path):

@@ -181,11 +181,14 @@ def _with_project_cwd(conf: dict, workdir: Path) -> dict:
     fixtures beside it were invisible).
 
     An authored `cwd` wins — the user's config is not second-guessed — and a
-    `url` entry spawns no process, so there is nothing to bind.
+    `url` entry spawns no process, so there is nothing to bind. The path is
+    resolved here rather than trusting callers: a relative workdir would
+    otherwise resolve against the server's own directory, which is the exact
+    defect this binding exists to remove.
     """
     if 'command' not in conf or conf.get('cwd'):
         return conf
-    return {**conf, 'cwd': str(workdir)}
+    return {**conf, 'cwd': str(Path(workdir).resolve())}
 
 
 def load_merged_mcp_toolsets(home: Path, workdir: Path) -> list:
