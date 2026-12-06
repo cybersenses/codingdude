@@ -1960,3 +1960,31 @@ Real tree: with `cwd` set to protax the server returned protax's own modules (it
 **Second defect - found, then taken back out of scope.** `codegraph_boot` reads only `workdir/.codegraph`, so a workdir under an already-indexed parent looks un-indexed and boot `init`s a nested index there. I first treated that as the bug and made boot target the ancestor index instead; the pre-push review killed that change. codegraph resolves to the NEAREST index, so creating one in the workdir is precisely what makes the served index the project's own - the nested index is the fix, not the defect. Measured: `codegraph init` inside an indexed ancestor creates a nested index that is then the one served. Targeting the ancestor would instead run `sync` (and the full-rebuild fallback) on a tree the session does not own, and measure staleness from an ancestor's index mtimes while scanning only the workdir. Reverted; the four ancestor tests went with it. What stays open is only the disk cost of a second index when an ancestor is already indexed - no correctness defect, so it stays open deliberately rather than being fixed blind.
 
 **Scope.** Bind the spawn (generic `cwd`, authored value wins, `url` entries untouched, display config unmodified) and prove it reaches the child process, not just the config JSON. The stale-index refresh keeps its workdir-only meaning: boot guarantees a workdir index exists, so the index it refreshes is the one codegraph will serve. Not in scope: `roots=` plumbing, and the CLI version (v1.5.0 installed, v1.6.7 available - a vendor upgrade is a separate decision).
+
+## R106 — The compaction budget must see the whole request, not just the messages
+**Status:** open
+
+## Problem
+
+`ContextManager` budgets history only. Every request also carries the system instructions and the tool schemas, and nothing counts them, so the guard that exists precisely to prevent provider context 400s can be blind to most of a small window.
+
+Measured 2026-11-19 on a local `qwen3-8b` (`n_ctx` 24,576) run:
+
+- request sent: **40,527** tokens against a **24,576** window → `exceed_context_size_error`, run died (exit 1), no fallback attempted
+- instructions for this workdir: **11,603** tokens (46,328 chars, measured with the harness's own estimator)
+- MCP servers were booted for that run (github, codegraph, chrome-devtools, zai-vision), so their tool schemas were in the same request — the remainder
+- the guard stayed silent: history alone was under `compact_at` (19,660), so `needs_compaction` was false with the request already 65% past the window
+
+Fixed overhead was therefore most of the window. On 24k the real working room was ~3.5k tokens.
+
+## Scope
+
+1. **Tracer (this wave):** subtract the measurable per-request overhead — instructions — from the budget used by `needs_compaction`, `mechanical_compact` and the per-request guard. Report the reserve in the trace so drift is visible.
+2. **Remainder (open):** tool schemas are still unmeasured, and their size varies per run with which MCP servers boot. Until they are reserved, a window sized only for instructions can still overshoot. Configuration answer meanwhile: run the local model with MCP servers off.
+3. **Recovery (open):** an `exceed_context_size_error` is recoverable — the provider states `n_prompt_tokens` and `n_ctx`, so the same history, trimmed, would fit. Today the run dies. A retry-with-trim on that error class is the safety net for the unmeasured remainder.
+
+## Consistency notes
+
+- `models.context_limit` must always equal the served `n_ctx`; a stale override makes the harness budget for a window the server does not have.
+- `.scratch/models.ini` preset `coder-7b` stays at 24k until measured at 40k (recorded, not assumed).
+
