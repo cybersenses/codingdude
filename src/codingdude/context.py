@@ -77,13 +77,24 @@ class ContextStats:
     usage_percent: float
     message_count: int
     needs_compaction: bool
+    #: Tokens of the window spent on fixed per-request overhead (system
+    #: instructions, tool schemas) rather than on history.
+    reserved_tokens: int = 0
 
 
 class ContextManager:
     """Tracks context window usage and decides when to compact.
 
+    The window is not all available to history: every request also carries
+    fixed overhead — the system instructions, and the tool schemas — that no
+    message accounts for. `reserve()` subtracts it once per run so the
+    compaction decisions budget what is actually left (R106); `model_limit`
+    keeps meaning the whole window, because persisted usage is measured
+    against the window by the provider.
+
     Usage:
         cm = ContextManager(model_limit=128_000, compact_at=0.80)
+        cm.reserve(overhead_tokens)
         stats = cm.usage(history)
         if stats.needs_compaction:
             history = compact(history)
@@ -93,9 +104,35 @@ class ContextManager:
         self,
         model_limit: int = DEFAULT_MODEL_LIMIT,
         compact_at: float = DEFAULT_COMPACT_AT,
+        reserved: int = 0,
     ):
         self.model_limit = model_limit
         self.compact_at = compact_at
+        self.reserved = max(0, reserved)
+
+    @property
+    def available(self) -> int:
+        """History budget: the window minus fixed per-request overhead.
+
+        Unreserved managers return the full window, so `reserved == 0` is
+        exactly the pre-R106 behaviour. A reserve that consumes the whole
+        window collapses the budget to 1 token: compaction goes maximally
+        aggressive rather than the limit going to zero or negative (either
+        of which would silently disable the guard it is meant to serve).
+        """
+        if not self.reserved:
+            return self.model_limit
+        return max(1, self.model_limit - self.reserved)
+
+    def reserve(self, overhead_tokens: int) -> int:
+        """Charge fixed per-request overhead against the window.
+
+        Called once per run from `PromptAssembler`'s caller, after the
+        instructions are final and before the per-request guard is built.
+        Returns the resulting history budget.
+        """
+        self.reserved = max(0, overhead_tokens)
+        return self.available
 
     def estimate_tokens(self, text: str) -> int:
         """~4 chars per token for English/code; non-ASCII runs heavier.
@@ -149,13 +186,18 @@ class ContextManager:
 
     def usage(self, messages) -> ContextStats:
         total = self.total_tokens(messages)
+        # History competes with the reserved overhead for the same window, so
+        # the compaction threshold is measured against what is left over.
+        budget = self.available
         return ContextStats(
             total_tokens=total,
             model_limit=self.model_limit,
-            usage_percent=total / self.model_limit if self.model_limit else 0.0,
+            usage_percent=(total + self.reserved) / self.model_limit
+            if self.model_limit
+            else 0.0,
             message_count=len(messages),
-            needs_compaction=self.total_tokens(messages)
-            >= self.model_limit * self.compact_at,
+            needs_compaction=total >= budget * self.compact_at,
+            reserved_tokens=self.reserved,
         )
 
     def importance(self, message) -> int:
@@ -210,7 +252,8 @@ def mechanical_compact(
     Called when `cm.usage(messages).needs_compaction` before a model
     request (R91 #337). A token-budget walk from the newest message
     backwards keeps messages until their estimated tokens exhaust
-    `keep_budget_fraction` of the model limit — a message-count window
+    `keep_budget_fraction` of the history budget (the window minus the
+    reserved per-request overhead, R106) — a message-count window
     lies, because pydantic-ai merges consecutive user turns in-run and
     tool-return sizes vary wildly (the deepseek-400 shape). Tool-return
     parts past the budget are replaced by `CLEARED_STUB`; any oversized
@@ -224,7 +267,7 @@ def mechanical_compact(
     """
     if not cm.usage(messages).needs_compaction:
         return messages, 0
-    keep_budget = cm.model_limit * keep_budget_fraction
+    keep_budget = cm.available * keep_budget_fraction
     # Walk newest -> oldest; once the budget is spent, everything older
     # (by index) is eligible for stubbing.
     spent = 0

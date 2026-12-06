@@ -14,7 +14,13 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Tests for the ContextManager (token estimation, limits, importance)."""
-from codingdude.context import ContextManager, mechanical_compact, model_limit_for
+import pytest
+
+from codingdude.context import (
+    ContextManager,
+    mechanical_compact,
+    model_limit_for,
+)
 
 
 class FakePart:
@@ -201,3 +207,53 @@ def test_mechanical_compact_does_not_mutate_input():
     snapshot = [list(m.parts) for m in history]
     mechanical_compact(history, cm)
     assert [list(m.parts) for m in history] == snapshot
+
+
+# R106 #460: instructions ride every request but no message accounts for
+# them, so a budget measured against the whole window is a lie. The
+# measured failure: 40,527-token request, 24,576 window, ~11.6k of it
+# instructions, guard silent.
+
+
+def test_reserve_shrinks_the_history_budget_not_the_window():
+    cm = ContextManager(model_limit=1_000, compact_at=0.80, reserved=600)
+    assert cm.model_limit == 1_000  # the reported window never shrinks
+    assert cm.available == 400  # history gets what is left over
+
+
+def test_reserve_makes_compaction_fire_earlier():
+    messages = [FakeMessage(FakePart("x" * 1_600))]  # 400 tokens
+    unreserved = ContextManager(model_limit=1_000, compact_at=0.80)
+    reserved = ContextManager(model_limit=1_000, compact_at=0.80, reserved=600)
+    assert not unreserved.usage(messages).needs_compaction  # 400 < 800
+    assert reserved.usage(messages).needs_compaction  # 400 >= 320
+
+
+def test_usage_percent_counts_reserved_overhead():
+    cm = ContextManager(model_limit=1_000, reserved=500)
+    stats = cm.usage([FakeMessage(FakePart("x" * 1_000))])  # 250 tokens
+    assert stats.total_tokens == 250
+    assert stats.reserved_tokens == 500
+    # Half the window is overhead before any history is counted.
+    assert stats.usage_percent == pytest.approx(0.75)
+
+
+def test_reserve_returns_the_budget_and_never_collapses_it():
+    cm = ContextManager(model_limit=1_000)
+    assert cm.reserve(400) == 600
+    assert cm.available == 600
+    # A reserve that eats the whole window collapses the budget to 1 token:
+    # maximally aggressive compaction, never 0 (which would disable the
+    # guard) and never more than the window.
+    assert cm.reserve(5_000) == 1
+
+
+def test_mechanical_compact_keep_window_shrinks_with_the_reserve():
+    # 8 x 1,000-token tool returns.
+    history = [FakeMessage(FakeToolReturn("x" * 4_000)) for _ in range(8)]
+    unreserved = ContextManager(model_limit=10_000, compact_at=0.80)
+    reserved = ContextManager(model_limit=10_000, compact_at=0.80, reserved=6_000)
+    _, cleared_unreserved = mechanical_compact(history, unreserved)
+    _, cleared_reserved = mechanical_compact(history, reserved)
+    # keep_budget is half the *budget*: 5,000 unreserved, 2,000 reserved.
+    assert (cleared_unreserved, cleared_reserved) == (3, 6)

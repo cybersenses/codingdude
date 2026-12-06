@@ -1028,6 +1028,27 @@ class Engine:
             # material for the function now staffing the session.
             instructions += '\n\n' + phase.overlay
 
+        # R106 #460: the window is shared. These instructions ride every
+        # request and no message accounts for them, so charge them against
+        # the budget before the guard is built — otherwise compaction
+        # measures history against a window it shares with ~12k tokens of
+        # prompt (a 40,527-token request died on a 24,576 window with the
+        # guard silent: history alone was under compact_at).
+        overhead = prepared.cm.estimate_tokens(instructions)
+        budget = prepared.cm.reserve(overhead)
+        traced({
+            'type': 'CONTEXT_RESERVED',
+            'overhead_tokens': overhead,
+            'window': prepared.cm.model_limit,
+            'history_budget': budget,
+        })
+        if overhead >= prepared.cm.model_limit:
+            logger.warning(
+                'instructions alone (%d tokens) leave no history budget in a '
+                '%d window — compaction cannot make this request fit',
+                overhead, prepared.cm.model_limit,
+            )
+
         caps = context_capabilities(
             prepared.cm, traced,
             per_request=self._config.models.compact_per_request,

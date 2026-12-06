@@ -410,6 +410,8 @@ def context_capabilities(
       `cleared` counts stubbed/truncated messages, and a firing that
       reclaimed nothing still reports — silence would hide a history
       drifting toward the provider 400 this guard exists to stop.
+      Thresholds come from `cm`, so a run that reserved its per-request
+      overhead (R106) compacts against the remaining budget, not the window.
     - Caching: the `RUN` profile from `agent_caps` — unified `cache`
       ModelSettings (cache reads at ~0.1x cost from the second request on)
       plus any provider-specific passthrough. `models` is the resolved
@@ -431,12 +433,15 @@ def context_capabilities(
                         'before_tokens': before.total_tokens,
                         'after_tokens': after.total_tokens,
                         'model_limit': before.model_limit,
+                        'reserved_tokens': before.reserved_tokens,
+                        'history_budget': cm.available,
                     })
                     if after.needs_compaction:
                         logger.warning(
                             'per-request compaction insufficient: ~%s tokens '
-                            'vs limit %s (bulk outside tool returns is not '
-                            'reclaimed)', after.total_tokens,
+                            'vs budget %s of window %s (bulk outside tool '
+                            'returns is not reclaimed)',
+                            after.total_tokens, cm.available,
                             before.model_limit,
                         )
                 return compacted

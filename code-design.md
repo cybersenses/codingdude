@@ -2352,6 +2352,27 @@ the map builds itself with `errors` 0, `warnings` 0 and `unassigned` 0 of 364
 shown files, and the UI walk opens 22 of 22 panels with no crashed tab and no
 `panel_drift`.
 
+## R106 #460 — the compaction budget had to see the whole request
+
+**Problem (measured, not inferred):** `ContextManager` budgeted *history*. Every request also carries the system instructions and the tool schemas, and nothing counted them — so the guard built to prevent provider context 400s (#337) could be blind to most of a small window. On a local `qwen3-8b` (`n_ctx` 24,576) the first tool-heavy turn sent **40,527 tokens** and died with `exceed_context_size_error` (exit 1, no fallback attempted). Instructions for that workdir measured **11,512 tokens** (45,962 chars, by the harness's own estimator); MCP servers (github, codegraph, chrome-devtools, zai-vision) were booted in that run, so their schemas rode the same request. The guard stayed silent: history alone sat under `compact_at` (19,660) while the request was 65% past the window. Real working room on 24k was ~3.5k tokens.
+
+**Design:**
+- `ContextManager` gains `reserved` (default `0`) and `reserve(overhead_tokens) -> int`; `available` = `model_limit - reserved`, collapsing to `1` when a reserve eats the window (maximally aggressive compaction beats a `0` budget, which would disable the guard). `reserved == 0` reproduces the pre-R106 behaviour exactly.
+- **`model_limit` keeps meaning the window and never shrinks.** `HistoryManager.persist_actual_context` compares the provider's `input_tokens` — which include instructions and tools — against it, so shrinking it would corrupt the one truth meter we have. The budget is a separate concept; only compaction decisions read it.
+- `usage()` measures `needs_compaction` against `available` and reports `usage_percent` as `(history + reserved) / window`, so the UI no longer understates how full the request is. `ContextStats` carries `reserved_tokens`.
+- `mechanical_compact`'s keep window is a fraction of `available`, not of the window.
+- `engine._assemble_agent` reserves `estimate_tokens(instructions)` after the instructions are final and before `context_capabilities` builds the guard (the guard closes over `cm`, so one reserve covers every request of the run) and emits a `CONTEXT_RESERVED` trace dict; a reserve that exceeds the window logs a warning, because no compaction can rescue that request. `run_pipeline._guard` reports `history_budget` vs `model_limit`, and its insufficient-compaction warning prints both.
+- **Ordering, recorded rather than hidden:** `maybe_compact` runs in `_prepare_history`, before the instructions exist, so the run-start pass still measures the window. Reserving earlier would mean hoisting plugin/toolset construction above history prep; the per-request guard is the enforcing layer and it carries the reserve.
+
+**Window/catalogue consistency (C):** a stale `models.context_limit` makes the harness budget for a window the server does not have, so the router preset (`.scratch/models.ini`, `ctx-size = 40960`), the config override (`context_limit = 40960`) and the served `n_ctx` must agree. Verified: server reports `n_ctx: 40960`; a **35,020-token** request returns HTTP 200 (the size class that 400'd at 24,576); VRAM 9,892/12,282 MiB; free RAM 2.94 GB; cold prefill 57 s at 35k. Preset `coder-7b` stays at 24k — never exercised at 40k on this box, recorded as open rather than assumed.
+
+**Effect (real payload, this workdir):** window 40,960 → reserve 11,512 → budget 29,448, compacts at 23,558. Before the fix: budget 40,960, compacts at 32,768 — a request could reach 44,280 on a 40,960 window.
+
+**Open, deliberately not closed here:** (1) tool schemas are still unmeasured and their size varies with which MCP servers boot, so a window sized for instructions alone can still overshoot; the configuration answer meanwhile is to run local with MCP off. (2) An `exceed_context_size_error` is recoverable — the provider reports `n_prompt_tokens` and `n_ctx`, so the same history trimmed would fit — yet today it kills the run; a retry-with-trim is the safety net for the unmeasured remainder.
+
+**Gates:** `uv run pytest -q` 1692 passed / 1 skipped, `uv run ruff check src tests` clean, `uv run mypy` clean (86 source files).
+
+
 
 
 
