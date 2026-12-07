@@ -61,11 +61,17 @@ def model_limit_for(name: str, override: int | None = None) -> int:
     """
     if override:
         return override
+    known = known_model_limit(name)
+    return DEFAULT_MODEL_LIMIT if known is None else known
+
+
+def known_model_limit(name: str) -> int | None:
+    """The known-limits table entry for `name`, or None when none matches."""
     lower = name.lower()
     for needle, limit in _MODEL_LIMITS:
         if needle in lower:
             return limit
-    return DEFAULT_MODEL_LIMIT
+    return None
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,23 @@ class ContextManager:
         """
         self.reserved = max(0, overhead_tokens)
         return self.available
+
+    @property
+    def cannot_fit_any_history(self) -> bool:
+        """True when the fixed per-request cost fills the whole window.
+
+        R106 #462: instructions plus tool schemas alone reach `model_limit`,
+        so an empty conversation is already `exceed_context_size_error` and
+        no compaction can help. Deliberately *not* `compact_at * model_limit`:
+        a fixed cost past the trigger still leaves a legal request (the
+        measured 33,019 on a 40,960 window left ~7.9k for history) — refusing
+        there would break configurations that work. The estimator overcounts
+        (measured 1.11x on JSON schemas, 0.97x on prose), so this comparison
+        errs towards refusing rather than towards sending the doomed request.
+        """
+        if not self.reserved:
+            return False
+        return self.reserved >= self.model_limit
 
     def estimate_tokens(self, text: str) -> int:
         """~4 chars per token for English/code; non-ASCII runs heavier.

@@ -36,6 +36,7 @@ from pathlib import Path
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.models import Model
+from pydantic_ai.models.fallback import FallbackModel
 
 from .agent_caps import ONE_SHOT, cache_capabilities
 from .context import ContextManager, mechanical_compact
@@ -299,7 +300,16 @@ _THINKING_PROVIDERS = ('glm', 'deepseek')
 
 
 def operator_model_name(resolved) -> str:
-    """The name a resolved Model is configured under (for per-model limits)."""
+    """The name a resolved Model is configured under (for per-model limits).
+
+    R106 #462: a failover wrapper reports `fallback:<primary>,<fallback>` as
+    its model_name, which matches no catalogue entry — and `model_limit_for`
+    matches by substring, so it could charge the *fallback's* window to a
+    request the primary serves. The window belongs to the model that answers
+    the request, which is the first one in the wrapper.
+    """
+    if isinstance(resolved, FallbackModel) and resolved.models:
+        resolved = resolved.models[0]
     return str(getattr(resolved, 'model_name', resolved))
 
 
@@ -313,8 +323,37 @@ def context_manager_for(services: RunServices, model_name: str) -> ContextManage
     """
     from .context import model_limit_for
 
-    return ContextManager(model_limit=model_limit_for(
-        model_name, services.config.models.context_limit))
+    models = services.config.models
+    override = (
+        models.context_limit
+        if override_applies(models.main, model_name) else None
+    )
+    return ContextManager(model_limit=model_limit_for(model_name, override))
+
+
+def override_applies(configured_main: str | None, model_name: str) -> bool:
+    """Whether `models.context_limit` belongs to this model.
+
+    The override is documented as the *main* model's window (a local
+    llama.cpp `n_ctx`, say). Applied to every model, it charged a 40,960
+    local window to `deepseek-flash` too, and the #462 guard refused the
+    128k cloud model as if it were the 8B local one.
+
+    So: the configured main model always takes it. Any other model the
+    known-limits table recognises keeps its own window. A model nothing
+    recognises (a custom endpoint, a scripted test model) takes the
+    override, since it is the only figure there is. A resolved model
+    reports a bare name (`qwen3-8b`) where config has `local:qwen3-8b`, so
+    names are compared after the provider prefix.
+    """
+    from .context import known_model_limit
+
+    def bare(name: str) -> str:
+        return name.split(':', 1)[-1].strip().lower()
+
+    if configured_main and bare(configured_main) == bare(model_name):
+        return True
+    return known_model_limit(model_name) is None
 
 
 def one_shot_capabilities(services: RunServices) -> list:

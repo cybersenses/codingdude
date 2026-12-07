@@ -248,6 +248,40 @@ def test_reserve_returns_the_budget_and_never_collapses_it():
     assert cm.reserve(5_000) == 1
 
 
+def test_fixed_cost_filling_the_window_cannot_fit_any_history():
+    """R106 #462: the measured run carried 41,695 of fixed cost (9,921
+    instructions + ~31.8k tool schemas) against a 40,960 window -- the
+    request itself was already illegal, no history size could save it."""
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(41_695)
+    assert cm.cannot_fit_any_history is True
+
+
+def test_fixed_cost_at_the_window_cannot_fit_any_history():
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(40_960)
+    assert cm.cannot_fit_any_history is True
+
+
+def test_fixed_cost_past_the_trigger_still_fits_a_small_conversation():
+    # Measured on this repo: 4,781 instructions + 28,238 tool schemas =
+    # 33,019 on a 40,960 window. Over compact_at (32,768), yet the request
+    # is legal -- so the refusal must NOT fire here.
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(33_019)
+    assert cm.cannot_fit_any_history is False
+
+
+def test_fixed_cost_under_the_trigger_still_leaves_room():
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(9_921)  # instructions alone: the pre-#462 reserve
+    assert cm.cannot_fit_any_history is False
+
+
+def test_unreserved_manager_can_fit():
+    assert ContextManager(model_limit=1_000).cannot_fit_any_history is False
+
+
 def test_mechanical_compact_keep_window_shrinks_with_the_reserve():
     # 8 x 1,000-token tool returns.
     history = [FakeMessage(FakeToolReturn("x" * 4_000)) for _ in range(8)]

@@ -41,3 +41,36 @@ class GateRequired(CodingDudeError):
     def __init__(self, command: str):
         self.command = command
         super().__init__(f'gate required for: {command}')
+
+
+class ContextWindowExceeded(CodingDudeError):
+    """The fixed per-request cost fills the model's context window.
+
+    R106 #462: instructions plus tool schemas alone reach `model_limit`, so an
+    empty conversation is already `exceed_context_size_error`. Raised in
+    assembly, before a request the provider would reject.
+    """
+
+    def __init__(
+        self,
+        *,
+        instructions_tokens: int,
+        tool_tokens: int,
+        tool_count: int,
+        model_limit: int,
+        model_name: str,
+    ):
+        self.instructions_tokens = instructions_tokens
+        self.tool_tokens = tool_tokens
+        self.tool_count = tool_count
+        self.model_limit = model_limit
+        self.model_name = model_name
+        overhead = instructions_tokens + tool_tokens
+        super().__init__(
+            f'the request itself does not fit {model_name}: instructions '
+            f'{instructions_tokens:,} + {tool_count} tool schemas '
+            f'{tool_tokens:,} = {overhead:,} tokens against a '
+            f'{model_limit:,}-token window, leaving nothing for the '
+            f'conversation. No history can make this fit — raise the model\'s '
+            f'context window, or reduce the toolset (see ticket #461).'
+        )

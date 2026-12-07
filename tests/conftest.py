@@ -15,9 +15,11 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Shared fixtures: an isolated CodingDude home, a temp Workdir, and an engine."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from helpers import say, scripted
 
 from codingdude.config import load_config
 from codingdude.db import Database
@@ -50,3 +52,28 @@ def workdir(tmp_path) -> Path:
     (w / 'src').mkdir()
     (w / 'src' / 'app.py').write_text('def greet():\n    return "hi"\n')
     return w
+
+
+@pytest.fixture
+async def fixed_cost(db, workdir) -> int:
+    """Instructions + tool schemas for this environment, measured (R106 #462).
+
+    Every request carries this much before a single message, and it depends on
+    the machine (the toolset includes whatever MCP servers are registered). A
+    test that sizes a context window to force compaction must leave room for
+    it, otherwise the run is refused — correctly — instead of running.
+    """
+    config = load_config()
+    config = replace(
+        config, models=replace(config.models, context_limit=1_000_000),
+    )
+    measured = Engine(config=config, db=db)
+    events: list[dict] = []
+    await measured.run(
+        prompt='hi', workdir=workdir, model=scripted(say('ok')),
+        emit=events.append,
+    )
+    return next(
+        e['overhead_tokens'] for e in events
+        if e.get('type') == 'CONTEXT_RESERVED'
+    )

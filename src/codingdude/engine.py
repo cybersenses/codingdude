@@ -42,6 +42,7 @@ from .run_pipeline import (
     PromptAssembler,
     RunServices,
     context_capabilities,
+    operator_model_name,
     shell_bin_for,
 )
 from .tools import (
@@ -418,6 +419,20 @@ class Engine:
 
         return traced
 
+    def _with_failover(self, primary: Model) -> Model:
+        """Wrap a caller-resolved model with the configured failover.
+
+        R106 #462: `FallbackModel` is constructed only in `build_model`, and
+        both frontends resolve the model themselves and hand it in — so the
+        real path returned a bare model and the configured fallback never saw
+        a request (probe: TestModel in, TestModel out). One construction site
+        is kept deliberately: `build_model` already owns the policy of
+        dropping an unbuildable fallback with a warning.
+        """
+        if isinstance(primary, FallbackModel):
+            return primary
+        return self.build_model(main=primary)
+
     def _resolve_run_model(
         self, model: Model | str | None,
         image_path: Path | None, vision_model: Model | None,
@@ -425,12 +440,15 @@ class Engine:
         """The model this run executes on: explicit override > image-vision >
         configured main (+failover)."""
         if isinstance(model, Model):
-            resolved = model
+            resolved = self._with_failover(model)
         elif isinstance(model, str):
             resolved = self.build_model(main=model)
         else:
             resolved = self.build_model()
         if image_path is not None and vision_model is not None:
+            # Not wrapped: the configured text fallback is not known to accept
+            # images, and a fallback that cannot read the picture fails worse
+            # than an honest vision error (R106 #462).
             resolved = vision_model
         return resolved
 
@@ -637,7 +655,7 @@ class Engine:
             phase = self._detect_phase(session_id, workdir)
             prepared = await self._prepare_history(
                 session_id, prompt, model, image_path, vision_model,
-                on_event, traced, boot_event, phase=phase,
+                traced, boot_event, phase=phase,
             )
             cp_holder: list[str] = []
 
@@ -668,7 +686,7 @@ class Engine:
                 test_command=test_command,
                 on_edit=on_edit_dispatch, capture=capture_for_checkpoints,
                 traced=traced, lane=lane, phase=phase,
-                spend_ledger=spend_ledger,
+                spend_ledger=spend_ledger, on_event=on_event,
             )
             try:
                 result = await self._run_agent(
@@ -858,7 +876,6 @@ class Engine:
         model: Model | str | None,
         image_path: Path | None,
         vision_model: Model | None,
-        on_event: Callable[[object], None] | None,
         traced: Callable[[dict], None],
         boot_event: dict,
         phase: PhaseTransition | None = None,
@@ -873,7 +890,7 @@ class Engine:
         if phase is not None:
             resolved = phase.model if phase.model is not None else (
                 self._resolve_run_model(model, image_path, vision_model))
-            model_name = getattr(resolved, 'model_name', str(resolved))
+            model_name = operator_model_name(resolved)
             traced({'type': 'USER_PROMPT', 'text': prompt})
             traced(boot_event)
             traced({'type': 'PHASE_START', 'function': phase.function})
@@ -896,17 +913,19 @@ class Engine:
                 cm=cm,
             )
         resolved = self._resolve_run_model(model, image_path, vision_model)
-        model_name = getattr(resolved, 'model_name', str(resolved))
+        # #462: the window belongs to the model that answers first, not to a
+        # failover wrapper's composite name (see operator_model_name).
+        model_name = operator_model_name(resolved)
 
         history = self._history.load(session_id)
         traced({'type': 'USER_PROMPT', 'text': prompt})
         traced(boot_event)
         cm = self._history.context_manager(model_name)
-        history, compacted = await self._history.maybe_compact(
-            history, resolved, on_event, session_id, cm=cm
-        )
-        if compacted:
-            self._history.persist(session_id, history)
+        # R106 #462: the summarising compaction moved into _assemble_agent.
+        # Its budget is "what is left of the window", and what is left is not
+        # known until the instructions and tool schemas of THIS request are
+        # charged — measuring a history against the whole window here let a
+        # 40,960-token window ship ~33k of tool schemas plus the conversation.
         ctx_stats = cm.usage(history)
         traced({
             'type': 'CONTEXT_USAGE',
@@ -941,6 +960,7 @@ class Engine:
         lane=None,
         phase: PhaseTransition | None = None,
         spend_ledger=None,
+        on_event: Callable[[object], None] | None = None,
     ) -> AgentSpec:
         """Toolsets + instructions + the Agent, and the prompt to feed it."""
         thinking = parse_thinking(self._config.models.thinking)
@@ -1028,26 +1048,72 @@ class Engine:
             # material for the function now staffing the session.
             instructions += '\n\n' + phase.overlay
 
-        # R106 #460: the window is shared. These instructions ride every
-        # request and no message accounts for them, so charge them against
-        # the budget before the guard is built — otherwise compaction
-        # measures history against a window it shares with ~12k tokens of
-        # prompt (a 40,527-token request died on a 24,576 window with the
-        # guard silent: history alone was under compact_at).
-        overhead = prepared.cm.estimate_tokens(instructions)
+        # R106 #460/#462: the window is shared. These instructions AND every
+        # tool schema ride each request and no message accounts for them, so
+        # charge both against the budget before the guard is built —
+        # otherwise compaction measures history against a window it shares
+        # with the prompt (a 40,527-token request died on a 24,576 window with
+        # the guard silent: history alone was under compact_at). #462 measured
+        # the second half: a five-word prompt with 3,586 tokens of history
+        # went out as 45,291 on a 40,960 window, ~31.8k of it tool schemas the
+        # reserve never charged.
+        from .tooloverhead import tool_schema_tokens
+
+        tool_cost = await tool_schema_tokens(
+            toolsets, prepared.resolved, prepared.cm,
+        )
+        for name, error in tool_cost.failures:
+            logger.warning(
+                'tool schemas of %s are missing from the context reserve: %s',
+                name, error,
+            )
+        instructions_tokens = prepared.cm.estimate_tokens(instructions)
+        overhead = instructions_tokens + tool_cost.tokens
         budget = prepared.cm.reserve(overhead)
         traced({
             'type': 'CONTEXT_RESERVED',
             'overhead_tokens': overhead,
+            'instructions_tokens': instructions_tokens,
+            'tool_tokens': tool_cost.tokens,
+            'tool_count': tool_cost.tool_count,
             'window': prepared.cm.model_limit,
             'history_budget': budget,
         })
-        if overhead >= prepared.cm.model_limit:
-            logger.warning(
-                'instructions alone (%d tokens) leave no history budget in a '
-                '%d window — compaction cannot make this request fit',
-                overhead, prepared.cm.model_limit,
+        if prepared.cm.cannot_fit_any_history:
+            # #462: refuse rather than send what the provider must reject. The
+            # fixed cost alone fills the window, so there is no history size
+            # that fits; a provider 400 with a raw payload tells the operator
+            # far less than this.
+            from .errors import ContextWindowExceeded
+
+            raise ContextWindowExceeded(
+                instructions_tokens=instructions_tokens,
+                tool_tokens=tool_cost.tokens,
+                tool_count=tool_cost.tool_count,
+                model_limit=prepared.cm.model_limit,
+                model_name=prepared.model_name,
             )
+
+        # R106 #462: now that the fixed cost is charged, summarise what no
+        # longer fits. Before this move the history was measured against the
+        # whole window, so a 40,960-token model would keep ~32k of history
+        # alongside ~33k of tool schemas and die at the provider instead of
+        # compacting. `maybe_compact` returns the history unchanged when it
+        # fits, so this is a no-op on the common run.
+        prepared.history, compacted = await self._history.maybe_compact(
+            prepared.history, prepared.resolved, on_event, session_id,
+            cm=prepared.cm,
+        )
+        if compacted:
+            self._history.persist(session_id, prepared.history)
+        ctx_stats = prepared.cm.usage(prepared.history)
+        traced({
+            'type': 'CONTEXT_USAGE',
+            'total_tokens': ctx_stats.total_tokens,
+            'model_limit': ctx_stats.model_limit,
+            'usage_percent': round(ctx_stats.usage_percent, 4),
+            'reserved_tokens': ctx_stats.reserved_tokens,
+        })
 
         caps = context_capabilities(
             prepared.cm, traced,
