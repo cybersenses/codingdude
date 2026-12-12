@@ -36,11 +36,19 @@ async def test_agent_md_steers_run(engine, workdir):
     assert 'BANANA' in outcome.output
 
 
-async def test_empty_session_removed_when_run_fails_before_first_reply(engine, workdir):
+async def test_empty_session_removed_when_run_fails_before_first_reply(
+    engine, workdir, monkeypatch,
+):
     from pydantic_ai.exceptions import ModelAPIError
 
     def dead(messages, info):
         raise ModelAPIError(model_name='m', message='boom')
+
+    # R106 #462: the configured failover now reaches a caller-supplied model,
+    # and whether it can be built depends on credentials that other tests
+    # leave in the environment — which would turn this into a real network
+    # retry. This test is about session cleanup, so keep the dead model bare.
+    monkeypatch.setattr(engine, 'build_model', lambda **kwargs: scripted(dead))
 
     import pytest
 
@@ -91,9 +99,16 @@ async def test_compaction_replaces_old_history_past_threshold(engine, workdir, h
     assert len(joined_stored) < 12_000
 
 
-async def test_compaction_triggers_on_token_limit_from_config(home, workdir):
+async def test_compaction_triggers_on_token_limit_from_config(
+    home, workdir, fixed_cost,
+):
     """R3: with compaction_threshold disabled, the ContextManager's token
-    estimate against the configured context_limit triggers compaction."""
+    estimate against the configured context_limit triggers compaction.
+
+    R106 #462: the window must clear the fixed per-request cost first, so the
+    history room is what the threshold is measured against — the numbers below
+    keep the original 1250-vs-80% margin, just above a real floor.
+    """
     import dataclasses
 
     from codingdude.config import load_config
@@ -102,7 +117,10 @@ async def test_compaction_triggers_on_token_limit_from_config(home, workdir):
 
     config = load_config()
     config = dataclasses.replace(
-        config, models=dataclasses.replace(config.models, context_limit=1000)
+        config,
+        models=dataclasses.replace(
+            config.models, context_limit=fixed_cost + 1_200,
+        ),
     )
     db = Database.connect(home)
     engine = Engine(config=config, db=db, compaction_threshold=None)
@@ -112,7 +130,8 @@ async def test_compaction_triggers_on_token_limit_from_config(home, workdir):
 
     from codingdude.messages import encode_messages
 
-    # 5 x 1000 chars = 1250 estimated tokens >= 80% of the 1000-token window.
+    # 5 x 1000 chars = 1250 estimated tokens: past 80% of the 1,200 tokens of
+    # history room this window leaves after the fixed cost (R106 #462).
     for i in range(5):
         db.append_messages(
             session_id,

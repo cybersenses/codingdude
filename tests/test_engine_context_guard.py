@@ -54,16 +54,22 @@ def _responder(calls: list[list]):
     return fn
 
 
-def _engine(db, home, workdir, *, enabled: bool) -> Engine:
+def _engine(db, home, workdir, *, enabled: bool, window: int) -> Engine:
+    """`window` leaves room for the fixed per-request cost (R106 #462).
+
+    A 6,000-token window used to be enough because only instructions were
+    charged; now the tool schemas are too, so the test asks for 6,000 tokens
+    *of history room* on top of whatever this environment actually carries.
+    """
     config = load_config()
     config = replace(config, models=replace(
-        config.models, context_limit=6_000, compact_per_request=enabled))
+        config.models, context_limit=window, compact_per_request=enabled))
     return Engine(config=config, db=db)
 
 
-async def test_engine_guard_compacts_mid_run_growth(db, home, workdir):
+async def test_engine_guard_compacts_mid_run_growth(db, home, workdir, fixed_cost):
     (workdir / "big.txt").write_text("r" * 48_000, encoding="utf-8")
-    guarded = _engine(db, home, workdir, enabled=True)
+    guarded = _engine(db, home, workdir, enabled=True, window=fixed_cost + 6_000)
     calls: list[list] = []
     events: list = []
     outcome = await guarded.run(
@@ -96,9 +102,9 @@ async def test_engine_guard_compacts_mid_run_growth(db, home, workdir):
     assert len(stored_stubs) >= 1
 
 
-async def test_engine_guard_off_keeps_full_return(db, home, workdir):
+async def test_engine_guard_off_keeps_full_return(db, home, workdir, fixed_cost):
     (workdir / "big.txt").write_text("r" * 48_000, encoding="utf-8")
-    ungated = _engine(db, home, workdir, enabled=False)
+    ungated = _engine(db, home, workdir, enabled=False, window=fixed_cost + 6_000)
     calls: list[list] = []
     events: list = []
     await ungated.run(
@@ -116,7 +122,7 @@ async def test_engine_guard_off_keeps_full_return(db, home, workdir):
 
 
 async def test_fix_loop_retry_agent_carries_capabilities(
-    db, home, workdir, monkeypatch,
+    db, home, workdir, monkeypatch, fixed_cost,
 ):
     """R91 #337 review finding: the fix loop's retry agent must carry the
     same capabilities as the main agent — its `message_history` is the
@@ -160,7 +166,9 @@ async def test_fix_loop_retry_agent_carries_capabilities(
         calls.clear()
         constructions.clear()
         events: list = []
-        engine = _engine(db, home, workdir, enabled=enabled)
+        engine = _engine(
+            db, home, workdir, enabled=enabled, window=fixed_cost + 6_000,
+        )
         await engine.run(
             prompt="read big.txt and summarize", workdir=workdir,
             model=scripted(fn), emit=events.append,

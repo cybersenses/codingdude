@@ -47,6 +47,11 @@ def _default_config_toml(lineup: ModelLineup) -> str:
         '# Thinking depth for GLM models: minimal | low | medium | high | xhigh | off\n'
         '# (cost lever: low/medium while testing; unset = provider default)\n'
         '# thinking = "low"\n'
+        '# Per-model context windows in tokens (#463). Keyed by "provider:model"\n'
+        '# or any unique substring of it (longest key wins). Unlike the legacy\n'
+        '# context_limit below, a per-model entry cannot be inherited by a model\n'
+        '# it was never measured for.\n'
+        '# context_limits = { "local:qwen3-8b" = 24576, "deepseek" = 128000 }\n'
         '# Max model requests per run (pydantic-ai default 50 is too low for\n'
         '# long agentic sessions)\n'
         '# request_limit = 500\n'
@@ -124,7 +129,25 @@ class ModelLineup:
     # Context window (tokens) override for the main model. None = inferred
     # from the model name (see context.model_limit_for). Drives compaction
     # timing and the UI context meter.
+    #
+    # #463: this is a ROLE-scoped legacy alias, and the role is "whatever
+    # `main` currently is". Prefer `context_limits` below — a window keyed by
+    # the model it actually describes, which cannot be inherited by a model
+    # that was never measured. Charged only when the endpoint cannot be asked
+    # and no per-model entry exists (see context.model_limit_for).
     context_limit: int | None = None
+    # Context windows (tokens) per model, keyed by `provider:model` or any
+    # unique substring of it; the longest matching key wins, so
+    # `inkling-2-mini-sq-10` beats a bare `inkling` when both are present.
+    # Matching normalises BOTH sides to the bare model name, because a run
+    # resolves a model whose name is bare (`qwen3-8b`) while config speaks
+    # `local:qwen3-8b` — either spelling matches the other.
+    # Wins over everything, including the endpoint probe — the escape hatch
+    # for a server whose advertised n_ctx is not the window you want to
+    # budget (or a provider that cannot be asked at all). Keys contain ':', so
+    # they must be quoted TOML keys:
+    #   context_limits = { "local:qwen3-8b" = 24576, "deepseek" = 128000 }
+    context_limits: dict[str, int] | None = None
     # Max model requests per run. pydantic-ai defaults to 50, which a long
     # agentic session exhausts; raise it so long runs aren't cut off.
     request_limit: int = 500
@@ -353,6 +376,10 @@ class ModelLineupIn(BaseModel):
     thinking: str | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     context_limit: int | None = Field(default=None, ge=1)
+    # #463: per-model windows. Positive token counts only — a 0 or a negative
+    # would collapse the budget to the 1-token floor (ContextManager.available)
+    # and compact every history to nothing.
+    context_limits: dict[str, int] | None = None
     request_limit: int = Field(default=500, ge=1)
     max_cost_usd: float | None = Field(default=None, gt=0)
     max_total_tokens: int | None = Field(default=None, gt=0)
@@ -436,6 +463,17 @@ class ModelLineupIn(BaseModel):
                 raise ValueError(f'pricing[{model}]: unknown keys {sorted(unknown)}')
         return v
 
+    @field_validator('context_limits')
+    @classmethod
+    def _check_context_limits(cls, v: dict[str, int] | None) -> dict[str, int] | None:
+        """#463: refuse a window that would disable the guard it sizes.
+
+        Shares `parse_context_limits` with the config.toml load path — one
+        rule for both boundaries, so a value the file accepts is a value a
+        save accepts.
+        """
+        return parse_context_limits(v, where='context_limits')
+
 
 def models_payload(config: Config) -> dict:
     """JSON-safe config view for GET /config/models: lineup + masked keys.
@@ -468,6 +506,8 @@ def models_payload(config: Config) -> dict:
             'thinking': config.models.thinking,
             'max_tokens': config.models.max_tokens,
             'context_limit': config.models.context_limit,
+            # #463: without it a GET -> PUT round-trip wipes the per-model map.
+            'context_limits': config.models.context_limits,
             'request_limit': config.models.request_limit,
             # R94-B #346: without these the Config panel cannot show a cap, and
             # a GET -> PUT round-trip would silently clear one.
@@ -1133,6 +1173,40 @@ def validate_optional_tokens(value, where: str) -> int | None:
     return int(value)
 
 
+def parse_context_limits(raw, where: str = 'config.toml [models] context_limits') -> dict[str, int] | None:
+    """Validate a per-model context-window map (#463): key -> positive tokens.
+
+    One definition for both boundaries — the config.toml load path and the
+    PUT /config/models save path — so a map the file accepts is a map the UI
+    accepts. Zero and negatives are refused rather than clamped: a 0 window
+    collapses `ContextManager.available` to its 1-token floor and compacts
+    every history to nothing, silently.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f'{where}: expected a table of "model = tokens",'
+            f' got {type(raw).__name__}'
+        )
+    out: dict[str, int] = {}
+    for name, tokens in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f'{where}: model keys must be non-empty strings; got {name!r}'
+            )
+        if isinstance(tokens, bool) or not isinstance(tokens, int):
+            raise ValueError(
+                f'{where}[{name!r}]: expected a whole token count; got {tokens!r}'
+            )
+        if tokens < 1:
+            raise ValueError(
+                f'{where}[{name!r}]: must be at least 1 token; got {tokens}'
+            )
+        out[name.strip()] = tokens
+    return out or None
+
+
 def validate_otlp_endpoint(value, where: str) -> str:
     """An http(s) URL for a local OTel endpoint: the collector, or the viewer.
 
@@ -1332,6 +1406,8 @@ def load_config(home: Path | None = None) -> Config:
             thinking=models.get('thinking', defaults.models.thinking),
             max_tokens=models.get('max_tokens', defaults.models.max_tokens),
             context_limit=models.get('context_limit', defaults.models.context_limit),
+            context_limits=parse_context_limits(
+                models.get('context_limits', defaults.models.context_limits)),
             request_limit=models.get('request_limit', defaults.models.request_limit),
             max_cost_usd=validate_optional_cost(
                 models.get('max_cost_usd', defaults.models.max_cost_usd),
@@ -1469,6 +1545,10 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         'thinking': config.models.thinking,
         'max_tokens': config.models.max_tokens,
         'context_limit': config.models.context_limit,
+        # #463: carried like every other field — dropping it here reset the
+        # per-model windows on any project that pins a `[models]` override,
+        # the same failure R94-B #346 fixed for the ceilings.
+        'context_limits': config.models.context_limits,
         'request_limit': config.models.request_limit,
         # R94-B #346: carried like every other field. Dropping these here reset
         # both ceilings to None on any project with a `[models]` override — a
@@ -1503,6 +1583,7 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         thinking=validated.thinking,
         max_tokens=validated.max_tokens,
         context_limit=validated.context_limit,
+        context_limits=validated.context_limits,
         request_limit=validated.request_limit,
         max_cost_usd=validated.max_cost_usd,
         max_total_tokens=validated.max_total_tokens,

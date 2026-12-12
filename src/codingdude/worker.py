@@ -586,6 +586,20 @@ async def run(args) -> int:
     # #210: per-project [models] overrides from the workdir's .codingdude.toml.
     if args.workdir:
         config = apply_project_models(config, Path(args.workdir).resolve())
+    # #463: ask each configured slot's endpoint what its real window is, once
+    # per worker (= once per run), so a local server restarted with a different
+    # --ctx-size is believed rather than remembered. Off the event loop
+    # (loopback HTTP), best-effort by contract: an endpoint that does not
+    # answer simply stays unmeasured and the explicit map / override / known
+    # table answers instead.
+    from codingdude.context import prime_context_lengths
+
+    measured_windows = await asyncio.to_thread(
+        prime_context_lengths, config.models, config.providers,
+    )
+    if measured_windows:
+        logging.getLogger('codingdude.worker').info(
+            'CONTEXT_PROBED %s', measured_windows)
     # R93-C/R100: tracing is configured by the engine (engine.run), where the
     # session id a run writes to actually exists — #361: doing it here left
     # review mode, headless and eval replay with no spans. The run's own

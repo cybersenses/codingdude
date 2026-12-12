@@ -17,7 +17,10 @@
 import pytest
 
 from codingdude.context import (
+    ASSISTANT_STUB,
+    CLEARED_STUB,
     ContextManager,
+    _head_tail,
     mechanical_compact,
     model_limit_for,
 )
@@ -166,7 +169,13 @@ def test_mechanical_compact_stubs_big_returns_inside_the_window():
     # Budget walk: newest 3 tiny messages, then 3 big returns fill the
     # 3000-token budget; returns 4 and 5 are stubbed (still inside any
     # message-count window — the window would have kept all five).
-    assert cleared == 2
+    # #463: two oldest big returns stubbed (indices 1-2 of the walk) AND the
+    # stale assistant text at index 0 reclaimed — prose older than the budget
+    # window is now reclaimed too, which is why the count is 3, not 2.
+    assert [m.parts[0].content for m in compacted[1:3]] == [CLEARED_STUB] * 2
+    assert compacted[0].parts[0].content == ASSISTANT_STUB
+    assert compacted[3:] == history[3:]
+    assert cleared == 3
 
 
 def test_mechanical_compact_noop_under_threshold():
@@ -209,6 +218,58 @@ def test_mechanical_compact_does_not_mutate_input():
     assert [list(m.parts) for m in history] == snapshot
 
 
+def test_mechanical_compact_keeps_the_tail_of_an_oversized_return():
+    """#463: the verdict lives at the END of a pytest / mypy / ruff log.
+
+    The old head-only slice kept the first N chars and dropped exactly the
+    line that proves the claim. Head+tail — the policy the harness band
+    already uses — keeps both ends and drops the middle.
+    """
+    cm = ContextManager(model_limit=10_000)
+    body = "x" * 40_000
+    history = [
+        FakeMessage(FakeToolReturn(body + "7 passed in 1.2s")),
+        FakeMessage(FakePart("now")),
+    ]
+    compacted, _ = mechanical_compact(history, cm, max_part_chars=8000)
+    kept = compacted[0].parts[0].content
+    assert "7 passed in 1.2s" in kept   # the verdict survives
+    assert "x" * 100 in kept            # and so does the head
+    assert len(kept) <= 8000 + 100      # cap + markers
+
+
+def test_head_tail_stays_bounded_at_the_ratio_extremes():
+    """#463 review: a ratio that computes to a zero tail must not disable it.
+
+    `text[-0:]` is the WHOLE string, so an unclamped `limit - head` returned
+    the input plus the marker - truncation silently off, which is the one
+    thing the helper exists to prevent.
+    """
+    text = "x" * 5_000
+    for ratio in (0.0, 0.5, 1.0):
+        kept = _head_tail(text, 1_000, tail_ratio=ratio)
+        assert len(kept) <= 1_100            # limit + marker
+        assert 'middle dropped' in kept      # it really did drop the middle
+        assert kept.endswith("x")            # the tail (the verdict) survives
+
+
+def test_mechanical_compact_reclaims_old_assistant_text():
+    """#463: assistant prose was a reclamation blind spot.
+
+    Only tool returns were ever stubbed, so a history whose bulk was model
+    narration overflowed with the guard silent. Old prose becomes a stub; the
+    newest message keeps its text verbatim.
+    """
+    cm = ContextManager(model_limit=6_000)
+    history = [FakeMessage(FakePart("plan " * 4000)) for _ in range(4)]
+    history += [FakeMessage(FakePart("live turn", "user-prompt"))]
+    assert cm.usage(history).needs_compaction
+    compacted, cleared = mechanical_compact(history, cm)
+    assert cleared == len(history) - 1
+    assert compacted[0].parts[0].content == ASSISTANT_STUB
+    assert compacted[-1].parts[0].content == "live turn"
+
+
 # R106 #460: instructions ride every request but no message accounts for
 # them, so a budget measured against the whole window is a lie. The
 # measured failure: 40,527-token request, 24,576 window, ~11.6k of it
@@ -246,6 +307,40 @@ def test_reserve_returns_the_budget_and_never_collapses_it():
     # maximally aggressive compaction, never 0 (which would disable the
     # guard) and never more than the window.
     assert cm.reserve(5_000) == 1
+
+
+def test_fixed_cost_filling_the_window_cannot_fit_any_history():
+    """R106 #462: the measured run carried 41,695 of fixed cost (9,921
+    instructions + ~31.8k tool schemas) against a 40,960 window -- the
+    request itself was already illegal, no history size could save it."""
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(41_695)
+    assert cm.cannot_fit_any_history is True
+
+
+def test_fixed_cost_at_the_window_cannot_fit_any_history():
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(40_960)
+    assert cm.cannot_fit_any_history is True
+
+
+def test_fixed_cost_past_the_trigger_still_fits_a_small_conversation():
+    # Measured on this repo: 4,781 instructions + 28,238 tool schemas =
+    # 33,019 on a 40,960 window. Over compact_at (32,768), yet the request
+    # is legal -- so the refusal must NOT fire here.
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(33_019)
+    assert cm.cannot_fit_any_history is False
+
+
+def test_fixed_cost_under_the_trigger_still_leaves_room():
+    cm = ContextManager(model_limit=40_960, compact_at=0.80)
+    cm.reserve(9_921)  # instructions alone: the pre-#462 reserve
+    assert cm.cannot_fit_any_history is False
+
+
+def test_unreserved_manager_can_fit():
+    assert ContextManager(model_limit=1_000).cannot_fit_any_history is False
 
 
 def test_mechanical_compact_keep_window_shrinks_with_the_reserve():

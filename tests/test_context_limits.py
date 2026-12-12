@@ -1,0 +1,345 @@
+# CodingDude - a personal coding agent.
+# Copyright (C) 2025 Cyberflex (https://www.cyberflex.io)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""#463: per-model context windows — the operator map and the endpoint probe.
+
+The bug these pin: `models.context_limit` is keyed by ROLE (whatever `main`
+resolves to), so repointing `main` at a server with a different window
+inherited the number written for the previous model. A window now comes from
+the model it describes — the operator's map first, the connection second.
+"""
+import json
+from dataclasses import replace
+
+import pytest
+
+from codingdude.config import ModelLineup, parse_context_limits
+from codingdude.context import (
+    DEFAULT_MODEL_LIMIT,
+    explicit_model_limit,
+    model_limit_for,
+    prime_context_lengths,
+    probe_context_length,
+    reset_probe_cache,
+)
+
+
+class FakeProvider:
+    def __init__(self, base_url=None):
+        self.base_url = base_url
+
+
+@pytest.fixture(autouse=True)
+def _clean_probe_cache():
+    reset_probe_cache()
+    yield
+    reset_probe_cache()
+
+
+def _transport(routes: dict):
+    """A fake HTTP GET: url -> (status, body). Anything else 404s."""
+    def send(url, headers, body):
+        for suffix, response in routes.items():
+            if url.endswith(suffix):
+                return response
+        return 404, ''
+    return send
+
+
+STRATA_MODELS = (
+    200,
+    json.dumps({'data': [{
+        'id': 'inkling-2-mini-sq-10',
+        'context_length': 131_072,
+        'max_model_len': 131_072,
+        'meta': {'n_ctx': 131_072},
+    }]}),
+)
+
+
+# --- the operator map -------------------------------------------------------
+
+
+def test_explicit_map_wins_over_the_legacy_override():
+    limits = {'local:inkling-2-mini-sq-10': 131_072}
+    assert model_limit_for('local:inkling-2-mini-sq-10', 40_960, limits) == 131_072
+
+
+def test_the_longest_matching_key_wins():
+    limits = {'inkling': 32_768, 'inkling-2-mini-sq-10': 131_072}
+    assert explicit_model_limit('local:inkling-2-mini-sq-10', limits) == 131_072
+    assert explicit_model_limit('local:inkling-other', limits) == 32_768
+
+
+def test_the_map_is_case_insensitive_for_substring_keys():
+    limits = {'INKLING': 65_536}
+    assert explicit_model_limit('local:inkling-2-mini-sq-10', limits) == 65_536
+
+
+def test_an_unmatched_map_entry_is_not_a_window():
+    assert explicit_model_limit('deepseek:deepseek-flash', {'inkling': 1}) is None
+    assert explicit_model_limit('deepseek:deepseek-flash', None) is None
+
+
+def test_unknown_model_falls_back_to_the_table_then_the_default():
+    assert model_limit_for('deepseek:deepseek-flash') == 128_000
+    assert model_limit_for('nobody:something-unknown') == DEFAULT_MODEL_LIMIT
+
+
+def test_the_legacy_override_still_answers_when_nothing_is_measured():
+    # Today's behaviour for a config nobody has touched: main is the local
+    # qwen3-8b on a dead port, so nothing measures it and the override holds.
+    assert model_limit_for('local:qwen3-8b', 40_960) == 40_960
+
+
+# --- the connection ---------------------------------------------------------
+
+
+def test_probe_reads_the_advertised_window():
+    transport = _transport({'/v1/models': STRATA_MODELS})
+    assert probe_context_length(
+        'http://127.0.0.1:8080/v1', 'inkling-2-mini-sq-10', transport=transport,
+    ) == 131_072
+
+
+def test_probe_reads_vllm_max_model_len():
+    transport = _transport({
+        '/v1/models': (200, json.dumps(
+            {'data': [{'id': 'm', 'max_model_len': 32_768}]})),
+    })
+    assert probe_context_length('http://127.0.0.1:1/v1', 'm', transport=transport) == 32_768
+
+
+def test_probe_falls_back_to_llama_cpp_props():
+    # llama.cpp lists no window on /v1/models; /props carries n_ctx.
+    transport = _transport({
+        '/v1/models': (200, json.dumps({'data': [{'id': 'qwen3-8b'}]})),
+        '/props': (200, json.dumps(
+            {'default_generation_settings': {'n_ctx': 24_576}})),
+    })
+    assert probe_context_length(
+        'http://127.0.0.1:9931/v1', 'qwen3-8b', transport=transport,
+    ) == 24_576
+
+
+@pytest.mark.parametrize('routes', [
+    {},                                                        # nothing answers
+    {'/v1/models': (500, 'boom')},                             # server error
+    {'/v1/models': (200, 'not json')},                         # garbage
+    {'/v1/models': (200, json.dumps({'data': [{'id': 'm'}]}))},  # no window
+])
+def test_probe_is_fail_open(routes):
+    assert probe_context_length(
+        'http://127.0.0.1:1/v1', 'm', transport=_transport(routes)
+    ) is None
+
+
+def test_probe_survives_a_transport_that_raises():
+    def boom(url, headers, body):
+        raise OSError('connection refused')
+
+    assert probe_context_length('http://127.0.0.1:1/v1', 'm', transport=boom) is None
+
+
+def test_prime_measures_each_configured_slot_once():
+    lineup = ModelLineup(
+        main='local:inkling-2-mini-sq-10',
+        subagent='deepseek:deepseek-flash',
+        fallback='deepseek:deepseek-flash',
+        vision='local:inkling-2-mini-sq-10',
+    )
+    providers = {
+        'local': FakeProvider('http://127.0.0.1:8080/v1'),
+        'deepseek': FakeProvider('https://api.deepseek.com/v1'),
+    }
+    calls = []
+
+    def send(url, headers, body):
+        calls.append(url)
+        return STRATA_MODELS
+
+    measured = prime_context_lengths(lineup, providers, transport=send)
+    assert measured == {'local:inkling-2-mini-sq-10': 131_072}
+    # The remote provider is never probed: its window is in the name table,
+    # and a boot stall per run is not worth re-asking. The vision slot reuses
+    # the main slot's provider:model, so it is measured once.
+    assert calls == ['http://127.0.0.1:8080/v1/models']
+
+
+def test_a_measured_window_beats_the_legacy_override():
+    """The defect in one test: repointing main must not inherit 40960."""
+    lineup = ModelLineup(
+        main='local:inkling-2-mini-sq-10',
+        subagent='deepseek:deepseek-flash',
+        fallback='deepseek:deepseek-flash',
+    )
+    providers = {'local': FakeProvider('http://127.0.0.1:8080/v1')}
+    prime_context_lengths(
+        lineup, providers, transport=_transport({'/v1/models': STRATA_MODELS}),
+    )
+    assert model_limit_for('local:inkling-2-mini-sq-10', 40_960) == 131_072
+
+
+def test_the_run_seam_passes_a_bare_name_and_still_resolves_the_window(home):
+    """The shape the app actually calls with — the first cut failed here.
+
+    `context_manager_for` is handed the resolved model's `model_name`, which
+    is bare (`inkling-2-mini-sq-10`), while config and the probe cache speak
+    `provider:model`. Comparing the full key against the bare name made both
+    the map and the probe inert at the one seam that matters, leaving the
+    stale 40,960 override in charge of a 131,072 server.
+    """
+    from codingdude.config import load_config
+    from codingdude.run_pipeline import RunServices, context_manager_for
+
+    home.mkdir(parents=True)
+    (home / 'config.toml').write_text(
+        '[models]\n'
+        'main = "local:inkling-2-mini-sq-10"\n'
+        'subagent = "deepseek:deepseek-flash"\n'
+        'fallback = "deepseek:deepseek-flash"\n'
+        'context_limit = 40960\n'
+        'context_limits = { "local:inkling-2-mini-sq-10" = 98304 }\n'
+        '\n[providers.local]\n'
+        'base_url = "http://127.0.0.1:8080/v1"\n',
+        encoding='utf-8',
+    )
+    config = load_config(home)
+    services = RunServices(
+        config=config, db=None, config_home=home,
+        extraction_model=lambda: None,
+    )
+
+    # No map entry: the probe answers, not the stale override.
+    bare_config = replace(config, models=replace(config.models, context_limits=None))
+    bare_services = RunServices(
+        config=bare_config, db=None, config_home=home,
+        extraction_model=lambda: None,
+    )
+    prime_context_lengths(
+        config.models, config.providers,
+        transport=_transport({'/v1/models': STRATA_MODELS}),
+    )
+    assert context_manager_for(
+        bare_services, 'inkling-2-mini-sq-10').model_limit == 131_072
+    # The operator's map wins over both, on the same bare name.
+    assert context_manager_for(
+        services, 'inkling-2-mini-sq-10').model_limit == 98_304
+
+
+def test_a_bare_key_matches_a_prefixed_name_and_vice_versa():
+    assert explicit_model_limit('local:qwen3-8b', {'qwen3-8b': 24_576}) == 24_576
+    assert explicit_model_limit('qwen3-8b', {'local:qwen3-8b': 24_576}) == 24_576
+    assert explicit_model_limit(
+        'fallback:qwen3-8b,deepseek-flash', {'qwen3-8b': 24_576},
+    ) == 24_576
+
+
+def test_an_explicit_map_still_beats_a_measured_window():
+    """Escape hatch: a server that advertises more than you want to budget."""
+    lineup = ModelLineup(
+        main='local:inkling-2-mini-sq-10',
+        subagent='deepseek:deepseek-flash',
+        fallback='deepseek:deepseek-flash',
+    )
+    prime_context_lengths(
+        lineup, {'local': FakeProvider('http://127.0.0.1:8080/v1')},
+        transport=_transport({'/v1/models': STRATA_MODELS}),
+    )
+    assert model_limit_for(
+        'local:inkling-2-mini-sq-10', None, {'inkling-2-mini-sq-10': 49_152},
+    ) == 49_152
+
+
+def test_prime_skips_slots_without_a_base_url():
+    lineup = ModelLineup(
+        main='local:qwen3-8b',
+        subagent='deepseek:deepseek-flash',
+        fallback='deepseek:deepseek-flash',
+    )
+    assert prime_context_lengths(lineup, {'local': FakeProvider(None)}) == {}
+    assert model_limit_for('local:qwen3-8b', 40_960) == 40_960  # unchanged
+
+
+# --- config boundary --------------------------------------------------------
+
+
+def test_parse_context_limits_accepts_and_trims():
+    assert parse_context_limits({' local:qwen3-8b ': 24_576}) == {
+        'local:qwen3-8b': 24_576,
+    }
+
+
+@pytest.mark.parametrize('raw', [0, -1, True, 'yes', 1.5])
+def test_parse_context_limits_rejects_a_non_positive_window(raw):
+    # A 0 window collapses the history budget to the 1-token floor and
+    # compacts everything to nothing — refuse instead of clamping.
+    with pytest.raises(ValueError):
+        parse_context_limits({'qwen3-8b': raw})
+
+
+def test_parse_context_limits_rejects_a_wrong_shape():
+    with pytest.raises(ValueError):
+        parse_context_limits(['qwen3-8b'])
+    with pytest.raises(ValueError):
+        parse_context_limits({'': 1024})
+
+
+def test_parse_context_limits_passes_none_and_empty_through():
+    assert parse_context_limits(None) is None
+    assert parse_context_limits({}) is None
+
+
+def test_the_map_survives_a_get_put_round_trip(home):
+    """A GET -> PUT must not wipe it — the failure R94-B #346 fixed once.
+
+    `models_payload` feeds the Config panel: a key missing from the payload is
+    a key the panel cannot show, and an unchanged save then clears it.
+    """
+    from codingdude.config import ModelLineupIn, load_config, models_payload
+
+    home.mkdir(parents=True)
+    (home / 'config.toml').write_text(
+        '[models]\ncontext_limits = { "local:qwen3-8b" = 24576 }\n',
+        encoding='utf-8',
+    )
+    config = load_config(home)
+    assert config.models.context_limits == {'local:qwen3-8b': 24_576}
+
+    payload = models_payload(config)['models']
+    assert payload['context_limits'] == {'local:qwen3-8b': 24_576}
+    # And the save-side boundary accepts exactly what the payload carries.
+    assert ModelLineupIn(**{
+        k: v for k, v in payload.items() if k in ModelLineupIn.model_fields
+    }).context_limits == {'local:qwen3-8b': 24_576}
+
+
+def test_a_project_models_override_keeps_the_map(home):
+    """Dropping it in the project merge reset per-model windows silently."""
+    from codingdude.config import apply_project_models, load_config
+
+    home.mkdir(parents=True)
+    (home / 'config.toml').write_text(
+        '[models]\ncontext_limits = { "local:qwen3-8b" = 24576 }\n',
+        encoding='utf-8',
+    )
+    workdir = home / 'proj'
+    workdir.mkdir()
+    (workdir / '.codingdude.toml').write_text(
+        '[models]\nrequest_limit = 42\n', encoding='utf-8',
+    )
+    merged = apply_project_models(load_config(home), workdir)
+    assert merged.models.request_limit == 42
+    assert merged.models.context_limits == {'local:qwen3-8b': 24_576}

@@ -1962,7 +1962,7 @@ Real tree: with `cwd` set to protax the server returned protax's own modules (it
 **Scope.** Bind the spawn (generic `cwd`, authored value wins, `url` entries untouched, display config unmodified) and prove it reaches the child process, not just the config JSON. The stale-index refresh keeps its workdir-only meaning: boot guarantees a workdir index exists, so the index it refreshes is the one codegraph will serve. Not in scope: `roots=` plumbing, and the CLI version (v1.5.0 installed, v1.6.7 available - a vendor upgrade is a separate decision).
 
 ## R106 — The compaction budget must see the whole request, not just the messages
-**Status:** open
+**Status:** in_progress
 
 ## Problem
 
