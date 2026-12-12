@@ -53,16 +53,83 @@ _MODEL_LIMITS: tuple[tuple[str, int], ...] = (
 )
 
 
-def model_limit_for(name: str, override: int | None = None) -> int:
+def model_limit_for(
+    name: str,
+    override: int | None = None,
+    limits: dict[str, int] | None = None,
+) -> int:
     """Context window (tokens) for a `provider:model` name.
 
-    An explicit `models.context_limit` config override always wins; otherwise
-    the known-limits table applies; otherwise the default.
+    Precedence (#463), most specific fact first:
+
+    1. `models.context_limits` entry for this model — exact key, else the
+       longest substring key. An operator statement about *this* model.
+    2. A window probed from the model's own endpoint (`prime_context_lengths`)
+       — measured truth from the connection. Nothing is asked here: the probe
+       cache is filled once at worker boot, so this stays a dict lookup.
+    3. `models.context_limit` when it applies — the legacy ROLE-scoped alias
+       (`context.override_applies`). Only reached when nothing could be
+       measured, so repointing `main` at a server that answers for itself no
+       longer inherits the number written for the previous model (#463).
+    4. The known-limits table, matched on the name.
+    5. `DEFAULT_MODEL_LIMIT`.
     """
+    explicit = explicit_model_limit(name, limits)
+    if explicit is not None:
+        return explicit
+    # The cache is keyed by the configured `provider:model`, the caller passes
+    # the resolved bare name (or `fallback:<a>,<b>` for a wrapper) — match on
+    # the bare form rather than an exact dict get.
+    probed = _match_window(name, _PROBED_LIMITS)
+    if probed:
+        return probed
     if override:
         return override
     known = known_model_limit(name)
     return DEFAULT_MODEL_LIMIT if known is None else known
+
+
+def explicit_model_limit(name: str, limits: dict[str, int] | None) -> int | None:
+    """The operator's per-model window for `name`, or None.
+
+    Matching is on the BARE model form (`_match_window`), because the run
+    resolves a model whose `model_name` is `qwen3-8b` while config speaks
+    `local:qwen3-8b`. A map keyed the documented way must therefore still
+    match the bare name it describes — measured defect, not a nicety: the
+    first cut compared the full key against the bare name, so every
+    `provider:model` key was inert at the run seam.
+    """
+    return _match_window(name, limits)
+
+
+def _bare(name: str) -> str:
+    """`local:qwen3-8b` -> `qwen3-8b`; a bare name is returned unchanged."""
+    return str(name).split(':', 1)[-1].strip().lower()
+
+
+def _match_window(name: str, mapping: dict | None) -> int | None:
+    """The window for `name` from a name-keyed map, matched on bare names.
+
+    Exact bare match first (a definitive answer, so it returns immediately),
+    then the longest key that is a substring of the bare name — the
+    "any unique substring" rule, most specific first. Both sides are compared
+    bare because config and the probe cache speak `provider:model` while the
+    resolved model reports only the model id (`override_applies` relies on the
+    same normalisation).
+    """
+    if not mapping:
+        return None
+    bare = _bare(name)
+    best: tuple[int, int] | None = None
+    for key, window in mapping.items():
+        key_bare = _bare(key)
+        if not key_bare:
+            continue
+        if key_bare == bare:
+            return window
+        if key_bare in bare and (best is None or len(key_bare) > best[0]):
+            best = (len(key_bare), window)
+    return None if best is None else best[1]
 
 
 def known_model_limit(name: str) -> int | None:
@@ -72,6 +139,172 @@ def known_model_limit(name: str) -> int | None:
         if needle in lower:
             return limit
     return None
+
+
+#: Windows measured from a live endpoint, keyed by the `provider:model` name
+#: the run resolves. Filled once per worker process by
+#: `prime_context_lengths`; a cache read is all `model_limit_for` ever does.
+_PROBED_LIMITS: dict[str, int] = {}
+
+#: Where an advertised window can sit in an OpenAI-compatible `/models`
+#: entry, in priority order. Covered: llama.cpp (`meta.n_ctx`), vLLM / strata
+#: (`max_model_len`), and the flattened OpenAI-compatible shapes.
+_ADVERTISED_LIMIT_KEYS: tuple[str, ...] = (
+    'context_length', 'max_model_len', 'context_window', 'max_context_length',
+)
+
+
+def _is_loopback(base_url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(base_url).hostname or '').lower()
+    return host in ('localhost', '127.0.0.1', '::1')
+
+
+def _http_get(url: str, headers: dict, _body: None) -> tuple[int, str]:
+    """Minimal GET: (status, body). Injectable seam for the probe tests."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    cls = (
+        http.client.HTTPSConnection if parts.scheme == 'https'
+        else http.client.HTTPConnection
+    )
+    conn = cls(parts.netloc, timeout=1.5)
+    path = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
+    try:
+        conn.request('GET', path, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read(65_536).decode('utf-8', 'replace')
+    finally:
+        conn.close()
+
+
+def _limit_from_models_entry(entry: dict) -> int | None:
+    """The advertised window inside one `/models` entry, if it carries one."""
+    for key in _ADVERTISED_LIMIT_KEYS:
+        value = entry.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    for container in ('limit', 'meta'):
+        inner = entry.get(container)
+        if not isinstance(inner, dict):
+            continue
+        for key in ('context', 'n_ctx'):
+            value = inner.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    return None
+
+
+def probe_context_length(
+    base_url: str,
+    model: str,
+    *,
+    timeout: float = 1.5,
+    transport=None,
+) -> int | None:
+    """Ask an OpenAI-compatible endpoint for this model's real window.
+
+    `GET {base_url}/models` and read the advertised window; fall back to
+    llama.cpp's `GET /props` (`default_generation_settings.n_ctx`) for servers
+    that list no window at all. Returns None on anything unexpected — a
+    discovery helper must never be the reason a run fails.
+
+    Scope ceiling: only loopback endpoints are probed (`_is_loopback` is
+    enforced by `prime_context_lengths`), because a cloud window is already in
+    `_MODEL_LIMITS` and a remote OpenAI-compatible server is not worth a boot
+    stall on every run. ponytail: loopback only; widen when a remote
+    OpenAI-compatible server's real window starts mattering.
+    """
+    import json
+
+    send = transport or _http_get
+    root = base_url.rstrip('/')
+    try:
+        status, body = send(root + '/models', {}, None)
+    except OSError:
+        return None
+    if status == 200:
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        data = payload.get('data') if isinstance(payload, dict) else None
+        if isinstance(data, list):
+            entries = [e for e in data if isinstance(e, dict)]
+            exact = [e for e in entries if e.get('id') == model]
+            for entry in (exact or entries[:1]):
+                found = _limit_from_models_entry(entry)
+                if found:
+                    return found
+    # llama.cpp serves /props next to /v1; strip the version segment.
+    props_root = root[:-3] if root.endswith('/v1') else root
+    try:
+        status, body = send(props_root + '/props', {}, None)
+    except OSError:
+        return None
+    if status != 200:
+        return None
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    settings = (
+        payload.get('default_generation_settings')
+        if isinstance(payload, dict) else None
+    )
+    if isinstance(settings, dict):
+        n_ctx = settings.get('n_ctx')
+        if isinstance(n_ctx, int) and not isinstance(n_ctx, bool) and n_ctx > 0:
+            return n_ctx
+    return None
+
+
+def prime_context_lengths(
+    lineup,
+    providers: dict,
+    *,
+    timeout: float = 1.5,
+    transport=None,
+) -> dict[str, int]:
+    """Measure the window of every configured slot once, per worker process.
+
+    Called at worker boot — a worker is one run, so the cache is per-run truth
+    and a llama-server restarted with a different `--ctx-size` is picked up on
+    the next run instead of being remembered across it. Best-effort by
+    contract: a slot whose endpoint is down or silent simply stays unmeasured
+    and `model_limit_for` falls through to the override / known table.
+
+    Returns `{provider:model: window}` for what was measured (loggable).
+    """
+    names: list[str] = []
+    for value in (
+        getattr(lineup, 'main', None), getattr(lineup, 'subagent', None),
+        getattr(lineup, 'fallback', None), getattr(lineup, 'vision', None),
+    ):
+        if value and ':' in value and value not in names:
+            names.append(value)
+    measured: dict[str, int] = {}
+    for name in names:
+        provider, _, model = name.partition(':')
+        definition = (providers or {}).get(provider)
+        base_url = getattr(definition, 'base_url', None) if definition else None
+        if not base_url or not _is_loopback(base_url):
+            continue
+        window = probe_context_length(
+            base_url, model, timeout=timeout, transport=transport,
+        )
+        if window:
+            _PROBED_LIMITS[name] = window
+            measured[name] = window
+    return measured
+
+
+def reset_probe_cache() -> None:
+    """Forget measured windows (tests; also the seam for a manual re-probe)."""
+    _PROBED_LIMITS.clear()
 
 
 @dataclass(frozen=True)
@@ -263,6 +496,28 @@ CLEARED_STUB = "[earlier tool result cleared to reclaim context]"
 _TRUNCATED_MARK = "…[truncated to reclaim context]"
 
 
+#: Marker for an oversized part whose middle was dropped (#463). ASCII, so it
+#: survives any transport; the two ends are what carry a verdict.
+_MIDDLE_MARK = "\n...[middle dropped]...\n"
+#: What an old assistant text part is replaced with (#463).
+ASSISTANT_STUB = "[earlier assistant text cleared to reclaim context]"
+
+
+def _head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
+    """Keep both ends of an oversized text and drop the middle (#463).
+
+    The old slice kept the first `limit` chars, which threw away exactly the
+    lines that prove a claim: pytest, mypy and ruff all report at the END of
+    their output. `tooloverhead`'s harness band already truncates with
+    `TruncationStrategy.head_tail`; this is that policy for our own pass, so
+    the two truncators in one run cannot disagree again.
+    """
+    if len(text) <= limit:
+        return text
+    head = int(limit * (1 - tail_ratio))
+    return text[:head] + _MIDDLE_MARK + text[-(limit - head):]
+
+
 def mechanical_compact(
     messages,
     cm: ContextManager,
@@ -281,7 +536,8 @@ def mechanical_compact(
     tool-return sizes vary wildly (the deepseek-400 shape). Tool-return
     parts past the budget are replaced by `CLEARED_STUB`; any oversized
     tool-return part is truncated to `max_part_chars` with a marker
-    regardless of age. Parts are never dropped — tool-call/result pairing
+    regardless of age; assistant text older than the budget becomes
+    `ASSISTANT_STUB`. Parts are never dropped — tool-call/result pairing
     must survive pydantic-ai's history validation — and user-prompt parts
     stay verbatim wherever they sit. The input list and its messages are
     not mutated.
@@ -311,12 +567,26 @@ def mechanical_compact(
         for part in parts:
             kind = getattr(part, "part_kind", "")
             content = getattr(part, "content", None)
+            if kind == "text" and isinstance(content, str) and content:
+                # #463: assistant narration is the other unbounded region — the
+                # walk above only ever reclaimed tool returns, so a history
+                # whose bulk was model prose overflowed with the guard silent.
+                # Older-than-the-window only: the recent messages carry the
+                # live turn and keep their text verbatim.
+                if i < budget_start:
+                    new_parts.append(_replaced_part(part, ASSISTANT_STUB))
+                    changed = True
+                else:
+                    new_parts.append(part)
+                continue
             if kind != "tool-return" or not isinstance(content, str):
                 new_parts.append(part)
                 continue
             if len(content) > max_part_chars:
                 new_parts.append(
-                    _replaced_part(part, content[:max_part_chars] + _TRUNCATED_MARK)
+                    _replaced_part(
+                        part, _head_tail(content, max_part_chars) + _TRUNCATED_MARK
+                    )
                 )
                 changed = True
             elif i < budget_start:

@@ -328,7 +328,12 @@ def context_manager_for(services: RunServices, model_name: str) -> ContextManage
         models.context_limit
         if override_applies(models.main, model_name) else None
     )
-    return ContextManager(model_limit=model_limit_for(model_name, override))
+    # #463: the per-model map is the operator's explicit fact and the probe
+    # cache holds what the endpoint reported; both are consulted (in that
+    # order) ahead of the role-scoped legacy override.
+    return ContextManager(
+        model_limit=model_limit_for(model_name, override, models.context_limits)
+    )
 
 
 def override_applies(configured_main: str | None, model_name: str) -> bool:
@@ -538,14 +543,19 @@ class HistoryManager:
         return context_manager_for(self._services, model_name)
 
     async def maybe_compact(self, history, resolved: Model, on_event,
-                            session_id: str, cm=None):
+                            session_id: str, cm=None, traced=None):
         """Compact old turns into a summary when history approaches the
         model's context window (token-based) or the legacy char threshold.
 
+        #463: the pass is TARGET-driven, not trigger-driven. One summary used
+        to be the whole answer, so a history grown on a 131k model and then
+        run on an 8k one came back still over budget and died at the provider
+        — the switchover case. The ladder now re-measures after each round and
+        repeats (bounded to two summary rounds), then hands the remainder to
+        `mechanical_compact`, which is LLM-free and always gets the last word.
+
         Returns (history, compacted?) — compacted True means history changed.
         """
-        if len(history) < 3:
-            return history, False
         over_tokens = cm is not None and cm.usage(history).needs_compaction
         from .messages import encode_messages
 
@@ -556,6 +566,46 @@ class HistoryManager:
         if not (over_tokens or over_chars):
             return history, False
 
+        before = cm.total_tokens(history) if cm is not None else 0
+        changed_any = False
+        for _ in range(2 if cm is not None else 1):
+            if len(history) < 3:
+                break
+            history, changed = await self._summarise_round(
+                history, resolved, on_event, session_id, cm,
+            )
+            if not changed:
+                break
+            changed_any = True
+            if cm is None or not cm.usage(history).needs_compaction:
+                break
+        if cm is not None:
+            # The LLM-free pass is the floor of the ladder: cheap, and the
+            # only thing that reclaims a history whose bulk is a handful of
+            # oversized parts (a summary cannot shrink those).
+            trimmed, cleared = mechanical_compact(history, cm)
+            if cleared:
+                history, changed_any = trimmed, True
+        if traced is not None and (changed_any or over_tokens):
+            # Emitted even when nothing changed: a history the ladder cannot
+            # reclaim (ten oversized user prompts, say) is exactly what the
+            # operator must see, and a silent no-op reads as "it fitted".
+            traced({
+                'type': 'CONTEXT_TRIMMED',
+                'before_tokens': before,
+                'after_tokens': cm.total_tokens(history) if cm is not None else 0,
+                'window': cm.model_limit if cm is not None else 0,
+                'history_budget': cm.available if cm is not None else 0,
+                'model': operator_model_name(resolved),
+                # False means the history is STILL over the trigger: the
+                # parts that remain are ones the ladder refuses to drop.
+                'fits': cm is None or not cm.usage(history).needs_compaction,
+            })
+        return history, changed_any
+
+    async def _summarise_round(self, history, resolved: Model, on_event,
+                               session_id: str, cm):
+        """One summarise-and-keep round. Returns (history, changed?)."""
         from pydantic_ai.messages import ModelRequest, UserPromptPart
 
         # Importance-based retention (R3): recent + high-importance messages
@@ -571,22 +621,29 @@ class HistoryManager:
         else:
             old = [history[i] for i in summarise_idx]
             keep = [history[i] for i in keep_idx]
+        if not old:
+            return history, False
         digest = '\n'.join(
             f'- {p.content}'
             for m in old
             for p in m.parts
             if hasattr(p, 'content') and p.content
         )
+        # #463: a switch TO a small local model is exactly when the run's own
+        # model is least able to digest the history it has to shed. The
+        # extraction slot is the configured "do the aux work" model, so the
+        # trim runs there and falls back to the run's model only if unset.
+        summary_model = self._services.extraction_model or resolved
         summarizer: Agent = Agent(
             name='compaction',
-            model=resolved, capabilities=one_shot_capabilities(self._services))
+            model=summary_model, capabilities=one_shot_capabilities(self._services))
         summary_result = await summarizer.run(
             'Summarize the key facts and decisions of this conversation '
             f'for continuity, in at most 200 words:\n\n{digest[:8000]}',
             usage_limits=self._services.ceiling_limits(),
         )
         summary = summary_result.output
-        self._services.record_model_usage(session_id, resolved, summary_result.usage)
+        self._services.record_model_usage(session_id, summary_model, summary_result.usage)
         # RAG: the summary becomes retrievable Memory, so facts that fell out
         # of the window resurface in future runs' instructions (R3).
         try:

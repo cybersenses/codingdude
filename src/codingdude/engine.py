@@ -1102,7 +1102,7 @@ class Engine:
         # fits, so this is a no-op on the common run.
         prepared.history, compacted = await self._history.maybe_compact(
             prepared.history, prepared.resolved, on_event, session_id,
-            cm=prepared.cm,
+            cm=prepared.cm, traced=traced,
         )
         if compacted:
             self._history.persist(session_id, prepared.history)

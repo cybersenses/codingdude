@@ -17,6 +17,8 @@
 import pytest
 
 from codingdude.context import (
+    ASSISTANT_STUB,
+    CLEARED_STUB,
     ContextManager,
     mechanical_compact,
     model_limit_for,
@@ -166,7 +168,13 @@ def test_mechanical_compact_stubs_big_returns_inside_the_window():
     # Budget walk: newest 3 tiny messages, then 3 big returns fill the
     # 3000-token budget; returns 4 and 5 are stubbed (still inside any
     # message-count window — the window would have kept all five).
-    assert cleared == 2
+    # #463: two oldest big returns stubbed (indices 1-2 of the walk) AND the
+    # stale assistant text at index 0 reclaimed — prose older than the budget
+    # window is now reclaimed too, which is why the count is 3, not 2.
+    assert [m.parts[0].content for m in compacted[1:3]] == [CLEARED_STUB] * 2
+    assert compacted[0].parts[0].content == ASSISTANT_STUB
+    assert compacted[3:] == history[3:]
+    assert cleared == 3
 
 
 def test_mechanical_compact_noop_under_threshold():
@@ -207,6 +215,43 @@ def test_mechanical_compact_does_not_mutate_input():
     snapshot = [list(m.parts) for m in history]
     mechanical_compact(history, cm)
     assert [list(m.parts) for m in history] == snapshot
+
+
+def test_mechanical_compact_keeps_the_tail_of_an_oversized_return():
+    """#463: the verdict lives at the END of a pytest / mypy / ruff log.
+
+    The old head-only slice kept the first N chars and dropped exactly the
+    line that proves the claim. Head+tail — the policy the harness band
+    already uses — keeps both ends and drops the middle.
+    """
+    cm = ContextManager(model_limit=10_000)
+    body = "x" * 40_000
+    history = [
+        FakeMessage(FakeToolReturn(body + "7 passed in 1.2s")),
+        FakeMessage(FakePart("now")),
+    ]
+    compacted, _ = mechanical_compact(history, cm, max_part_chars=8000)
+    kept = compacted[0].parts[0].content
+    assert "7 passed in 1.2s" in kept   # the verdict survives
+    assert "x" * 100 in kept            # and so does the head
+    assert len(kept) <= 8000 + 100      # cap + markers
+
+
+def test_mechanical_compact_reclaims_old_assistant_text():
+    """#463: assistant prose was a reclamation blind spot.
+
+    Only tool returns were ever stubbed, so a history whose bulk was model
+    narration overflowed with the guard silent. Old prose becomes a stub; the
+    newest message keeps its text verbatim.
+    """
+    cm = ContextManager(model_limit=6_000)
+    history = [FakeMessage(FakePart("plan " * 4000)) for _ in range(4)]
+    history += [FakeMessage(FakePart("live turn", "user-prompt"))]
+    assert cm.usage(history).needs_compaction
+    compacted, cleared = mechanical_compact(history, cm)
+    assert cleared == len(history) - 1
+    assert compacted[0].parts[0].content == ASSISTANT_STUB
+    assert compacted[-1].parts[0].content == "live turn"
 
 
 # R106 #460: instructions ride every request but no message accounts for
