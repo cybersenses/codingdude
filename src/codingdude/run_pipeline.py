@@ -351,12 +351,11 @@ def override_applies(configured_main: str | None, model_name: str) -> bool:
     reports a bare name (`qwen3-8b`) where config has `local:qwen3-8b`, so
     names are compared after the provider prefix.
     """
-    from .context import known_model_limit
+    from .context import bare_model_name, known_model_limit
 
-    def bare(name: str) -> str:
-        return name.split(':', 1)[-1].strip().lower()
-
-    if configured_main and bare(configured_main) == bare(model_name):
+    if configured_main and bare_model_name(configured_main) == bare_model_name(
+        model_name
+    ):
         return True
     return known_model_limit(model_name) is None
 

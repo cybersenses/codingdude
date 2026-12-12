@@ -20,6 +20,7 @@ from codingdude.context import (
     ASSISTANT_STUB,
     CLEARED_STUB,
     ContextManager,
+    _head_tail,
     mechanical_compact,
     model_limit_for,
 )
@@ -235,6 +236,21 @@ def test_mechanical_compact_keeps_the_tail_of_an_oversized_return():
     assert "7 passed in 1.2s" in kept   # the verdict survives
     assert "x" * 100 in kept            # and so does the head
     assert len(kept) <= 8000 + 100      # cap + markers
+
+
+def test_head_tail_stays_bounded_at_the_ratio_extremes():
+    """#463 review: a ratio that computes to a zero tail must not disable it.
+
+    `text[-0:]` is the WHOLE string, so an unclamped `limit - head` returned
+    the input plus the marker - truncation silently off, which is the one
+    thing the helper exists to prevent.
+    """
+    text = "x" * 5_000
+    for ratio in (0.0, 0.5, 1.0):
+        kept = _head_tail(text, 1_000, tail_ratio=ratio)
+        assert len(kept) <= 1_100            # limit + marker
+        assert 'middle dropped' in kept      # it really did drop the middle
+        assert kept.endswith("x")            # the tail (the verdict) survives
 
 
 def test_mechanical_compact_reclaims_old_assistant_text():

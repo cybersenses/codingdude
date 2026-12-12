@@ -159,4 +159,3 @@ def test_window_is_taken_from_the_model_that_answers_first():
 
     assert operator_model_name(wrapped) == primary.model_name
     assert operator_model_name(primary) == primary.model_name
-

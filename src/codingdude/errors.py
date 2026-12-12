@@ -72,5 +72,5 @@ class ContextWindowExceeded(CodingDudeError):
             f'{tool_tokens:,} = {overhead:,} tokens against a '
             f'{model_limit:,}-token window, leaving nothing for the '
             f'conversation. No history can make this fit — raise the model\'s '
-            f'context window, or reduce the toolset (see ticket #461).'
+            f'context window, or reduce the toolset (see ticket #464).'
         )

@@ -102,8 +102,16 @@ def explicit_model_limit(name: str, limits: dict[str, int] | None) -> int | None
     return _match_window(name, limits)
 
 
-def _bare(name: str) -> str:
-    """`local:qwen3-8b` -> `qwen3-8b`; a bare name is returned unchanged."""
+def bare_model_name(name: str) -> str:
+    """`local:qwen3-8b` -> `qwen3-8b`; a bare name is returned unchanged.
+
+    The one place that answers "which model is this?" for name-matching: the
+    run resolves a model whose `model_name` is bare while config and the probe
+    cache speak `provider:model`, so both sides of every window/override lookup
+    are compared through here (measured defect in #463 — the first cut compared
+    the full key against the bare name and every `provider:model` key was
+    inert at the run seam).
+    """
     return str(name).split(':', 1)[-1].strip().lower()
 
 
@@ -119,10 +127,10 @@ def _match_window(name: str, mapping: dict | None) -> int | None:
     """
     if not mapping:
         return None
-    bare = _bare(name)
+    bare = bare_model_name(name)
     best: tuple[int, int] | None = None
     for key, window in mapping.items():
-        key_bare = _bare(key)
+        key_bare = bare_model_name(key)
         if not key_bare:
             continue
         if key_bare == bare:
@@ -515,7 +523,11 @@ def _head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
     if len(text) <= limit:
         return text
     head = int(limit * (1 - tail_ratio))
-    return text[:head] + _MIDDLE_MARK + text[-(limit - head):]
+    # At least one char at each end. `text[-0:]` is the WHOLE string, so a
+    # tail_ratio of 0 would otherwise return the input plus the marker —
+    # truncation silently disabled by an argument.
+    tail = max(1, limit - head)
+    return text[:head] + _MIDDLE_MARK + text[-tail:]
 
 
 def mechanical_compact(

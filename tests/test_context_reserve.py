@@ -73,4 +73,4 @@ async def test_a_request_that_cannot_fit_is_refused_before_it_is_sent(
     message = str(error)
     assert 'tool schemas' in message
     assert 'raise the model' in message
-    assert '#461' in message
+    assert '#464' in message
