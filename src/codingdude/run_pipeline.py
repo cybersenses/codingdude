@@ -517,9 +517,8 @@ def supports_thinking(model: Model) -> bool:
 class HistoryManager:
     """Load, compact, persist and account for run history."""
 
-    def __init__(self, services: RunServices, compaction_threshold: int | None) -> None:
+    def __init__(self, services: RunServices) -> None:
         self._services = services
-        self._compaction_threshold = compaction_threshold
 
     def load(self, session_id: str) -> list:
         """Decoded, sanitized history for the session (may be empty)."""
@@ -542,65 +541,62 @@ class HistoryManager:
         return context_manager_for(self._services, model_name)
 
     async def maybe_compact(self, history, resolved: Model, on_event,
-                            session_id: str, cm=None, traced=None):
-        """Compact old turns into a summary when history approaches the
-        model's context window (token-based) or the legacy char threshold.
+                                session_id: str, cm: ContextManager, traced=None):
+            """Compact old turns into a summary when history approaches the
+            model's context window (token-based, target-driven).
 
-        #463: the pass is TARGET-driven, not trigger-driven. One summary used
-        to be the whole answer, so a history grown on a 131k model and then
-        run on an 8k one came back still over budget and died at the provider
-        — the switchover case. The ladder now re-measures after each round and
-        repeats (bounded to two summary rounds), then hands the remainder to
-        `mechanical_compact`, which is LLM-free and always gets the last word.
+            #463: the pass is TARGET-driven, not trigger-driven. One summary used
+            to be the whole answer, so a history grown on a 131k model and then
+            run on an 8k one came back still over budget and died at the provider
+            — the switchover case. The ladder now re-measures after each round and
+            repeats (bounded to two summary rounds), then hands the remainder to
+            `mechanical_compact`, which is LLM-free and always gets the last word.
 
-        Returns (history, compacted?) — compacted True means history changed.
-        """
-        over_tokens = cm is not None and cm.usage(history).needs_compaction
-        from .messages import encode_messages
+            #465: the chars-based proxy trigger was deleted. The per-request
+            ContextManager is the single trigger — it is the size of what is
+            left of the window after the run's fixed cost, so reclaim fires only
+            when the history actually fits no longer.
 
-        over_chars = (
-            self._compaction_threshold is not None
-            and sum(len(encode_messages([m])) for m in history) > self._compaction_threshold
-        )
-        if not (over_tokens or over_chars):
-            return history, False
+            Returns (history, compacted?) — compacted True means history changed.
+            """
+            if not cm.usage(history).needs_compaction:
+                return history, False
 
-        before = cm.total_tokens(history) if cm is not None else 0
-        changed_any = False
-        for _ in range(2 if cm is not None else 1):
-            if len(history) < 3:
-                break
-            history, changed = await self._summarise_round(
-                history, resolved, on_event, session_id, cm,
-            )
-            if not changed:
-                break
-            changed_any = True
-            if cm is None or not cm.usage(history).needs_compaction:
-                break
-        if cm is not None:
+            before = cm.total_tokens(history)
+            changed_any = False
+            for _ in range(2):
+                if len(history) < 3:
+                    break
+                history, changed = await self._summarise_round(
+                    history, resolved, on_event, session_id, cm,
+                )
+                if not changed:
+                    break
+                changed_any = True
+                if not cm.usage(history).needs_compaction:
+                    break
             # The LLM-free pass is the floor of the ladder: cheap, and the
             # only thing that reclaims a history whose bulk is a handful of
             # oversized parts (a summary cannot shrink those).
             trimmed, cleared = mechanical_compact(history, cm)
             if cleared:
                 history, changed_any = trimmed, True
-        if traced is not None and (changed_any or over_tokens):
-            # Emitted even when nothing changed: a history the ladder cannot
-            # reclaim (ten oversized user prompts, say) is exactly what the
-            # operator must see, and a silent no-op reads as "it fitted".
-            traced({
-                'type': 'CONTEXT_TRIMMED',
-                'before_tokens': before,
-                'after_tokens': cm.total_tokens(history) if cm is not None else 0,
-                'window': cm.model_limit if cm is not None else 0,
-                'history_budget': cm.available if cm is not None else 0,
-                'model': operator_model_name(resolved),
-                # False means the history is STILL over the trigger: the
-                # parts that remain are ones the ladder refuses to drop.
-                'fits': cm is None or not cm.usage(history).needs_compaction,
-            })
-        return history, changed_any
+            if traced is not None:
+                # Emitted even when nothing changed: a history the ladder cannot
+                # reclaim (ten oversized user prompts, say) is exactly what the
+                # operator must see, and a silent no-op reads as "it fitted".
+                traced({
+                    'type': 'CONTEXT_TRIMMED',
+                    'before_tokens': before,
+                    'after_tokens': cm.total_tokens(history),
+                    'window': cm.model_limit,
+                    'history_budget': cm.available,
+                    'model': operator_model_name(resolved),
+                    # False means the history is STILL over the trigger: the
+                    # parts that remain are ones the ladder refuses to drop.
+                    'fits': not cm.usage(history).needs_compaction,
+                })
+            return history, changed_any
 
     async def _summarise_round(self, history, resolved: Model, on_event,
                                session_id: str, cm):
@@ -609,9 +605,7 @@ class HistoryManager:
 
         # Importance-based retention (R3): recent + high-importance messages
         # stay verbatim; everything else is summarised.
-        keep_idx, summarise_idx = cm.plan_compaction(history) if cm is not None else (
-            [len(history) - 1], list(range(len(history) - 1))
-        )
+        keep_idx, summarise_idx = cm.plan_compaction(history)
         if not summarise_idx:
             # Everything scored as recent/high-importance (e.g. a history of
             # short user prompts): retention would keep the overflow, so fall

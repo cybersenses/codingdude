@@ -58,52 +58,10 @@ async def test_empty_session_removed_when_run_fails_before_first_reply(
     assert engine._db.list_sessions(workdir) == []
 
 
-async def test_compaction_replaces_old_history_past_threshold(engine, workdir, home):
-    from codingdude.config import load_config
-    from codingdude.db import Database
-    from codingdude.engine import Engine
-
-    db = Database.connect(home)
-    engine = Engine(config=load_config(), db=db, compaction_threshold=100)
-    session_id = db.create_session(workdir, title='long session')
-
-    # Stuff history with large past messages.
-    from pydantic_ai.messages import ModelRequest, UserPromptPart
-
-    from codingdude.messages import encode_messages
-
-    big = 'x' * 500
-    for i in range(5):
-        db.append_messages(
-            session_id,
-            encode_messages([ModelRequest(parts=[UserPromptPart(content=f'{i} {big}')])]),
-        )
-
-    def echo_count(messages, info):
-        return ModelResponse(parts=[TextPart(content=f'history={len(messages)}')])
-
-    outcome = await engine.run(
-        prompt='continue',
-        workdir=workdir,
-        session_id=session_id,
-        model=scripted(echo_count),
-    )
-    assert outcome.output.startswith('history=')
-    # After compaction the stored history is much smaller than the 5 big messages.
-    stored = db.load_messages(session_id)
-    # Instruction text shifts the stored byte total (see comment in the test
-    # below) — assert on content, not a brittle absolute size: compaction must
-    # not keep all five big messages verbatim.
-    joined_stored = '\n'.join(stored)
-    assert joined_stored.count('x' * 500) < 5
-    assert len(joined_stored) < 12_000
-
-
 async def test_compaction_triggers_on_token_limit_from_config(
     home, workdir, fixed_cost,
 ):
-    """R3: with compaction_threshold disabled, the ContextManager's token
-    estimate against the configured context_limit triggers compaction.
+    """R3: the ContextManager's token estimate against the configured context_limit triggers compaction.
 
     R106 #462: the window must clear the fixed per-request cost first, so the
     history room is what the threshold is measured against — the numbers below
@@ -123,7 +81,7 @@ async def test_compaction_triggers_on_token_limit_from_config(
         ),
     )
     db = Database.connect(home)
-    engine = Engine(config=config, db=db, compaction_threshold=None)
+    engine = Engine(config=config, db=db)
     session_id = db.create_session(workdir, title='token session')
 
     from pydantic_ai.messages import ModelRequest, UserPromptPart

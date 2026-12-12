@@ -202,15 +202,12 @@ class Engine:
         self,
         config: Config,
         db: Database,
-        compaction_threshold: int | None = 80_000,
         extraction_model: Model | None = None,
         budget_cap_usd: float | None = None,
         embedder=None,
     ):
         self._config = config
         self._db = db
-        # History payload size (chars) after which old turns are compacted.
-        self._compaction_threshold = compaction_threshold
         # Cheap model that extracts missed facts into Memory post-session.
         # Set through the public `extraction_model` property, never poked directly.
         self._extraction_model = extraction_model
@@ -232,7 +229,7 @@ class Engine:
             budget_cap_usd=budget_cap_usd,
         )
         self._prompts = PromptAssembler()
-        self._history = HistoryManager(self._services, compaction_threshold)
+        self._history = HistoryManager(self._services)
         self._post = PostRunPipeline(self._services)
         # Background post-run tails, keyed by session (drained before the
         # next turn so extraction lands before it can matter).
