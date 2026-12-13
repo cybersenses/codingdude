@@ -2441,8 +2441,233 @@ Consequence, stated plainly: a successful probe now beats a stale override, so r
 
 **Left open deliberately.** (1) Only loopback endpoints are probed; a remote OpenAI-compatible server falls back to the name table. (2) Retry-with-trim after a genuine `exceed_context_size_error` is still missing - the provider reports `n_prompt_tokens` and `n_ctx`, and `CONTEXT_TRIMMED`'s `fits: false` is exactly the signal it would key off; #462 recorded the same gap. (3) The end-to-end worker run against the 131k server is not proven here: the running server holds pre-#463 code and restarting it is the operator's call, not the agent's.
 
+## R106 #465 - the chars proxy was a second trigger nobody chose
+
+**The inconsistency this closes.** `Engine(compaction_threshold=80_000)` charged a *character* count against the session history and summarised when it crossed, `or`-ed into `HistoryManager.maybe_compact`'s target guard. It was unreachable from config: `worker.py` and `cli.py` both construct `Engine` without the argument, so the default was the only value it ever had. 80,000 chars is ~20,000 tokens (the same 4-chars-per-token estimate the reserve uses), which on a 131,072-token window is 15% of the window and fires on the second turn at this repo's session sizes. The result is one LLM round plus the detail loss of a summary, paid 3.8x earlier than the token guard asks - and, worse, the proxy made the real guard unreadable: the first #463 switchover harness trimmed on the *control* run, where no window changed, and made "no trim when nothing changed" look broken. Two triggers answered one question, and the wrong one answered first.
+
+**Decision: delete the proxy, keep one trigger.** The per-request `ContextManager` is the only trigger, because it is the only object that knows the model's window (`model_limit`), the run's fixed cost (`reserved`: instructions + tool schemas) and therefore the history room actually left (`available`). A chars figure knows none of those three, so it cannot be the thing that decides when to reclaim.
+
+- `engine.Engine.__init__` loses the `compaction_threshold` parameter and its attribute; `HistoryManager(self._services)` is constructed with services only.
+- `run_pipeline.HistoryManager.__init__` loses the parameter; `maybe_compact(..., cm: ContextManager, ...)` now *requires* `cm` instead of defaulting to `None`. Every caller already passed one (`engine._assemble_agent` passes `prepared.cm`), so the signature tells the truth rather than adding a constraint. The `cm is None` branches in `_summarise_round` and in the trace record went with it.
+- The `over_chars` computation - and the `encode_messages` import it alone needed inside that method - is deleted. `mechanical_compact` stays where it was: the LLM-free floor of the ladder, always run after the summary rounds.
+- `CONTEXT_TRIMMED` is now emitted on every trimmed call. The old condition was `changed_any or over_tokens`; with the proxy gone, reaching the trace at all means the token target was crossed, so a history the ladder cannot reclaim still reports `fits: false` instead of reading as "it fitted".
+
+**Tests deleted with the feature, and why that is not lost coverage.** `tests/test_lifecycle.py::test_compaction_replaces_old_history_past_threshold` (threshold=100) and `tests/test_switchover_trim.py::test_an_unpriced_run_still_trims` (threshold=1000, `cm=None`) existed only to pin the chars path - the second says so in its own docstring. The token path stays pinned by `test_compaction_triggers_on_token_limit_from_config` (real run, configured window) and the five `test_switchover_trim.py` cases (target-driven ladder, summariser choice, unreclaimable history, fits-left-alone, switchover landing).
+
+**Verification (Windows, this session).** `uv run pytest -q tests/test_switchover_trim.py tests/test_lifecycle.py` -> 8 passed in 8.16s. `uv run ruff check src tests` -> All checks passed. `uv run mypy` -> Success: no issues found in 87 source files. Full suite `uv run pytest -q` -> 1750 passed, 1 skipped in 1021.56s (exit 0; 1751 before this change, less the two char-path tests). End-to-end on the live local server (port 8080, `inkling-2-mini-sq-10`, probed window 131,072), same production seam as #463, `EXIT=0`:
+
+- run 1, control (no window change): **0** `CONTEXT_TRIMMED` events. Before this ticket the identical run trimmed on the 80k-char proxy - this is the regression proof, not a re-run.
+- run 2, switch to a pinned 65,536 window: **1** trim, `before_tokens 34,510 -> after_tokens 10,214`, `window 65536`, `fits: true`, run completed ('switched'). The summariser ran on the extraction slot, then the mechanical pass landed it.
+- run 3, switch back to the full window: **0** trims; the trimmed history fits the larger window unchanged.
+- `RESULT {"control_trims": 0, "switch_trims": 1, "pin": 65536, "tax": 24765, "windows": [65536], "fits": [true], "switch_back_trims": 0, "verdict": "PASS"}`.
+
+**One measured inconsistency this surfaced, deliberately not fixed here.** The "fixed" per-request tax is not fixed. Two consecutive runs of this commit reported `CONTEXT_RESERVED` overhead **35,284** tokens (159 tools) and **24,765** tokens (instructions 6,363 + tool schemas 18,402, 114 tools). The difference is which MCP servers answered inside their boot window; a server that fails to boot is reported to the model by `mcp_status_block` and simply stops contributing schemas. The reserve is right per run - it measures what this run actually ships - while any statement of "the tax is N" is only true of one boot. That variance is #464's subject (MCP schemas loaded on demand), not this ticket's.
+
+## R106 #466/#467/#461/#464 - the closing four: recover, size, bound, defer
+
+Four gaps were left open by #462/#463/#465, and each one closed the same way:
+measure what the failing path actually does before writing the fix. Two of the
+four diagnoses in the tickets were **wrong**, and only the measurement showed it.
+
+**#466 - retry-with-trim (new).** The guard's `CONTEXT_RESERVED` is an estimate
+(measured 0.97-1.11 bias, and far worse in the overflow case), so an estimate
+that comes out low used to end the run at the provider even though the provider
+had just said how much to remove. `errors.context_overflow_from` recognises an
+overflow from **either** route, because the type alone is not enough: pydantic-ai
+raises `ModelContextWindowExceededError` only for the phrasings it knows, and the
+local server used for the proof words it differently - observed verbatim, HTTP
+400, `request exceeds the context window: prompt (153021 tokens) leaves no room
+to answer in the context (131072); requests are never truncated`, which
+pydantic-ai classifies as a plain `ModelRequestRejectedError`. The detector
+therefore matches provider text for a `ModelAPIError` only (a tool's own message
+about a context window is not a rejection) and parses the two numbers when they
+are present.
+
+`Engine._trim_after_overflow` then trims **mechanically only** (`force=True` skips
+`needs_compaction`: after a rejection "it fits" is exactly the answer that cannot
+be trusted) and gives `_run_agent` exactly one retry. The target is computed in
+the provider's units, not ours: `bias = reported_prompt / estimated_history`
+turns the reported prompt back into estimator units, so the budget kept is the
+one the provider will accept. The bias is symmetric inside a 0.25-4 band, and
+the target window is the smaller of our configuration and the provider's own
+report - both corrections were measured in, see the section below. One
+retry, never a loop - a second identical refusal means the trim cannot make it
+fit, and repeating it would spend money on a request already refused. `None` from
+the seam (nothing reclaimable - e.g. the bulk is a single user prompt, which the
+pass never touches) re-raises the original error rather than resending it.
+
+**#467 - mid-run failover.** #463 sized the run's `ContextManager` from the model
+that answers *first* (`operator_model_name` deliberately unwraps a `FallbackModel`).
+That is right for the primary and wrong the moment the fallback answers with a
+smaller window: the guard kept measuring against the larger one. `run_pipeline.failover_names(resolved)`
+is the complementary question - which windows can this run end up on - and
+`context_manager_for(services, name, chain=...)` takes the **minimum**. With no
+chain the number is exactly the primary's (byte-compatible with the common
+single-model case); a *larger* fallback buys no headroom on the primary.
+`ContextManager.windows` records the pair(s) and `CONTEXT_RESERVED` gains
+`failover_windows` only when there is a chain, so the number the run compacted
+against is explainable from the trace alone.
+
+**#461 - corrected diagnosis, then the real fix.** The ticket blamed tool-schema
+overhead and named four MCP servers. **Measured and wrong:** `_review_impl`
+builds `build_toolset(workdir, read_only=True)`, which registers exactly four
+functions, and the static request is ~2,777 tokens (persona 579 chars, directives
+capped 2,000, diff capped 8,000, four tool schemas 133). The overflow was **tool
+returns**: `tools.MAX_READ_BYTES` is 256 KB, so one `read_file` may deliver ~64k
+tokens in a single return, and one-shot agents carried *no* context accounting at
+all (`one_shot_capabilities` is caching only). 47,224 - 2,777 ~ 44,447 tokens
+~ 178 KB of file text: one or two large returns, not schemas. Reproduced as a
+test first: the old wiring fails at **65,612** prompt tokens against a 4,096
+window, and passes once the reviewer carries what the main run already has -
+`one_shot_context_manager` (the #463 per-model table, charged with the reviewer's
+own fixed cost) plus `context_capabilities(cm, per_request=True)`, which brings
+the mechanical guard *and* the bounded tool output, reused rather than copied.
+The evaluator has the identical shape (one-shot, read-only repo surface,
+caching-only capabilities) so it took the same two lines - that is the sibling
+sweep, not scope creep.
+
+**#464 - deferred MCP schemas.** Measured live through the same seam the reserve
+uses: 80 MCP tools cost **21,228** estimated tokens on every request, whether or
+not the run touched MCP. pydantic-ai 2.68 already ships the mechanism
+(`DeferredLoadingToolset` + the auto-injected `ToolSearch` capability), so this
+is adoption: `plugins.build_all` wraps each healthy MCP toolset (behind
+`models.defer_mcp_tools`, default on), and `tooloverhead.tool_schema_tokens`
+stops charging a `defer_loading=True` definition, because it is not on the wire
+until revealed - without that rule the reserve would keep charging exactly the
+tax the deferral removes and the saving would be invisible where it matters.
+Measured after: the same 80 tools charge **0** tokens (`deferred_count` 80),
+total tool tokens fall from 28,990 to ~7.8k. The load-bearing assumption was
+proven rather than assumed - a scripted model calls `search_tools`, is offered
+the hidden tool, calls it, and completes - because if discovery did not work the
+deferral would silently remove MCP from the run instead of trading tax for a step.
+`CONTEXT_RESERVED` gains `deferred_tool_count` when anything is held back.
+
+**Consistency swept with the change.** The manual documented `compact_per_request`
+but never `context_limits` (#463), so both it and `defer_mcp_tools` now have rows
+plus a `Context windows` section stating the resolution order (explicit map ->
+loopback probe -> role-scoped legacy override -> name table -> default) and that
+a failover chain budgets the smaller window. Two MCP tests encoded the pre-#464
+contract (a tool callable without discovery) and now pin both branches of the
+switch instead - one exercises discovery, one sets `defer_mcp_tools = false`,
+which is what that escape hatch is for.
+
+**Verification (this session).** `uv run pytest -q` -> **1771 passed, 1 skipped**
+(exit 0, 747.98s). `uv run ruff check src tests` -> All checks passed.
+`uv run mypy` -> Success: no issues found in 87 source files. Red proofs, not
+assertions: the reviewer test fails at 65,612 prompt tokens with the protections
+removed; the overflow detector is pinned on the verbatim server body; the
+deferral measurement is before/after on the same 80 tools.
 
 
 
+## R106 #466 again - the retry was unreachable, and the trim over-cut
 
-
+`CONTEXT_RETRY` was proven by unit tests and by an e2e of the seam it calls, and
+was still wrong in production: four defects in a row, each visible only because
+the previous one was cleared. Measured on the live local server (131,072 window)
+through a proxy that replays the provider's own recorded 400 once.
+
+**Defect 1 - the fallback ate the refusal.** With the configured chain armed (the
+resolved model reports as `fallback:inkling-2-mini-sq-10,deepseek-flash`), the
+injected 400 produced a **completed** run: one local request, `CONTEXT_RETRY`
+**0**, and the answer came from `deepseek-flash` in the cloud. pydantic-ai's
+`FallbackModel` defaults to `fallback_on=Exception`, so an overflow was a failover
+trigger rather than a trim trigger: the engine's handler never saw the error and
+the run escalated to a remote paid model instead of shedding context.
+`build_model` now passes `fallback_on=_failover_on`, which excludes exactly one
+thing - `context_overflow_from(exc) is not None` - so the refusal stays on the
+model that made it and reaches `_trim_after_overflow`. A second refusal then
+stands, which is the one-retry contract the seam already had.
+
+**Defect 2 - the target was our pin, not the provider's window.**
+`_trim_after_overflow` computed `target_total = 0.7 * cm.model_limit`. With a
+`context_limits` pin of 350,000 over a server that refused at 131,072, the plan
+was to trim to 245,000 - which "fit" as far as the estimator was concerned, so
+`mechanical_compact` cleared **nothing**, the seam returned `None` and the
+refusal stood. The provider has just said no at ITS number; that number is the
+only target true for both sides. `window = min(cm.model_limit, overflow.window)`
+when the report carries one, and `CONTEXT_RETRY` now records the chosen
+`target_window` next to `provider_window` so the difference is visible.
+
+**Defect 3 - the bias only ever inflated.** `bias = max(1.0, reported / estimated)`
+assumed the estimator undercounts. Measured the other way round: estimated
+**174,138** against a reported **153,021** (bias 0.81). Clamped to 1 the trim
+overshoots by exactly the error, which is the wrong direction to be wrong in when
+what is being computed is "how much may I keep". The band is now 0.25-4, both
+directions.
+
+**Defect 4 - a fixed cap is a lie about the budget.** `mechanical_compact` cut any
+oversized tool return to 8,000 characters. On the retry's real shape (one 650k-char
+tool return, ~82k-token keep budget) that turned a 174,138-token history into a
+**2,045**-token one: 97% of the room the trim was allowed to keep, discarded for
+nothing. `max_part_chars=None` now means "what the budget allows" - `_part_cap`
+splits what is left after every other message between the oversized parts, floor
+`DEFAULT_PART_CHARS` - and the two pre-request call sites pass `DEFAULT_PART_CHARS`
+explicitly to keep the guard's bounded per-part cost: there the estimate is
+trustworthy and a tight per-part cap is the point, in the retry it is neither.
+
+**Measured after (e2e, proxy replaying the recorded body once, chain armed).**
+`752,337` bytes refused -> `CONTEXT_RETRY` with `target_window 131072` (the
+provider's, not the 350,000 pin), `estimate_bias 0.81`, `keep_fraction 0.291`,
+`cleared_parts 1`, `estimated_after 98,455` -> retry `449,612` bytes **accepted by
+the real server**, run completes `recovered`, exit 0. The same script before these
+fixes gave 63,971 bytes (over-cut) with the chain dropped, and no retry at all
+with the chain armed.
+
+**Verification (this session).** `uv run pytest -q` -> **1778 passed, 1 skipped**
+(exit 0, 946.06s); three `tests/test_server.py` worker-timeout tests failed in that
+full run and pass in isolation and as a whole file (40 passed) - load-sensitive,
+untouched by this diff, recorded rather than hidden. `uv run ruff check src tests`
+-> All checks passed. `uv run mypy` -> Success: no issues found in 87 source files.
+New tests: an overflow is not a failover trigger (with the default predicate as the
+control that reproduces the swallowing), the target window is the provider's, the
+bias is allowed below 1, the part cap follows the budget and keeps the tail, and
+the cap's split between several oversized returns.
+
+**Review round after the push.** Seven findings on the standards axis, six fixed
+here: `_trim_after_overflow` typed (`PreparedRun`, `Exception` - it was the one
+method with non-trivial arithmetic mypy could not check at its seam); the bias
+band became `_OVERFLOW_BIAS_MIN`/`_MAX` instead of inline literals; the
+`DEFAULT_PART_CHARS` comment no longer claims the cap grows when the two guard
+call sites pin it; the measured refusal body lives once in `tests/helpers.py`
+instead of twice under two names; the split arithmetic gained the n>1 case it
+never reached; and three bare `8000`s became the constant they mean. The seventh
+(both harness files monkeypatch `HistoryManager.load`/`persist` and stand in a
+private `_Prepared` for `PreparedRun`) is recorded, not fixed: it predates this
+commit, and the e2e exercises the real ones against a real database.
+
+**Honest limit.** The trim still cannot rescue a history whose bulk is user prompts
+or a fixed cost that alone exceeds the window; `None` from the seam stands the
+original error, and the cloud escalation the fallback used to perform silently is
+now a failure the operator sees.
+### CI caught a fifth: an armed fallback ate the error, and the resume with it
+
+The push went red on three `tests/test_server.py` worker tests that pass in
+isolation. Reproduced in five minutes by pairing files: `uv run pytest
+tests/test_config_api.py tests/test_server.py -q` -> 3 failed, 56 passed, and
+green after the fix (59 passed). The mechanism, not the test, was the finding.
+
+An earlier config test writes provider secrets into its tmp home, and
+`apply_provider_keys` mirrors them into the process environment, so by the time
+`test_server.py` runs the configured fallback is constructible. The chain is
+then armed around every scripted test model, and each failure arrives as
+`FallbackExceptionGroup: All models from FallbackModel failed (2 sub-exceptions)`.
+Two consequences, both operator-visible:
+
+- the `RUN_ERROR` message stopped naming the cause - a model-request timeout and
+  a tool-origin "command timed out after 300s" both arrived as that summary;
+- `_is_transport_timeout` matched the model-request wording, so the #305 single
+  auto-resume stopped recognising a transport timeout at all (`AUTO_RESUMED`
+  0 where 1 was required).
+
+`worker._root_causes` flattens a chain (recursively, via `exceptions`), and both
+consumers ask it: `_error_text` joins the distinct causes in chain order for the
+terminal event, and the resume predicate asks every member. `tests/test_server.py`'s
+fixture now drops `ZAI_API_KEY`/`DEEPSEEK_API_KEY` so a leaked key cannot arm a
+chain in a file whose models are all scripted - the root leak (two config test
+files setting `CODEDUDE_HOME` and provider keys into the process environment
+without cleanup) stays open as a test-hygiene ticket, because fixing it means
+threading `monkeypatch` through ~20 call sites in files this PR does not touch.
+
+[probe: uv run pytest tests/test_config_api.py tests/test_server.py -q -> 59
+passed in 297.64s after the fix, 3 failed before it]

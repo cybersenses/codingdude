@@ -30,7 +30,7 @@ ownership moves, not behavior changes.
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -39,7 +39,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
 from .agent_caps import ONE_SHOT, cache_capabilities
-from .context import ContextManager, mechanical_compact
+from .context import DEFAULT_PART_CHARS, ContextManager, mechanical_compact
 
 logger = logging.getLogger(__name__)
 
@@ -313,26 +313,55 @@ def operator_model_name(resolved) -> str:
     return str(getattr(resolved, 'model_name', resolved))
 
 
-def context_manager_for(services: RunServices, model_name: str) -> ContextManager:
+def failover_names(resolved) -> list[str]:
+    """The names of every model a failover wrapper can fall back to (#467).
+
+    `operator_model_name` answers the complementary question — which model
+    serves the request *first*, since that is whose window the request has to
+    fit. This one answers "which window can this run end up on?", so the
+    per-request guard can be sized for the smallest of them.
+    """
+    models = getattr(resolved, 'models', None)
+    if not isinstance(resolved, FallbackModel) or not models:
+        return []
+    return [str(getattr(m, 'model_name', m)) for m in models[1:]]
+
+
+def context_manager_for(
+    services: RunServices, model_name: str, *, chain: Sequence[str] = (),
+) -> ContextManager:
     """The ContextManager for a resolved model: per-model context limit
     (config override wins; see context.model_limit_for).
 
     One resolution for both the history pass (HistoryManager) and the
     post-run guard — the claims retry replays the full grown history and
     needs the same limit the run used (R91 #338).
+
+    #467: `chain` is the rest of the failover chain (`failover_names`). The
+    budget is the SMALLEST window in it, because a request the guard blesses
+    may be served by any member: #463 sized this from the primary alone, so a
+    run that failed over to a smaller model was measured against the larger
+    one. With no chain the number is exactly the primary's — byte-compatible
+    with the single-model case, which is the common one.
     """
     from .context import model_limit_for
 
     models = services.config.models
-    override = (
-        models.context_limit
-        if override_applies(models.main, model_name) else None
+    windows = tuple(
+        (
+            name,
+            model_limit_for(
+                name,
+                models.context_limit
+                if override_applies(models.main, name) else None,
+                models.context_limits,
+            ),
+        )
+        for name in (model_name, *chain)
     )
-    # #463: the per-model map is the operator's explicit fact and the probe
-    # cache holds what the endpoint reported; both are consulted (in that
-    # order) ahead of the role-scoped legacy override.
     return ContextManager(
-        model_limit=model_limit_for(model_name, override, models.context_limits)
+        model_limit=min(window for _, window in windows),
+        windows=windows,
     )
 
 
@@ -369,6 +398,42 @@ def one_shot_capabilities(services: RunServices) -> list:
     exactly equivalent to passing `capabilities=None`.
     """
     return cache_capabilities(services.config.models, ONE_SHOT)
+
+
+def one_shot_context_manager(
+    models, model, fixed_cost_tokens: int = 0,
+) -> ContextManager:
+    """A ContextManager for a one-shot agent's own model (#461).
+
+    One-shot agents carried no context accounting at all: `one_shot_capabilities`
+    is caching only, so the only thing bounding a reviewer that reads the
+    repository with `read_file` (up to 256 KB per call — `tools.MAX_READ_BYTES`)
+    was the provider refusing it. That is exactly how #461 died: 47,224 prompt
+    tokens against a 40,960 window, a review that never ran.
+
+    This builds the same budget the main run uses, from the same per-model table
+    (#463), and charges the agent's own fixed cost (its instructions, its
+    prompt, the schemas of the tools it is given) so the guard measures what is
+    left rather than the whole window.
+    """
+    from .context import model_limit_for
+
+    if models is None:
+        # No resolved `[models]` config (tests, and callers that predate one):
+        # there is no per-model fact to consult, so use the default window
+        # rather than inventing one. The budget is still charged and guarded.
+        cm = ContextManager()
+        cm.reserve(fixed_cost_tokens)
+        return cm
+    name = operator_model_name(model)
+    limit = model_limit_for(
+        name,
+        models.context_limit if override_applies(models.main, name) else None,
+        models.context_limits,
+    )
+    cm = ContextManager(model_limit=limit)
+    cm.reserve(fixed_cost_tokens)
+    return cm
 
 
 #: A single tool return above this many characters is truncated before it can
@@ -467,7 +532,9 @@ def context_capabilities(
                 before = cm.usage(messages)
                 if not before.needs_compaction:
                     return messages
-                compacted, cleared = mechanical_compact(messages, cm)
+                compacted, cleared = mechanical_compact(
+                    messages, cm, max_part_chars=DEFAULT_PART_CHARS,
+                )
                 if traced:
                     after = cm.usage(compacted)
                     traced({
@@ -517,9 +584,8 @@ def supports_thinking(model: Model) -> bool:
 class HistoryManager:
     """Load, compact, persist and account for run history."""
 
-    def __init__(self, services: RunServices, compaction_threshold: int | None) -> None:
+    def __init__(self, services: RunServices) -> None:
         self._services = services
-        self._compaction_threshold = compaction_threshold
 
     def load(self, session_id: str) -> list:
         """Decoded, sanitized history for the session (may be empty)."""
@@ -536,71 +602,74 @@ class HistoryManager:
             session_id, [encode_messages([m]) for m in msgs]
         )
 
-    def context_manager(self, model_name: str):
+    def context_manager(self, model_name: str, chain: Sequence[str] = ()):
         """The ContextManager for the resolved model: per-model context limit
-        (config override wins; see context.model_limit_for)."""
-        return context_manager_for(self._services, model_name)
+        (config override wins; see context.model_limit_for).
+
+        `chain` is the rest of a failover wrapper's models (#467); the budget
+        it returns is the smallest window in it.
+        """
+        return context_manager_for(self._services, model_name, chain=chain)
 
     async def maybe_compact(self, history, resolved: Model, on_event,
-                            session_id: str, cm=None, traced=None):
-        """Compact old turns into a summary when history approaches the
-        model's context window (token-based) or the legacy char threshold.
+                                session_id: str, cm: ContextManager, traced=None):
+            """Compact old turns into a summary when history approaches the
+            model's context window (token-based, target-driven).
 
-        #463: the pass is TARGET-driven, not trigger-driven. One summary used
-        to be the whole answer, so a history grown on a 131k model and then
-        run on an 8k one came back still over budget and died at the provider
-        — the switchover case. The ladder now re-measures after each round and
-        repeats (bounded to two summary rounds), then hands the remainder to
-        `mechanical_compact`, which is LLM-free and always gets the last word.
+            #463: the pass is TARGET-driven, not trigger-driven. One summary used
+            to be the whole answer, so a history grown on a 131k model and then
+            run on an 8k one came back still over budget and died at the provider
+            — the switchover case. The ladder now re-measures after each round and
+            repeats (bounded to two summary rounds), then hands the remainder to
+            `mechanical_compact`, which is LLM-free and always gets the last word.
 
-        Returns (history, compacted?) — compacted True means history changed.
-        """
-        over_tokens = cm is not None and cm.usage(history).needs_compaction
-        from .messages import encode_messages
+            #465: the chars-based proxy trigger was deleted. The per-request
+            ContextManager is the single trigger — it is the size of what is
+            left of the window after the run's fixed cost, so reclaim fires only
+            when the history actually fits no longer.
 
-        over_chars = (
-            self._compaction_threshold is not None
-            and sum(len(encode_messages([m])) for m in history) > self._compaction_threshold
-        )
-        if not (over_tokens or over_chars):
-            return history, False
+            Returns (history, compacted?) — compacted True means history changed.
+            """
+            if not cm.usage(history).needs_compaction:
+                return history, False
 
-        before = cm.total_tokens(history) if cm is not None else 0
-        changed_any = False
-        for _ in range(2 if cm is not None else 1):
-            if len(history) < 3:
-                break
-            history, changed = await self._summarise_round(
-                history, resolved, on_event, session_id, cm,
-            )
-            if not changed:
-                break
-            changed_any = True
-            if cm is None or not cm.usage(history).needs_compaction:
-                break
-        if cm is not None:
+            before = cm.total_tokens(history)
+            changed_any = False
+            for _ in range(2):
+                if len(history) < 3:
+                    break
+                history, changed = await self._summarise_round(
+                    history, resolved, on_event, session_id, cm,
+                )
+                if not changed:
+                    break
+                changed_any = True
+                if not cm.usage(history).needs_compaction:
+                    break
             # The LLM-free pass is the floor of the ladder: cheap, and the
             # only thing that reclaims a history whose bulk is a handful of
             # oversized parts (a summary cannot shrink those).
-            trimmed, cleared = mechanical_compact(history, cm)
+            trimmed, cleared = mechanical_compact(
+                history, cm, max_part_chars=DEFAULT_PART_CHARS,
+            )
             if cleared:
                 history, changed_any = trimmed, True
-        if traced is not None and (changed_any or over_tokens):
-            # Emitted even when nothing changed: a history the ladder cannot
-            # reclaim (ten oversized user prompts, say) is exactly what the
-            # operator must see, and a silent no-op reads as "it fitted".
-            traced({
-                'type': 'CONTEXT_TRIMMED',
-                'before_tokens': before,
-                'after_tokens': cm.total_tokens(history) if cm is not None else 0,
-                'window': cm.model_limit if cm is not None else 0,
-                'history_budget': cm.available if cm is not None else 0,
-                'model': operator_model_name(resolved),
-                # False means the history is STILL over the trigger: the
-                # parts that remain are ones the ladder refuses to drop.
-                'fits': cm is None or not cm.usage(history).needs_compaction,
-            })
-        return history, changed_any
+            if traced is not None:
+                # Emitted even when nothing changed: a history the ladder cannot
+                # reclaim (ten oversized user prompts, say) is exactly what the
+                # operator must see, and a silent no-op reads as "it fitted".
+                traced({
+                    'type': 'CONTEXT_TRIMMED',
+                    'before_tokens': before,
+                    'after_tokens': cm.total_tokens(history),
+                    'window': cm.model_limit,
+                    'history_budget': cm.available,
+                    'model': operator_model_name(resolved),
+                    # False means the history is STILL over the trigger: the
+                    # parts that remain are ones the ladder refuses to drop.
+                    'fits': not cm.usage(history).needs_compaction,
+                })
+            return history, changed_any
 
     async def _summarise_round(self, history, resolved: Model, on_event,
                                session_id: str, cm):
@@ -609,9 +678,7 @@ class HistoryManager:
 
         # Importance-based retention (R3): recent + high-importance messages
         # stay verbatim; everything else is summarised.
-        keep_idx, summarise_idx = cm.plan_compaction(history) if cm is not None else (
-            [len(history) - 1], list(range(len(history) - 1))
-        )
+        keep_idx, summarise_idx = cm.plan_compaction(history)
         if not summarise_idx:
             # Everything scored as recent/high-importance (e.g. a history of
             # short user prompts): retention would keep the overflow, so fall
@@ -884,7 +951,9 @@ class PostRunPipeline:
         # re-read: the audit prompt plus the whole history).
         model_name = operator_model_name(resolved)
         retry_caps = context_capabilities(
-            context_manager_for(self._services, model_name),
+            context_manager_for(
+                self._services, model_name, chain=failover_names(resolved),
+            ),
             emit,
             per_request=self._services.config.models.compact_per_request,
             models=self._services.config.models,

@@ -343,3 +343,39 @@ def test_a_project_models_override_keeps_the_map(home):
     merged = apply_project_models(load_config(home), workdir)
     assert merged.models.request_limit == 42
     assert merged.models.context_limits == {'local:qwen3-8b': 24_576}
+
+
+def test_defer_mcp_tools_survives_every_config_seam(home):
+    """#464: the switch is read, round-tripped through the panel, and survives a
+    project override.
+
+    `load_config` reads `[models]` field by field and `models_payload` feeds the
+    Config panel, so a key missing from either seam does not error — it silently
+    falls back to the default. For this switch that means an operator who turned
+    deferral OFF for a model that cannot drive tool search would get deferral
+    back, with no signal (the same failure R94-B #346 and #463 each fixed once).
+    """
+    from codingdude.config import ModelLineupIn, apply_project_models, load_config, models_payload
+
+    home.mkdir(parents=True)
+    (home / 'config.toml').write_text(
+        '[models]\ndefer_mcp_tools = false\n', encoding='utf-8',
+    )
+    config = load_config(home)
+    assert config.models.defer_mcp_tools is False
+
+    payload = models_payload(config)['models']
+    assert payload['defer_mcp_tools'] is False
+    saved = ModelLineupIn(**{
+        k: v for k, v in payload.items() if k in ModelLineupIn.model_fields
+    })
+    assert saved.defer_mcp_tools is False
+
+    workdir = home / 'proj'
+    workdir.mkdir()
+    (workdir / '.codingdude.toml').write_text(
+        '[models]\nrequest_limit = 42\n', encoding='utf-8',
+    )
+    merged = apply_project_models(config, workdir)
+    assert merged.models.request_limit == 42
+    assert merged.models.defer_mcp_tools is False

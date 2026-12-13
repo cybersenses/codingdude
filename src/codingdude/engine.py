@@ -42,6 +42,7 @@ from .run_pipeline import (
     PromptAssembler,
     RunServices,
     context_capabilities,
+    failover_names,
     operator_model_name,
     shell_bin_for,
 )
@@ -59,10 +60,38 @@ _POST_RUN_DRAIN_TIMEOUT_S = 300.0
 # waiter abandons them (#308).
 _POST_RUN_CANCEL_GRACE_S = 10.0
 
+# How far the overflow trim trusts the estimator's own size report (#466).
+# The provider says how big the refused prompt was; dividing by our estimate
+# gives a bias, and the estimate is wrong in both directions (measured
+# 174,138 against a reported 153,021, and far worse the other way when a
+# tool schema is dense). The band absorbs a misparse without letting one
+# wrong ratio decide how much context survives.
+_OVERFLOW_BIAS_MIN = 0.25
+_OVERFLOW_BIAS_MAX = 4.0
+
 # _diff_fingerprint value when `git diff HEAD` cannot run (no git, not a
 # repo, commitless HEAD). Stable across calls so before/after equality
 # means "no tracked-file change" (#310).
 _DIFF_UNAVAILABLE = 'unavailable'
+
+
+def _failover_on(exc: Exception) -> bool:
+    """Should this failure hand over to the fallback model? Not an overflow.
+
+    A context overflow is a property of the REQUEST, not of the provider
+    (#466): the fallback answers from a different window, so `FallbackModel`'s
+    default predicate turns one oversized history into a silent escalation to
+    a model that is usually remote and paid — and the trim the retry exists
+    for never runs. Measured: with the default predicate armed, the injected
+    400 produced a completed run on `deepseek-flash`, one local request and
+    zero `CONTEXT_RETRY`. Exempting the overflow lets it reach the engine,
+    which trims and retries the SAME model; a second refusal then stands,
+    because a request already refused twice is not made to fit by asking
+    again.
+    """
+    from .errors import context_overflow_from
+
+    return context_overflow_from(exc) is None
 
 
 def _zai_fallback(model_name: str, base_url: str | None) -> Model:
@@ -164,6 +193,19 @@ class PhaseTransition:
     overlay: str | None = None
 
 
+def _ends_with_pending_request(messages) -> bool:
+    """True when the history already carries an unanswered model request.
+
+    `agent.iter(None, message_history=...)` continues that conversation — the
+    form a retry needs, because a mid-run history already contains the user
+    turn (#466); re-supplying the prompt would open a second user turn and make
+    the model redo work it had already done.
+    """
+    from pydantic_ai.messages import ModelRequest
+
+    return bool(messages) and isinstance(messages[-1], ModelRequest)
+
+
 @dataclass
 class PreparedRun:
     """Stage output of _prepare_history: model + history + context manager."""
@@ -202,15 +244,12 @@ class Engine:
         self,
         config: Config,
         db: Database,
-        compaction_threshold: int | None = 80_000,
         extraction_model: Model | None = None,
         budget_cap_usd: float | None = None,
         embedder=None,
     ):
         self._config = config
         self._db = db
-        # History payload size (chars) after which old turns are compacted.
-        self._compaction_threshold = compaction_threshold
         # Cheap model that extracts missed facts into Memory post-session.
         # Set through the public `extraction_model` property, never poked directly.
         self._extraction_model = extraction_model
@@ -232,7 +271,7 @@ class Engine:
             budget_cap_usd=budget_cap_usd,
         )
         self._prompts = PromptAssembler()
-        self._history = HistoryManager(self._services, compaction_threshold)
+        self._history = HistoryManager(self._services)
         self._post = PostRunPipeline(self._services)
         # Background post-run tails, keyed by session (drained before the
         # next turn so extraction lands before it can matter).
@@ -264,7 +303,9 @@ class Engine:
                 if isinstance(fallback_name, Model)
                 else _model_from_name(fallback_name, base_url, providers)
             )
-            return FallbackModel(primary_model, fallback_model)
+            return FallbackModel(
+                primary_model, fallback_model, fallback_on=_failover_on,
+            )
         except Exception as exc:  # noqa: BLE001 — any fallback-construction failure
             logger.warning(
                 'fallback model unavailable (%s); running without failover', exc)
@@ -696,6 +737,10 @@ class Engine:
                     persist=lambda msgs: self._history.persist(session_id, msgs),
                     stream=emit is not None,
                     usage_limits=self._services.usage_limits(),
+                    cm=prepared.cm,
+                    on_overflow=lambda exc: self._trim_after_overflow(
+                        session_id, prepared, exc, traced,
+                    ),
                 )
             except GateRequired as gate:
                 # ADR-0003: unattended runs abort on gates. The Session keeps
@@ -897,7 +942,9 @@ class Engine:
             self._db.replace_messages(session_id, [])
             self._db.set_session_phase(session_id, phase.function)
             history: list = []
-            cm = self._history.context_manager(model_name)
+            cm = self._history.context_manager(
+                model_name, chain=failover_names(resolved),
+            )
             ctx_stats = cm.usage(history)
             traced({
                 'type': 'CONTEXT_USAGE',
@@ -920,7 +967,9 @@ class Engine:
         history = self._history.load(session_id)
         traced({'type': 'USER_PROMPT', 'text': prompt})
         traced(boot_event)
-        cm = self._history.context_manager(model_name)
+        cm = self._history.context_manager(
+            model_name, chain=failover_names(resolved),
+        )
         # R106 #462: the summarising compaction moved into _assemble_agent.
         # Its budget is "what is left of the window", and what is left is not
         # known until the instructions and tool schemas of THIS request are
@@ -1076,8 +1125,21 @@ class Engine:
             'instructions_tokens': instructions_tokens,
             'tool_tokens': tool_cost.tokens,
             'tool_count': tool_cost.tool_count,
+            # #464: present only when schemas are held back, so a trace shows
+            # why the reserve is smaller than the tool surface suggests.
+            **(
+                {'deferred_tool_count': tool_cost.deferred_count}
+                if tool_cost.deferred_count else {}
+            ),
             'window': prepared.cm.model_limit,
             'history_budget': budget,
+            # #467: present only for a failover chain; the budget above is its
+            # smallest window, so the number the run compacted against is
+            # explainable from the trace alone.
+            **(
+                {'failover_windows': [list(w) for w in prepared.cm.windows]}
+                if len(prepared.cm.windows) > 1 else {}
+            ),
         })
         if prepared.cm.cannot_fit_any_history:
             # #462: refuse rather than send what the provider must reject. The
@@ -1332,8 +1394,81 @@ class Engine:
         assembled. Bounded — a stuck tail delays but never blocks."""
         await self.drain_post_run()
 
+    def _trim_after_overflow(self, session_id: str, prepared: PreparedRun,
+                             exc: Exception, traced) -> list | None:
+        """Reclaim context after a provider rejected the request (#466).
+
+        Returns the trimmed history (already persisted) or None when nothing
+        could be reclaimed — the caller then re-raises, because a request the
+        provider has already refused unchanged cannot succeed.
+
+        The trim target uses the provider's own report, not our estimate. The
+        guard compacts against `cm.usage()`, and this path exists precisely
+        because that estimate came out low, so "it fits now" is not evidence:
+        the observed overflow said `prompt (153021 tokens)` for a history the
+        estimator put far below that. `bias = reported / estimated` turns the
+        reported prompt back into estimator units, so the budget the
+        mechanical pass keeps is the one the provider will accept.
+
+        The WINDOW is the provider's too, and it is the smaller of the two
+        (#466 measured): a run whose `context_limits` entry claimed 350,000
+        trimmed toward 0.7 x 350,000 while the server refused at 131,072, so
+        the "trim" fit nothing and the history came back untouched — the
+        refusal stood with the retry unable to help. Whatever we believe, the
+        provider has just said no at ITS number; planning against the smaller
+        window is the only target that is true for both. The bias is allowed
+        below 1 for the same reason (measured estimator 174,138 against a
+        reported 153,021 — overcounting is as real as undercounting), within
+        a band wide enough to absorb a misparse and narrow enough to stay
+        useful (`_OVERFLOW_BIAS_MIN`/`_MAX`).
+        """
+        from .context import OVERFLOW_TARGET_FRACTION, mechanical_compact
+        from .errors import context_overflow_from
+
+        overflow = context_overflow_from(exc)
+        if overflow is None:
+            return None
+        cm = prepared.cm
+        history = self._history.load(session_id)
+        estimated_before = cm.usage(history).total_tokens or 1
+        # The provider counts the WHOLE request (fixed cost + history); our
+        # estimate of the history alone. Subtract the fixed cost from both
+        # sides so the ratio is a bias on the history, not a blend of the two —
+        # blending would under-trim by exactly the reserved amount.
+        window = cm.model_limit
+        if overflow.window and overflow.window > 0:
+            window = min(window, overflow.window)
+        target_total = int(window * OVERFLOW_TARGET_FRACTION)
+        target_history = max(1, target_total - cm.reserved)
+        bias = 1.0
+        if overflow.prompt_tokens:
+            reported_history = overflow.prompt_tokens - cm.reserved
+            bias = min(_OVERFLOW_BIAS_MAX, max(
+                _OVERFLOW_BIAS_MIN, reported_history / estimated_before))
+        fraction = min(1.0, max(0.05, (target_history / bias) / max(1, cm.available)))
+        trimmed, cleared = mechanical_compact(
+            history, cm, keep_budget_fraction=fraction, force=True,
+        )
+        if not cleared:
+            return None
+        self._history.persist(session_id, trimmed)
+        traced({
+            'type': 'CONTEXT_RETRY',
+            'reason': 'provider overflow',
+            'provider_prompt_tokens': overflow.prompt_tokens,
+            'provider_window': overflow.window,
+            'target_window': window,
+            'estimated_before': estimated_before,
+            'estimate_bias': round(bias, 2),
+            'keep_fraction': round(fraction, 3),
+            'cleared_parts': cleared,
+            'estimated_after': cm.usage(trimmed).total_tokens,
+        })
+        return trimmed
+
     async def _run_agent(self, agent, prompt, history, model_name, traced, cp_holder,
-                         persist=None, stream: bool = True, usage_limits=None):
+                         persist=None, stream: bool = True, usage_limits=None,
+                         cm=None, on_overflow=None):
         """Drive one agent run; stream AG-UI deltas only when `stream` is set.
 
         History is snapshotted after every tool turn (self-review H7), so a
@@ -1343,7 +1478,53 @@ class Engine:
         pydantic-ai executes the model on its non-streaming path and reports
         exact usage — keeping the Budget Cap correct. `traced` is a no-op
         when no emitter is attached.
+
+        #466: a provider that rejects the request as too large gets exactly
+        one retry with a mechanically trimmed history (`on_overflow` returns
+        it, or None when nothing could be reclaimed — then the error stands).
+        The retry is deliberately not a loop: a second identical rejection
+        means the trim cannot make it fit, and repeating it would spend money
+        on a request the provider has already refused.
         """
+        if stream:
+            traced({'type': 'RUN_STARTED'})
+        # One accumulator across both attempts (`agent.iter(usage=...)` fills
+        # the object it is given, and the result carries it). A mid-run overflow
+        # has already spent requests, so the retry adds to those totals instead
+        # of replacing them — otherwise the refused attempt is free in the
+        # budget and the per-run ceiling is applied twice.
+        from pydantic_ai.usage import RunUsage
+
+        usage = RunUsage()
+        try:
+            return await self._drive_agent(
+                agent, prompt, history or None, traced, cp_holder,
+                persist=persist, stream=stream, usage_limits=usage_limits,
+                usage=usage,
+            )
+        except Exception as exc:
+            if on_overflow is None:
+                raise
+            trimmed = on_overflow(exc)
+            if trimmed is None:
+                raise
+            if stream:
+                # The overflowing attempt may have opened a text message; close
+                # it so the retry's deltas do not append to a dead one.
+                traced({'type': 'TEXT_MESSAGE_END'})
+            return await self._drive_agent(
+                agent,
+                # A mid-run history already ends with the unanswered request.
+                None if _ends_with_pending_request(trimmed) else prompt,
+                trimmed or None, traced, cp_holder,
+                persist=persist, stream=stream, usage_limits=usage_limits,
+                usage=usage,
+            )
+
+    async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
+                           persist=None, stream: bool = True, usage_limits=None,
+                           usage=None):
+        """One pass of the agent loop; `_run_agent` owns retry and events."""
         from pydantic_ai.messages import (
             FunctionToolCallEvent,
             FunctionToolResultEvent,
@@ -1354,10 +1535,9 @@ class Engine:
         )
 
         emit = traced
-        if stream:
-            emit({'type': 'RUN_STARTED'})
         async with agent.iter(prompt, message_history=history or None,
-                              usage_limits=usage_limits) as run:
+                              usage_limits=usage_limits,
+                              usage=usage) as run:
             async for node in run:
                 if agent.is_model_request_node(node):
                     if not stream:

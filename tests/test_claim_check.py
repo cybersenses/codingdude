@@ -174,6 +174,50 @@ def test_known_commit_passes():
     assert cc.check_hashes(f"Fixed in `{head}`.") == []
 
 
+def test_a_commit_that_exists_only_locally_is_not_a_claim_you_can_ship(monkeypatch):
+    """CI checks out shallowly; a rewritten-away commit resolves here only.
+
+    An amended or squashed-away commit stays in the local object database, so
+    `git cat-file` says yes and the document passes locally while failing on
+    the PR — exactly how a rewritten sha reached a green local gate before CI
+    caught it. Presence is therefore not the test: ancestry of HEAD or of the
+    default branch is.
+    """
+    class _Fake:
+        def __init__(self, returncode: int) -> None:
+            self.returncode = returncode
+            self.stdout = ''
+
+    def fake_git(args, root=None):
+        if args[0] == 'cat-file':
+            return _Fake(0)  # the object is here
+        if args[0] == 'merge-base':
+            return _Fake(1)  # reachable from no ref
+        return _Fake(1)
+
+    monkeypatch.setattr(cc, '_git', fake_git)
+    assert cc.check_hashes('Tree `abcdef1` was verified.') == [
+        'commit does not exist: abcdef1'
+    ]
+
+
+def test_a_commit_reachable_from_a_branch_is_a_claim(monkeypatch):
+    class _Fake:
+        def __init__(self, returncode: int) -> None:
+            self.returncode = returncode
+            self.stdout = ''
+
+    def fake_git(args, root=None):
+        if args[0] == 'cat-file':
+            return _Fake(0)
+        if args[0] == 'merge-base' and args[-1] == 'HEAD':
+            return _Fake(0)  # an ancestor of HEAD
+        return _Fake(1)
+
+    monkeypatch.setattr(cc, '_git', fake_git)
+    assert cc.check_hashes('Tree `abcdef1` was verified.') == []
+
+
 def test_line_count_mismatch_is_reported(tmp_path):
     subject = tmp_path / "five.py"
     subject.write_text("a\nb\nc\nd\ne\n", encoding="utf-8")

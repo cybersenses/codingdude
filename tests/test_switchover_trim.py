@@ -81,7 +81,7 @@ async def test_switchover_lands_the_history_under_the_new_budget(home):
     """131k-shaped history, 8k model: the run-start pass must make it fit."""
     calls: list = []
     services = _services(home, extraction_model=_reply(calls))
-    manager = HistoryManager(services, compaction_threshold=None)
+    manager = HistoryManager(services)
     cm = ContextManager(model_limit=8_000)
     history = _tool_history(12)          # 12 x ~1000 tokens
     assert cm.usage(history).needs_compaction
@@ -112,7 +112,7 @@ async def test_the_summariser_is_the_extraction_model_when_one_is_configured(hom
     run_calls: list = []
     services = _services(
         home, extraction_model=_reply(extraction_calls, name='extraction'))
-    manager = HistoryManager(services, compaction_threshold=None)
+    manager = HistoryManager(services)
     cm = ContextManager(model_limit=8_000)
 
     await manager.maybe_compact(
@@ -125,7 +125,7 @@ async def test_the_summariser_is_the_extraction_model_when_one_is_configured(hom
 async def test_it_falls_back_to_the_run_model_without_an_extraction_slot(home):
     run_calls: list = []
     services = _services(home, extraction_model=None)
-    manager = HistoryManager(services, compaction_threshold=None)
+    manager = HistoryManager(services)
     cm = ContextManager(model_limit=8_000)
 
     await manager.maybe_compact(
@@ -146,7 +146,7 @@ async def test_an_unreclaimable_history_is_reported_not_silently_dropped(home):
     """
     calls: list = []
     services = _services(home, extraction_model=_reply(calls))
-    manager = HistoryManager(services, compaction_threshold=None)
+    manager = HistoryManager(services)
     cm = ContextManager(model_limit=8_000)
     history = _user_history(2, chars=40_000)
     assert cm.usage(history).needs_compaction
@@ -167,7 +167,7 @@ async def test_an_unreclaimable_history_is_reported_not_silently_dropped(home):
 async def test_a_history_that_fits_is_left_alone(home):
     calls: list = []
     services = _services(home, extraction_model=_reply(calls))
-    manager = HistoryManager(services, compaction_threshold=None)
+    manager = HistoryManager(services)
     cm = ContextManager(model_limit=200_000)
     history = _tool_history(3)
 
@@ -180,18 +180,3 @@ async def test_a_history_that_fits_is_left_alone(home):
     assert trimmed == history
     assert not calls
     assert not _trimmed(events)
-
-
-async def test_an_unpriced_run_still_trims(home):
-    """No cm, legacy char threshold only: one round, never an infinite loop."""
-    calls: list = []
-    services = _services(home, extraction_model=_reply(calls))
-    manager = HistoryManager(services, compaction_threshold=1000)
-
-    trimmed, changed = await manager.maybe_compact(
-        _tool_history(6), _reply([]), None, 'session', cm=None,
-    )
-
-    assert changed
-    assert len(calls) == 1
-    assert len(trimmed) < 6

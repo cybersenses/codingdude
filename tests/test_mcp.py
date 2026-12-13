@@ -17,6 +17,7 @@
 
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from codingdude.mcp_config import (
@@ -174,9 +175,27 @@ def test_spawned_child_runs_in_the_project(home, workdir):
     )
 
 
-async def test_engine_uses_mcp_tool(home, workdir):
-    setup_configs(home, workdir)
-    from helpers import scripted
+def _eager_mcp_config():
+    """Config with #464 deferral off: the tool is callable without discovery.
+
+    Used by tests about the MCP *plumbing* (spawn reuse), which are not about
+    schema cost — deferral would force a `search_tools` turn into a scripted
+    model that exists to count spawns.
+    """
+    from codingdude.config import load_config
+
+    config = load_config()
+    return replace(config, models=replace(config.models, defer_mcp_tools=False))
+
+
+def _mcp_caller(discover: bool):
+    """A scripted model that reaches an MCP tool, optionally via discovery.
+
+    #464: MCP schemas are deferred by default (`models.defer_mcp_tools`), so
+    the tool is reachable only after `search_tools` reveals it — the model can
+    still see the name in its parameters, but a call that was never revealed
+    is refused. `discover=False` exercises the other branch of the switch.
+    """
     from pydantic_ai.messages import (
         ModelMessage,
         ModelResponse,
@@ -185,13 +204,17 @@ async def test_engine_uses_mcp_tool(home, workdir):
         ToolReturnPart,
     )
 
-    from codingdude.config import load_config
-    from codingdude.db import Database
-    from codingdude.engine import Engine
-
-    def mcp_caller(messages: list[ModelMessage], info):
+    def model(messages: list[ModelMessage], info):
         names = sorted(t.name for t in (info.model_request_parameters.function_tools or []))
-        if not any(isinstance(p, ToolCallPart) for m in messages for p in m.parts):
+        calls = [
+            p.tool_name for m in messages for p in m.parts
+            if isinstance(p, ToolCallPart)
+        ]
+        if discover and 'search_tools' not in calls:
+            return ModelResponse(parts=[
+                ToolCallPart(tool_name='search_tools', args={'queries': ['echo']}),
+            ])
+        if 'echo_echo' not in calls:
             return ModelResponse(
                 parts=[ToolCallPart(tool_name='echo_echo', args={'text': 'ping'})]
             )
@@ -205,11 +228,45 @@ async def test_engine_uses_mcp_tool(home, workdir):
             parts=[TextPart(content=f"tools={','.join(names)};returns={returns}")]
         )
 
+    return model
+
+
+async def test_engine_uses_mcp_tool(home, workdir):
+    """Discovery on (the default): find the server's tool, then use it."""
+    setup_configs(home, workdir)
+    from helpers import scripted
+
+    from codingdude.config import load_config
+    from codingdude.db import Database
+    from codingdude.engine import Engine
+
     engine = Engine(config=load_config(), db=Database.connect(home))
     outcome = await engine.run(
-        prompt='use the echo tool', workdir=workdir, model=scripted(mcp_caller)
+        prompt='use the echo tool', workdir=workdir,
+        model=scripted(_mcp_caller(discover=True)),
     )
     assert 'echo_echo' in outcome.output  # prefixed tool name visible to the model
+    assert 'echo:ping' in outcome.output  # the MCP server actually answered
+
+
+async def test_engine_uses_mcp_tool_when_deferral_is_off(home, workdir):
+    """The escape hatch: schemas shipped eagerly behave as they did before #464."""
+    setup_configs(home, workdir)
+    from helpers import scripted
+
+    from codingdude.config import load_config
+    from codingdude.db import Database
+    from codingdude.engine import Engine
+
+    config = load_config()
+    config = replace(
+        config, models=replace(config.models, defer_mcp_tools=False),
+    )
+    engine = Engine(config=config, db=Database.connect(home))
+    outcome = await engine.run(
+        prompt='use the echo tool', workdir=workdir,
+        model=scripted(_mcp_caller(discover=False)),
+    )
     assert 'echo:ping' in outcome.output  # the MCP server actually answered
 
 
@@ -443,7 +500,6 @@ async def test_preflight_spawn_is_reused_by_agent_run(home, workdir, tmp_path):
         ToolReturnPart,
     )
 
-    from codingdude.config import load_config
     from codingdude.db import Database
     from codingdude.engine import Engine
 
@@ -458,7 +514,9 @@ async def test_preflight_spawn_is_reused_by_agent_run(home, workdir, tmp_path):
         ]
         return ModelResponse(parts=[TextPart(content=f"{';'.join(returns)} seen")])
 
-    engine = Engine(config=load_config(), db=Database.connect(home))
+    engine = Engine(
+        config=_eager_mcp_config(), db=Database.connect(home),
+    )
     outcome = await engine.run(prompt='ping the marker server', workdir=workdir, model=scripted(pinger))
     assert 'pong' in outcome.output  # the live session actually answered a tool call
     # Count marker LINES: the recorded cwd contains the pytest tmp directory,

@@ -121,3 +121,16 @@ def agent_calls_missing(keyword: str, root: Path | str = 'src/codingdude') -> li
             elif keyword == 'name' and isinstance(value, ast.Constant) and not value.value:
                 offenders.append(f'{path.as_posix()}:{node.lineno}')
     return offenders
+
+#: The local server's refusal, verbatim, captured from a 153k-token prompt on a
+#: 131,072-token window. Deliberately ONE copy: every test that pins overflow
+#: detection or the retry's arithmetic must be pinning these exact bytes, and a
+#: second copy drifts the moment either is edited.
+OBSERVED_OVERFLOW_BODY = {
+    'type': 'invalid_request_error',
+    'message': (
+        'request exceeds the context window: prompt (153021 tokens) leaves '
+        'no room to answer in the context (131072); requests are never '
+        'truncated'
+    ),
+}

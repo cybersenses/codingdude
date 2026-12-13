@@ -15,6 +15,11 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """CodingDude exception taxonomy. Everything user-visible derives from the base."""
 
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
 
 class CodingDudeError(Exception):
     """Base for all CodingDude-specific errors."""
@@ -74,3 +79,78 @@ class ContextWindowExceeded(CodingDudeError):
             f'conversation. No history can make this fit — raise the model\'s '
             f'context window, or reduce the toolset (see ticket #464).'
         )
+
+
+#: How an exceeded context window is worded, per provider family. pydantic-ai
+#: raises `ModelContextWindowExceededError` only for the phrasings it knows
+#: (`maximum context length`, `reduce the length of the messages`); every other
+#: server's overflow arrives as a plain 400 `ModelRequestRejectedError`.
+OVERFLOW_PHRASES = (
+    'exceeds the context window',        # observed: the local strata server
+    'exceed_context_size_error',          # llama.cpp ≤ b4xxx
+    'exceeds the available context size',  # llama.cpp
+    'maximum context length',             # OpenAI
+    'context_length_exceeded',            # OpenAI error code
+    'reduce the length of the messages',  # OpenRouter, vLLM, Groq
+)
+
+#: The provider reports the two numbers that make a trim target computable.
+_PROMPT_TOKENS = re.compile(r'prompt \(?(\d+)(?: tokens)?\)?')
+_WINDOW_TOKENS = re.compile(
+    r'context(?:\s+(?:window|length))?\s*(?:is|of)?\s*\(?(\d{3,})\)?'
+)
+_ANY_TOKENS = re.compile(r'(\d{3,})\s*tokens')
+
+
+@dataclass(frozen=True)
+class ContextOverflow:
+    """A provider rejection caused by the request exceeding the window (#466).
+
+    `prompt_tokens`/`window` are the provider's own numbers when it reported
+    them (llama.cpp does: `prompt (153021 tokens)` against `context (131072)`),
+    and `None` when it did not — the trim then falls back to a fraction.
+    """
+
+    prompt_tokens: int | None
+    window: int | None
+    detail: str
+
+
+def _first(pattern: re.Pattern[str], text: str) -> int | None:
+    found = pattern.search(text)
+    return int(found.group(1)) if found else None
+
+
+def context_overflow_from(exc: BaseException) -> ContextOverflow | None:
+    """The overflow this provider exception reports, or None.
+
+    Two routes, because the exception type alone is not enough: pydantic-ai
+    raises `ModelContextWindowExceededError` only for phrasings it recognises,
+    and the servers we run locally word it their own way — the local strata
+    server answers `400 ... request exceeds the context window: prompt (153021
+    tokens) leaves no room to answer in the context (131072)`, which pydantic-ai
+    classifies as a plain `ModelRequestRejectedError`. Matching the provider's
+    text is therefore load-bearing, not defensive.
+
+    Only provider errors are considered (`ModelAPIError`): a tool's own message
+    mentioning "context window" is not a provider rejection.
+    """
+    from pydantic_ai.exceptions import (
+        ModelAPIError,
+        ModelContextWindowExceededError,
+    )
+
+    if not isinstance(exc, ModelAPIError):
+        return None
+    text = str(exc)
+    lowered = text.lower()
+    typed = isinstance(exc, ModelContextWindowExceededError)
+    if not typed and not any(p in lowered for p in OVERFLOW_PHRASES):
+        return None
+    prompt = _first(_PROMPT_TOKENS, text)
+    window = _first(_WINDOW_TOKENS, lowered)
+    if window is None:
+        window = _first(_ANY_TOKENS, text)
+    return ContextOverflow(
+        prompt_tokens=prompt, window=window, detail=text[:500],
+    )

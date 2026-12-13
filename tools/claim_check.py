@@ -405,11 +405,27 @@ def _tracked_source_tokens(root: Path) -> set[str]:
 
 
 def _commit_exists(ref: str, root: Path) -> bool:
+    """Does this commit exist *for someone else*, not just in this clone?
+
+    Presence in the local object database is not the test CI applies: a
+    commit that was amended or squashed away still resolves here, and a
+    document can cite it and pass locally while failing the moment the branch
+    is checked out shallowly (#466 review: `fc57908`). Requiring ancestry of
+    HEAD or of the default branch makes the local gate agree with CI.
+    """
     try:
         result = _git(["cat-file", "-e", f"{ref}^{{commit}}"], root)
+        if result.returncode != 0:
+            return False
+        reachable = _git(["merge-base", "--is-ancestor", ref, "HEAD"], root)
+        if reachable.returncode == 0:
+            return True
+        upstream = _git(
+            ["merge-base", "--is-ancestor", ref, "origin/main"], root,
+        )
+        return upstream.returncode == 0
     except (GitUnavailable, OSError):
         return True  # cannot tell; do not invent a failure
-    return result.returncode == 0
 
 
 def check_paths(text: str, root: Path = ROOT) -> list[str]:
