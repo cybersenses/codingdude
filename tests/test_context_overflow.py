@@ -24,6 +24,7 @@ prompt against a 131,072-token window (`.scratch/probe_overflow_type.py`).
 
 from __future__ import annotations
 
+from helpers import OBSERVED_OVERFLOW_BODY
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
     ModelHTTPError,
@@ -32,14 +33,7 @@ from pydantic_ai.exceptions import (
 
 from codingdude.errors import context_overflow_from
 
-OBSERVED_BODY = {
-    'type': 'invalid_request_error',
-    'message': (
-        'request exceeds the context window: prompt (153021 tokens) leaves '
-        'no room to answer in the context (131072); requests are never '
-        'truncated'
-    ),
-}
+OBSERVED_BODY = OBSERVED_OVERFLOW_BODY
 
 
 def _observed() -> ModelHTTPError:

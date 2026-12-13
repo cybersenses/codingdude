@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from helpers import OBSERVED_OVERFLOW_BODY
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError
 from pydantic_ai.messages import (
@@ -42,20 +43,11 @@ from codingdude.config import load_config
 from codingdude.context import ContextManager
 from codingdude.engine import Engine
 
-# Verbatim from the local server for a 153k-token prompt on a 131,072 window.
-OVERFLOW_BODY = {
-    'type': 'invalid_request_error',
-    'message': (
-        'request exceeds the context window: prompt (153021 tokens) leaves '
-        'no room to answer in the context (131072); requests are never '
-        'truncated'
-    ),
-}
-
 
 def _overflow() -> ModelHTTPError:
     return ModelHTTPError(
-        status_code=400, model_name='local-model', body=OVERFLOW_BODY,
+        status_code=400, model_name='local-model',
+        body=OBSERVED_OVERFLOW_BODY,
     )
 
 

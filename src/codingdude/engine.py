@@ -60,6 +60,15 @@ _POST_RUN_DRAIN_TIMEOUT_S = 300.0
 # waiter abandons them (#308).
 _POST_RUN_CANCEL_GRACE_S = 10.0
 
+# How far the overflow trim trusts the estimator's own size report (#466).
+# The provider says how big the refused prompt was; dividing by our estimate
+# gives a bias, and the estimate is wrong in both directions (measured
+# 174,138 against a reported 153,021, and far worse the other way when a
+# tool schema is dense). The band absorbs a misparse without letting one
+# wrong ratio decide how much context survives.
+_OVERFLOW_BIAS_MIN = 0.25
+_OVERFLOW_BIAS_MAX = 4.0
+
 # _diff_fingerprint value when `git diff HEAD` cannot run (no git, not a
 # repo, commitless HEAD). Stable across calls so before/after equality
 # means "no tracked-file change" (#310).
@@ -1385,8 +1394,8 @@ class Engine:
         assembled. Bounded — a stuck tail delays but never blocks."""
         await self.drain_post_run()
 
-    def _trim_after_overflow(self, session_id: str, prepared, exc: BaseException,
-                             traced) -> list | None:
+    def _trim_after_overflow(self, session_id: str, prepared: PreparedRun,
+                             exc: Exception, traced) -> list | None:
         """Reclaim context after a provider rejected the request (#466).
 
         Returns the trimmed history (already persisted) or None when nothing
@@ -1411,7 +1420,7 @@ class Engine:
         below 1 for the same reason (measured estimator 174,138 against a
         reported 153,021 — overcounting is as real as undercounting), within
         a band wide enough to absorb a misparse and narrow enough to stay
-        useful.
+        useful (`_OVERFLOW_BIAS_MIN`/`_MAX`).
         """
         from .context import OVERFLOW_TARGET_FRACTION, mechanical_compact
         from .errors import context_overflow_from
@@ -1434,7 +1443,8 @@ class Engine:
         bias = 1.0
         if overflow.prompt_tokens:
             reported_history = overflow.prompt_tokens - cm.reserved
-            bias = min(4.0, max(0.25, reported_history / estimated_before))
+            bias = min(_OVERFLOW_BIAS_MAX, max(
+                _OVERFLOW_BIAS_MIN, reported_history / estimated_before))
         fraction = min(1.0, max(0.05, (target_history / bias) / max(1, cm.available)))
         trimmed, cleared = mechanical_compact(
             history, cm, keep_budget_fraction=fraction, force=True,

@@ -2614,14 +2614,27 @@ the real server**, run completes `recovered`, exit 0. The same script before the
 fixes gave 63,971 bytes (over-cut) with the chain dropped, and no retry at all
 with the chain armed.
 
-**Verification (this session).** `uv run pytest -q` -> **1777 passed, 1 skipped**
-(exit 0, 840.45s); three `tests/test_server.py` worker-timeout tests failed in that
+**Verification (this session).** `uv run pytest -q` -> **1778 passed, 1 skipped**
+(exit 0, 946.06s); three `tests/test_server.py` worker-timeout tests failed in that
 full run and pass in isolation and as a whole file (40 passed) - load-sensitive,
 untouched by this diff, recorded rather than hidden. `uv run ruff check src tests`
 -> All checks passed. `uv run mypy` -> Success: no issues found in 87 source files.
 New tests: an overflow is not a failover trigger (with the default predicate as the
 control that reproduces the swallowing), the target window is the provider's, the
-bias is allowed below 1, the part cap follows the budget and keeps the tail.
+bias is allowed below 1, the part cap follows the budget and keeps the tail, and
+the cap's split between several oversized returns.
+
+**Review round after the push.** Seven findings on the standards axis, six fixed
+here: `_trim_after_overflow` typed (`PreparedRun`, `Exception` - it was the one
+method with non-trivial arithmetic mypy could not check at its seam); the bias
+band became `_OVERFLOW_BIAS_MIN`/`_MAX` instead of inline literals; the
+`DEFAULT_PART_CHARS` comment no longer claims the cap grows when the two guard
+call sites pin it; the measured refusal body lives once in `tests/helpers.py`
+instead of twice under two names; the split arithmetic gained the n>1 case it
+never reached; and three bare `8000`s became the constant they mean. The seventh
+(both harness files monkeypatch `HistoryManager.load`/`persist` and stand in a
+private `_Prepared` for `PreparedRun`) is recorded, not fixed: it predates this
+commit, and the e2e exercises the real ones against a real database.
 
 **Honest limit.** The trim still cannot rescue a history whose bulk is user prompts
 or a fixed cost that alone exceeds the window; `None` from the seam stands the

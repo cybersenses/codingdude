@@ -509,8 +509,11 @@ CLEARED_STUB = "[earlier tool result cleared to reclaim context]"
 _TRUNCATED_MARK = "…[truncated to reclaim context]"
 
 #: Floor for the per-part truncation cap: an oversized tool return keeps at
-#: least this many characters (head+tail). The cap GROWS with the budget — see
-#: `_part_cap` for why a fixed one threw away 97% of a post-overflow budget.
+#: least this many characters (head+tail). Two callers make two choices on
+#: purpose (#466): the per-request guard passes it and gets a *fixed* cap,
+#: because there the estimate is trustworthy and a bounded per-part cost is the
+#: point; the post-overflow retry passes nothing and gets `_part_cap`'s
+#: budget-derived one, because there the estimate is what just failed.
 DEFAULT_PART_CHARS = 8000
 
 

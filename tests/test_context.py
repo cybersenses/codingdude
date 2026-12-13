@@ -18,6 +18,7 @@ import pytest
 
 from codingdude.context import (
     ASSISTANT_STUB,
+    CHARS_PER_TOKEN,
     CLEARED_STUB,
     DEFAULT_PART_CHARS,
     ContextManager,
@@ -205,9 +206,9 @@ def test_mechanical_compact_truncates_oversized_recent_return():
     big = FakeToolReturn("x" * 50_000)
     history = [FakeMessage(big), FakeMessage(FakePart("now"))]
     compacted, cleared = mechanical_compact(history, cm,
-                                            max_part_chars=8000)
+                                            max_part_chars=DEFAULT_PART_CHARS)
     assert cleared == 1  # the oversized recent return had to be reclaimed
-    assert len(compacted[0].parts[0].content) <= 8100  # cap + marker
+    assert len(compacted[0].parts[0].content) <= DEFAULT_PART_CHARS + 100
     assert compacted[1] == history[1]
 
 
@@ -232,11 +233,11 @@ def test_mechanical_compact_keeps_the_tail_of_an_oversized_return():
         FakeMessage(FakeToolReturn(body + "7 passed in 1.2s")),
         FakeMessage(FakePart("now")),
     ]
-    compacted, _ = mechanical_compact(history, cm, max_part_chars=8000)
+    compacted, _ = mechanical_compact(history, cm, max_part_chars=DEFAULT_PART_CHARS)
     kept = compacted[0].parts[0].content
     assert "7 passed in 1.2s" in kept   # the verdict survives
     assert "x" * 100 in kept            # and so does the head
-    assert len(kept) <= 8000 + 100      # cap + markers
+    assert len(kept) <= DEFAULT_PART_CHARS + 100  # cap + markers
 
 
 def test_the_oversized_part_cap_follows_the_budget():
@@ -263,6 +264,32 @@ def test_the_oversized_part_cap_follows_the_budget():
     # A budget that has room keeps the return, not a stub of it.
     assert len(kept_roomy) > len(kept_tight) * 5
     assert kept_roomy.endswith("7 passed")
+
+
+def test_the_part_cap_splits_the_budget_between_several_returns():
+    """n > 1 is the branch a one-return history never reaches.
+
+    The split is the whole contract: "whatever is left after the other
+    messages, divided between the oversized parts" is untested arithmetic in
+    the single-part case, because there `others` is ~0 and the divisor is 1.
+    """
+    cm = ContextManager(model_limit=40_000)          # keep budget = 20k tokens
+    history = [
+        FakeMessage(FakeToolReturn("x" * 100_000 + f"tail{i}")) for i in range(3)
+    ]
+
+    compacted, cleared = mechanical_compact(history, cm, force=True)
+
+    assert cleared == 3
+    cap = cm.available * 0.5 * CHARS_PER_TOKEN / 3   # the documented split
+    for i, msg in enumerate(compacted):
+        text = msg.parts[0].content
+        assert len(text) <= cap + 60, (len(text), cap)   # + the markers
+        assert f"tail{i}" in text[-200:], "each return keeps its own tail"
+    total = sum(cm.estimate_tokens(m.parts[0].content) for m in compacted)
+    assert total <= cm.available * 0.5 * 1.02, (
+        f'the three parts together must fit the keep budget, got {total}'
+    )
 
 
 def test_head_tail_stays_bounded_at_the_ratio_extremes():
