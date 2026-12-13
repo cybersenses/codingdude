@@ -32,6 +32,13 @@ from codingdude.server import create_app
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     monkeypatch.setenv('CODEDUDE_HOME', str(tmp_path / 'home'))
+    # Isolation, not decoration: an earlier test's config can mirror a
+    # provider key into the process environment (apply_provider_keys), which
+    # is enough to make the configured fallback CONSTRUCTIBLE here. An armed
+    # chain then answers for every scripted test model in this file - which is
+    # how three #305 timeout tests started failing only in a full run.
+    for key in ('ZAI_API_KEY', 'DEEPSEEK_API_KEY'):
+        monkeypatch.delenv(key, raising=False)
     app = create_app(home=tmp_path / 'home', token='test-token')
     sock = socket.socket()
     sock.bind(('127.0.0.1', 0))

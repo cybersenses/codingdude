@@ -2640,3 +2640,34 @@ commit, and the e2e exercises the real ones against a real database.
 or a fixed cost that alone exceeds the window; `None` from the seam stands the
 original error, and the cloud escalation the fallback used to perform silently is
 now a failure the operator sees.
+### CI caught a fifth: an armed fallback ate the error, and the resume with it
+
+The push went red on three `tests/test_server.py` worker tests that pass in
+isolation. Reproduced in five minutes by pairing files: `uv run pytest
+tests/test_config_api.py tests/test_server.py -q` -> 3 failed, 56 passed, and
+green after the fix (59 passed). The mechanism, not the test, was the finding.
+
+An earlier config test writes provider secrets into its tmp home, and
+`apply_provider_keys` mirrors them into the process environment, so by the time
+`test_server.py` runs the configured fallback is constructible. The chain is
+then armed around every scripted test model, and each failure arrives as
+`FallbackExceptionGroup: All models from FallbackModel failed (2 sub-exceptions)`.
+Two consequences, both operator-visible:
+
+- the `RUN_ERROR` message stopped naming the cause - a model-request timeout and
+  a tool-origin "command timed out after 300s" both arrived as that summary;
+- `_is_transport_timeout` matched the model-request wording, so the #305 single
+  auto-resume stopped recognising a transport timeout at all (`AUTO_RESUMED`
+  0 where 1 was required).
+
+`worker._root_causes` flattens a chain (recursively, via `exceptions`), and both
+consumers ask it: `_error_text` joins the distinct causes in chain order for the
+terminal event, and the resume predicate asks every member. `tests/test_server.py`'s
+fixture now drops `ZAI_API_KEY`/`DEEPSEEK_API_KEY` so a leaked key cannot arm a
+chain in a file whose models are all scripted - the root leak (two config test
+files setting `CODEDUDE_HOME` and provider keys into the process environment
+without cleanup) stays open as a test-hygiene ticket, because fixing it means
+threading `monkeypatch` through ~20 call sites in files this PR does not touch.
+
+[probe: uv run pytest tests/test_config_api.py tests/test_server.py -q -> 59
+passed in 297.64s after the fix, 3 failed before it]

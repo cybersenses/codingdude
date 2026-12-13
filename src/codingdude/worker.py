@@ -92,6 +92,32 @@ _TIMEOUT_RESUME_PROMPT = (
 )
 
 
+def _root_causes(exc: BaseException) -> list[BaseException]:
+    """The failure(s) a run actually died of, not the chain that carried them.
+
+    A configured fallback reports every failure as one exception group ("All
+    models from FallbackModel failed (2 sub-exceptions)"), which names neither
+    the cause nor the fix. Measured: with the chain armed, a model-request
+    timeout and a tool-origin "command timed out after 300s" both arrived as
+    that summary, so the operator lost the cause *and* the auto-resume
+    predicate - which matches the model-request wording - stopped recognising
+    a transport timeout at all.
+    """
+    members = getattr(exc, 'exceptions', None)
+    if not members:
+        return [exc]
+    roots: list[BaseException] = []
+    for member in members:
+        roots.extend(_root_causes(member))
+    return roots or [exc]
+
+
+def _error_text(exc: BaseException) -> str:
+    """The run's RUN_ERROR message: each distinct cause, in chain order."""
+    texts = [str(root) for root in _root_causes(exc) if str(root)]
+    return '; '.join(dict.fromkeys(texts)) or str(exc)
+
+
 def _is_transport_timeout(exc: Exception) -> bool:
     """#305: the model-request timeout family — the one failure pydantic-ai
     neither retries nor falls back on (R25 retries cover tools only).
@@ -99,10 +125,17 @@ def _is_transport_timeout(exc: Exception) -> bool:
     Matches the concrete httpx timeouts, plain TimeoutError, and the exact
     wording pydantic-ai flattens a model-request timeout to. Tool/command
     timeouts say e.g. "command timed out after 300s" — those are R25
-    retryable tool failures and must NOT trigger a run resume."""
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
-        return True
-    return 'request timed out' in str(exc).lower()
+    retryable tool failures and must NOT trigger a run resume.
+
+    Every member of a fallback chain is asked (#466): the primary's timeout is
+    the failure the resume exists for, and the chain's own summary says
+    nothing either way."""
+    for root in _root_causes(exc):
+        if isinstance(root, (TimeoutError, httpx.TimeoutException)):
+            return True
+        if 'request timed out' in str(root).lower():
+            return True
+    return False
 
 
 async def _finish_run(engine, args, on_event, outcome=None, exc=None) -> int:
@@ -124,7 +157,7 @@ async def _finish_run(engine, args, on_event, outcome=None, exc=None) -> int:
         terminal: dict[str, object] = {
             'type': 'RUN_ERROR',
             'code': 'budget' if isinstance(exc, BudgetExceeded) else 'error',
-            'message': str(exc),
+            'message': _error_text(exc),
         }
         end_status, end_code = 'failed', 1
     elif outcome.status == 'gate_aborted':
