@@ -66,6 +66,25 @@ _POST_RUN_CANCEL_GRACE_S = 10.0
 _DIFF_UNAVAILABLE = 'unavailable'
 
 
+def _failover_on(exc: Exception) -> bool:
+    """Should this failure hand over to the fallback model? Not an overflow.
+
+    A context overflow is a property of the REQUEST, not of the provider
+    (#466): the fallback answers from a different window, so `FallbackModel`'s
+    default predicate turns one oversized history into a silent escalation to
+    a model that is usually remote and paid — and the trim the retry exists
+    for never runs. Measured: with the default predicate armed, the injected
+    400 produced a completed run on `deepseek-flash`, one local request and
+    zero `CONTEXT_RETRY`. Exempting the overflow lets it reach the engine,
+    which trims and retries the SAME model; a second refusal then stands,
+    because a request already refused twice is not made to fit by asking
+    again.
+    """
+    from .errors import context_overflow_from
+
+    return context_overflow_from(exc) is None
+
+
 def _zai_fallback(model_name: str, base_url: str | None) -> Model:
     """Build the ZAI fallback model, optionally pointed at a custom endpoint."""
     from openai import AsyncOpenAI
@@ -275,7 +294,9 @@ class Engine:
                 if isinstance(fallback_name, Model)
                 else _model_from_name(fallback_name, base_url, providers)
             )
-            return FallbackModel(primary_model, fallback_model)
+            return FallbackModel(
+                primary_model, fallback_model, fallback_on=_failover_on,
+            )
         except Exception as exc:  # noqa: BLE001 — any fallback-construction failure
             logger.warning(
                 'fallback model unavailable (%s); running without failover', exc)
@@ -1379,6 +1400,18 @@ class Engine:
         estimator put far below that. `bias = reported / estimated` turns the
         reported prompt back into estimator units, so the budget the
         mechanical pass keeps is the one the provider will accept.
+
+        The WINDOW is the provider's too, and it is the smaller of the two
+        (#466 measured): a run whose `context_limits` entry claimed 350,000
+        trimmed toward 0.7 x 350,000 while the server refused at 131,072, so
+        the "trim" fit nothing and the history came back untouched — the
+        refusal stood with the retry unable to help. Whatever we believe, the
+        provider has just said no at ITS number; planning against the smaller
+        window is the only target that is true for both. The bias is allowed
+        below 1 for the same reason (measured estimator 174,138 against a
+        reported 153,021 — overcounting is as real as undercounting), within
+        a band wide enough to absorb a misparse and narrow enough to stay
+        useful.
         """
         from .context import OVERFLOW_TARGET_FRACTION, mechanical_compact
         from .errors import context_overflow_from
@@ -1393,12 +1426,15 @@ class Engine:
         # estimate of the history alone. Subtract the fixed cost from both
         # sides so the ratio is a bias on the history, not a blend of the two —
         # blending would under-trim by exactly the reserved amount.
-        target_total = int(cm.model_limit * OVERFLOW_TARGET_FRACTION)
+        window = cm.model_limit
+        if overflow.window and overflow.window > 0:
+            window = min(window, overflow.window)
+        target_total = int(window * OVERFLOW_TARGET_FRACTION)
         target_history = max(1, target_total - cm.reserved)
         bias = 1.0
         if overflow.prompt_tokens:
             reported_history = overflow.prompt_tokens - cm.reserved
-            bias = max(1.0, reported_history / estimated_before)
+            bias = min(4.0, max(0.25, reported_history / estimated_before))
         fraction = min(1.0, max(0.05, (target_history / bias) / max(1, cm.available)))
         trimmed, cleared = mechanical_compact(
             history, cm, keep_budget_fraction=fraction, force=True,
@@ -1411,6 +1447,7 @@ class Engine:
             'reason': 'provider overflow',
             'provider_prompt_tokens': overflow.prompt_tokens,
             'provider_window': overflow.window,
+            'target_window': window,
             'estimated_before': estimated_before,
             'estimate_bias': round(bias, 2),
             'keep_fraction': round(fraction, 3),

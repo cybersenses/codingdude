@@ -508,6 +508,11 @@ class ContextManager:
 CLEARED_STUB = "[earlier tool result cleared to reclaim context]"
 _TRUNCATED_MARK = "…[truncated to reclaim context]"
 
+#: Floor for the per-part truncation cap: an oversized tool return keeps at
+#: least this many characters (head+tail). The cap GROWS with the budget — see
+#: `_part_cap` for why a fixed one threw away 97% of a post-overflow budget.
+DEFAULT_PART_CHARS = 8000
+
 
 #: Marker for an oversized part whose middle was dropped (#463). ASCII, so it
 #: survives any transport; the two ends are what carry a verdict.
@@ -539,12 +544,38 @@ def _head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
     return text[:head] + _MIDDLE_MARK + text[-tail:]
 
 
+def _part_cap(messages, cm: ContextManager, keep_budget: float) -> int:
+    """Characters an oversized tool return may keep: what the budget allows.
+
+    #466 measured the cost of a fixed cap. The post-overflow retry had one
+    huge tool return on a keep budget of ~82k tokens and a fixed 8,000-char
+    cap, so the trimmed history landed at 2,045 tokens — 97% of the room the
+    trim was allowed to keep, discarded for nothing. The cap therefore follows
+    the budget: whatever is left after every *other* message is split between
+    the oversized parts, never below `DEFAULT_PART_CHARS` so a tight history
+    keeps the old behaviour.
+    """
+    oversized = [
+        part for msg in messages for part in getattr(msg, 'parts', [])
+        if getattr(part, 'part_kind', '') == 'tool-return'
+        and isinstance(getattr(part, 'content', None), str)
+        and len(part.content) > DEFAULT_PART_CHARS
+    ]
+    if not oversized:
+        return DEFAULT_PART_CHARS
+    others = cm.total_tokens(messages) - sum(
+        cm.estimate_tokens(part.content) for part in oversized
+    )
+    room = max(0.0, keep_budget - others)
+    return max(DEFAULT_PART_CHARS, int(room * CHARS_PER_TOKEN / len(oversized)))
+
+
 def mechanical_compact(
     messages,
     cm: ContextManager,
     *,
     keep_budget_fraction: float = 0.5,
-    max_part_chars: int = 8000,
+    max_part_chars: int | None = None,
     force: bool = False,
 ) -> tuple[list, int]:
     """LLM-free per-request compaction: stub/truncate oversized tool returns.
@@ -557,7 +588,8 @@ def mechanical_compact(
     lies, because pydantic-ai merges consecutive user turns in-run and
     tool-return sizes vary wildly (the deepseek-400 shape). Tool-return
     parts past the budget are replaced by `CLEARED_STUB`; any oversized
-    tool-return part is truncated to `max_part_chars` with a marker
+    tool-return part is truncated to `max_part_chars` — the caller's cap when
+    given, else `_part_cap`'s budget-derived one — with a marker
     regardless of age; assistant text older than the budget becomes
     `ASSISTANT_STUB`. Parts are never dropped — tool-call/result pairing
     must survive pydantic-ai's history validation — and user-prompt parts
@@ -573,6 +605,10 @@ def mechanical_compact(
     if not force and not cm.usage(messages).needs_compaction:
         return messages, 0
     keep_budget = cm.available * keep_budget_fraction
+    cap_chars = (
+        max_part_chars if max_part_chars is not None
+        else _part_cap(messages, cm, keep_budget)
+    )
     # Walk newest -> oldest; once the budget is spent, everything older
     # (by index) is eligible for stubbing.
     spent = 0
@@ -608,10 +644,10 @@ def mechanical_compact(
             if kind != "tool-return" or not isinstance(content, str):
                 new_parts.append(part)
                 continue
-            if len(content) > max_part_chars:
+            if len(content) > cap_chars:
                 new_parts.append(
                     _replaced_part(
-                        part, _head_tail(content, max_part_chars) + _TRUNCATED_MARK
+                        part, _head_tail(content, cap_chars) + _TRUNCATED_MARK
                     )
                 )
                 changed = True

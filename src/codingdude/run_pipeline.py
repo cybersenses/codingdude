@@ -39,7 +39,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
 from .agent_caps import ONE_SHOT, cache_capabilities
-from .context import ContextManager, mechanical_compact
+from .context import DEFAULT_PART_CHARS, ContextManager, mechanical_compact
 
 logger = logging.getLogger(__name__)
 
@@ -532,7 +532,9 @@ def context_capabilities(
                 before = cm.usage(messages)
                 if not before.needs_compaction:
                     return messages
-                compacted, cleared = mechanical_compact(messages, cm)
+                compacted, cleared = mechanical_compact(
+                    messages, cm, max_part_chars=DEFAULT_PART_CHARS,
+                )
                 if traced:
                     after = cm.usage(compacted)
                     traced({
@@ -647,7 +649,9 @@ class HistoryManager:
             # The LLM-free pass is the floor of the ladder: cheap, and the
             # only thing that reclaims a history whose bulk is a handful of
             # oversized parts (a summary cannot shrink those).
-            trimmed, cleared = mechanical_compact(history, cm)
+            trimmed, cleared = mechanical_compact(
+                history, cm, max_part_chars=DEFAULT_PART_CHARS,
+            )
             if cleared:
                 history, changed_any = trimmed, True
             if traced is not None:

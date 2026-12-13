@@ -300,6 +300,94 @@ def test_an_unrelated_provider_error_is_not_retried(engine):
     assert len(calls) == 1
 
 
+def test_an_overflow_does_not_fail_over_to_the_fallback_model():
+    """#466: the fallback swallowed the 400, so the trim never ran.
+
+    Measured on the live chain before this predicate: the proxy injected the
+    provider's own 400, the run still said `recovered`, one local request went
+    out and `CONTEXT_RETRY` never fired — pydantic-ai's default predicate had
+    already re-asked `deepseek-flash` in the cloud. An overflow is a property
+    of the request, so it must stay on the model that refused it and reach the
+    engine's trim; the control half below pins the behaviour that hid it.
+    """
+    from pydantic_ai.models.fallback import FallbackModel
+
+    from codingdude.engine import _failover_on
+
+    asked: list[str] = []
+
+    def primary(messages, info):
+        asked.append('primary')
+        raise _overflow()
+
+    def secondary(messages, info):
+        asked.append('secondary')
+        return ModelResponse(parts=[TextPart(content='answered by the fallback')])
+
+    def models() -> tuple[FunctionModel, FunctionModel]:
+        return (
+            FunctionModel(primary, model_name='local-model'),
+            FunctionModel(secondary, model_name='cloud-model'),
+        )
+
+    chain = FallbackModel(*models(), fallback_on=_failover_on)
+    with pytest.raises(ModelHTTPError):
+        asyncio.run(Agent(model=chain).run('go'))
+    assert asked == ['primary'], (
+        f'the refusal must stay on the model that made it, got {asked}'
+    )
+
+    # Control: the default predicate turns the same refusal into an escalation,
+    # which is precisely what hid the overflow from the engine.
+    asked.clear()
+    result = asyncio.run(Agent(model=FallbackModel(*models())).run('go'))
+    assert result.output == 'answered by the fallback'
+    assert asked == ['primary', 'secondary']
+
+
+def test_the_retry_targets_the_providers_window_not_our_pin(engine, monkeypatch):
+    """#466 measured: a pinned 350k planned a 245k trim against a server that
+    refused at 131,072 — nothing needed reclaiming, `cleared == 0`, and the
+    refusal stood with the retry unable to help.
+
+    The provider has just said no at ITS number, so that is the target; the
+    operator's pin only ever decides what we believe beforehand.
+    """
+    events: list[dict] = []
+    calls: list[int] = []
+
+    def respond(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            raise _overflow()
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    cm = ContextManager(model_limit=350_000)
+    # Bigger than the provider's reported prompt on purpose: the bias this
+    # pins is the OVERcounting direction (estimated > reported).
+    history = _history(turns=12, chars=60_000)
+    monkeypatch.setattr(engine._history, 'load', lambda session_id: list(history))
+    monkeypatch.setattr(engine._history, 'persist', lambda s, m: None)
+
+    result = asyncio.run(engine._run_agent(
+        Agent(model=FunctionModel(respond, model_name='local-model')), 'go',
+        history, 'local-model', events.append, [], stream=False, cm=cm,
+        on_overflow=lambda exc: engine._trim_after_overflow(
+            'session', _prepared(cm), exc, events.append,
+        ),
+    ))
+
+    assert result.output == 'done'
+    retry = next(e for e in events if e.get('type') == 'CONTEXT_RETRY')
+    assert retry['provider_window'] == 131_072
+    assert retry['target_window'] == 131_072, 'the pin must not set the target'
+    assert retry['estimated_after'] < 131_072
+    # The estimator OVERcounted here (measured 174,138 against a reported
+    # 153,021), so the bias must be allowed below 1 — clamped up to 1 the
+    # trim would overshoot the window it was aiming at.
+    assert retry['estimate_bias'] < 1.0
+
+
 def test_an_unreclaimable_history_stands_the_error(engine, monkeypatch):
     """Nothing to reclaim is reported as the original failure (no fake success).
 

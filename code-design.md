@@ -2488,7 +2488,9 @@ are present.
 be trusted) and gives `_run_agent` exactly one retry. The target is computed in
 the provider's units, not ours: `bias = reported_prompt / estimated_history`
 turns the reported prompt back into estimator units, so the budget kept is the
-one the provider will accept; the correction only ever applies downwards. One
+one the provider will accept. The bias is symmetric inside a 0.25-4 band, and
+the target window is the smaller of our configuration and the provider's own
+report - both corrections were measured in, see the section below. One
 retry, never a loop - a second identical refusal means the trim cannot make it
 fit, and repeating it would spend money on a request already refused. `None` from
 the seam (nothing reclaimable - e.g. the bulk is a single user prompt, which the
@@ -2557,3 +2559,71 @@ removed; the overflow detector is pinned on the verbatim server body; the
 deferral measurement is before/after on the same 80 tools.
 
 
+
+## R106 #466 again - the retry was unreachable, and the trim over-cut
+
+`CONTEXT_RETRY` was proven by unit tests and by an e2e of the seam it calls, and
+was still wrong in production: four defects in a row, each visible only because
+the previous one was cleared. Measured on the live local server (131,072 window)
+through a proxy that replays the provider's own recorded 400 once.
+
+**Defect 1 - the fallback ate the refusal.** With the configured chain armed (the
+resolved model reports as `fallback:inkling-2-mini-sq-10,deepseek-flash`), the
+injected 400 produced a **completed** run: one local request, `CONTEXT_RETRY`
+**0**, and the answer came from `deepseek-flash` in the cloud. pydantic-ai's
+`FallbackModel` defaults to `fallback_on=Exception`, so an overflow was a failover
+trigger rather than a trim trigger: the engine's handler never saw the error and
+the run escalated to a remote paid model instead of shedding context.
+`build_model` now passes `fallback_on=_failover_on`, which excludes exactly one
+thing - `context_overflow_from(exc) is not None` - so the refusal stays on the
+model that made it and reaches `_trim_after_overflow`. A second refusal then
+stands, which is the one-retry contract the seam already had.
+
+**Defect 2 - the target was our pin, not the provider's window.**
+`_trim_after_overflow` computed `target_total = 0.7 * cm.model_limit`. With a
+`context_limits` pin of 350,000 over a server that refused at 131,072, the plan
+was to trim to 245,000 - which "fit" as far as the estimator was concerned, so
+`mechanical_compact` cleared **nothing**, the seam returned `None` and the
+refusal stood. The provider has just said no at ITS number; that number is the
+only target true for both sides. `window = min(cm.model_limit, overflow.window)`
+when the report carries one, and `CONTEXT_RETRY` now records the chosen
+`target_window` next to `provider_window` so the difference is visible.
+
+**Defect 3 - the bias only ever inflated.** `bias = max(1.0, reported / estimated)`
+assumed the estimator undercounts. Measured the other way round: estimated
+**174,138** against a reported **153,021** (bias 0.81). Clamped to 1 the trim
+overshoots by exactly the error, which is the wrong direction to be wrong in when
+what is being computed is "how much may I keep". The band is now 0.25-4, both
+directions.
+
+**Defect 4 - a fixed cap is a lie about the budget.** `mechanical_compact` cut any
+oversized tool return to 8,000 characters. On the retry's real shape (one 650k-char
+tool return, ~82k-token keep budget) that turned a 174,138-token history into a
+**2,045**-token one: 97% of the room the trim was allowed to keep, discarded for
+nothing. `max_part_chars=None` now means "what the budget allows" - `_part_cap`
+splits what is left after every other message between the oversized parts, floor
+`DEFAULT_PART_CHARS` - and the two pre-request call sites pass `DEFAULT_PART_CHARS`
+explicitly to keep the guard's bounded per-part cost: there the estimate is
+trustworthy and a tight per-part cap is the point, in the retry it is neither.
+
+**Measured after (e2e, proxy replaying the recorded body once, chain armed).**
+`752,337` bytes refused -> `CONTEXT_RETRY` with `target_window 131072` (the
+provider's, not the 350,000 pin), `estimate_bias 0.81`, `keep_fraction 0.291`,
+`cleared_parts 1`, `estimated_after 98,455` -> retry `449,612` bytes **accepted by
+the real server**, run completes `recovered`, exit 0. The same script before these
+fixes gave 63,971 bytes (over-cut) with the chain dropped, and no retry at all
+with the chain armed.
+
+**Verification (this session).** `uv run pytest -q` -> **1777 passed, 1 skipped**
+(exit 0, 840.45s); three `tests/test_server.py` worker-timeout tests failed in that
+full run and pass in isolation and as a whole file (40 passed) - load-sensitive,
+untouched by this diff, recorded rather than hidden. `uv run ruff check src tests`
+-> All checks passed. `uv run mypy` -> Success: no issues found in 87 source files.
+New tests: an overflow is not a failover trigger (with the default predicate as the
+control that reproduces the swallowing), the target window is the provider's, the
+bias is allowed below 1, the part cap follows the budget and keeps the tail.
+
+**Honest limit.** The trim still cannot rescue a history whose bulk is user prompts
+or a fixed cost that alone exceeds the window; `None` from the seam stands the
+original error, and the cloud escalation the fallback used to perform silently is
+now a failure the operator sees.

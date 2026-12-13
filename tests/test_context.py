@@ -19,6 +19,7 @@ import pytest
 from codingdude.context import (
     ASSISTANT_STUB,
     CLEARED_STUB,
+    DEFAULT_PART_CHARS,
     ContextManager,
     _head_tail,
     mechanical_compact,
@@ -236,6 +237,32 @@ def test_mechanical_compact_keeps_the_tail_of_an_oversized_return():
     assert "7 passed in 1.2s" in kept   # the verdict survives
     assert "x" * 100 in kept            # and so does the head
     assert len(kept) <= 8000 + 100      # cap + markers
+
+
+def test_the_oversized_part_cap_follows_the_budget():
+    """#466: a fixed 8,000-char cap is a lie about the budget.
+
+    Measured on the real retry: one huge tool return on a ~82k-token keep
+    budget became a 2,045-token history — 97% of the room the trim was
+    allowed to keep, discarded because the cap was a constant. The cap now
+    grows with what is left after the other messages, and a part that already
+    fits is not touched at all.
+    """
+    body = "x" * 400_000 + "7 passed"
+    history = [FakeMessage(FakePart("go")), FakeMessage(FakeToolReturn(body))]
+
+    tight, _ = mechanical_compact(
+        history, ContextManager(model_limit=2_000), force=True)
+    roomy, _ = mechanical_compact(
+        history, ContextManager(model_limit=400_000), force=True)
+
+    kept_tight = tight[-1].parts[0].content
+    kept_roomy = roomy[-1].parts[0].content
+    # A budget of ~1k tokens keeps the floor: today's behaviour, unchanged.
+    assert len(kept_tight) <= DEFAULT_PART_CHARS + 100
+    # A budget that has room keeps the return, not a stub of it.
+    assert len(kept_roomy) > len(kept_tight) * 5
+    assert kept_roomy.endswith("7 passed")
 
 
 def test_head_tail_stays_bounded_at_the_ratio_extremes():
