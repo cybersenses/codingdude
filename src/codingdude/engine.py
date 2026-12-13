@@ -165,6 +165,19 @@ class PhaseTransition:
     overlay: str | None = None
 
 
+def _ends_with_pending_request(messages) -> bool:
+    """True when the history already carries an unanswered model request.
+
+    `agent.iter(None, message_history=...)` continues that conversation — the
+    form a retry needs, because a mid-run history already contains the user
+    turn (#466); re-supplying the prompt would open a second user turn and make
+    the model redo work it had already done.
+    """
+    from pydantic_ai.messages import ModelRequest
+
+    return bool(messages) and isinstance(messages[-1], ModelRequest)
+
+
 @dataclass
 class PreparedRun:
     """Stage output of _prepare_history: model + history + context manager."""
@@ -1428,10 +1441,19 @@ class Engine:
         """
         if stream:
             traced({'type': 'RUN_STARTED'})
+        # One accumulator across both attempts (`agent.iter(usage=...)` fills
+        # the object it is given, and the result carries it). A mid-run overflow
+        # has already spent requests, so the retry adds to those totals instead
+        # of replacing them — otherwise the refused attempt is free in the
+        # budget and the per-run ceiling is applied twice.
+        from pydantic_ai.usage import RunUsage
+
+        usage = RunUsage()
         try:
             return await self._drive_agent(
                 agent, prompt, history or None, traced, cp_holder,
                 persist=persist, stream=stream, usage_limits=usage_limits,
+                usage=usage,
             )
         except Exception as exc:
             if on_overflow is None:
@@ -1444,12 +1466,17 @@ class Engine:
                 # it so the retry's deltas do not append to a dead one.
                 traced({'type': 'TEXT_MESSAGE_END'})
             return await self._drive_agent(
-                agent, prompt, trimmed or None, traced, cp_holder,
+                agent,
+                # A mid-run history already ends with the unanswered request.
+                None if _ends_with_pending_request(trimmed) else prompt,
+                trimmed or None, traced, cp_holder,
                 persist=persist, stream=stream, usage_limits=usage_limits,
+                usage=usage,
             )
 
     async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
-                           persist=None, stream: bool = True, usage_limits=None):
+                           persist=None, stream: bool = True, usage_limits=None,
+                           usage=None):
         """One pass of the agent loop; `_run_agent` owns retry and events."""
         from pydantic_ai.messages import (
             FunctionToolCallEvent,
@@ -1462,7 +1489,8 @@ class Engine:
 
         emit = traced
         async with agent.iter(prompt, message_history=history or None,
-                              usage_limits=usage_limits) as run:
+                              usage_limits=usage_limits,
+                              usage=usage) as run:
             async for node in run:
                 if agent.is_model_request_node(node):
                     if not stream:

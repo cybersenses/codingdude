@@ -114,6 +114,107 @@ def engine(db, workdir) -> Engine:
     return Engine(config=load_config(), db=db)
 
 
+def test_a_mid_run_retry_does_not_send_the_prompt_twice(engine, monkeypatch):
+    """The prompt is already in the stored history by the time a mid-run
+    overflow happens (history is persisted after every tool turn), so the retry
+    must continue that conversation rather than open a second user turn.
+
+    Without this the model sees the same request twice and redoes the tool work
+    it had already done — the retry would cost more, not less.
+    """
+    from pydantic_ai.messages import UserPromptPart
+
+    seen_prompts: list[int] = []
+
+    def respond(messages, info):
+        seen_prompts.append(sum(
+            1 for m in messages for p in m.parts
+            if isinstance(p, UserPromptPart) and p.content == 'go'
+        ))
+        if len(seen_prompts) == 1:
+            raise _overflow()
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    # The asymmetry the bug lives in: attempt 1 is given the session as it stood
+    # BEFORE this run, while `_trim_after_overflow` re-reads the session AFTER
+    # the prompt and a tool turn were persisted. The tool returns are big enough
+    # that a mechanical trim has something to reclaim.
+    before = _history(turns=1)
+    after = [
+        ModelRequest(parts=[UserPromptPart(content='go')]),
+        *_history(turns=2, chars=20_000),
+    ]
+    cm = ContextManager(model_limit=8_000)
+    monkeypatch.setattr(engine._history, 'load', lambda session_id: list(after))
+    monkeypatch.setattr(engine._history, 'persist', lambda s, m: None)
+
+    agent = Agent(model=FunctionModel(respond, model_name='local-model'))
+    result = asyncio.run(engine._run_agent(
+        agent, 'go', before, 'local-model', lambda e: None, [],
+        persist=lambda msgs: None, stream=False, cm=cm,
+        on_overflow=lambda exc: engine._trim_after_overflow(
+            'session', _prepared(cm), exc, lambda e: None,
+        ),
+    ))
+
+    assert result.output == 'done'
+    assert len(seen_prompts) == 2, 'one retry'
+    assert seen_prompts == [1, 1], (
+        f'each attempt must carry the prompt exactly once, got {seen_prompts}'
+    )
+
+
+def test_the_retry_bills_what_the_refused_attempt_spent(engine, monkeypatch):
+    """A mid-run overflow has already spent requests; the retry must not hide
+    them from the budget (one set of totals, not two halves).
+
+    The shape that matters: attempt 1 completes one request, runs a tool, then
+    the second request overflows. Attempt 1's usage is real money.
+    """
+    from pydantic_ai.messages import ToolCallPart
+    from pydantic_ai.toolsets import FunctionToolset
+
+    def ping() -> str:
+        """A no-op tool, so a run can spend a request and ask again."""
+        return 'pong'
+
+    steps: list[str] = []
+
+    def respond(messages, info):
+        steps.append('call')
+        if len(steps) == 1:
+            return ModelResponse(parts=[
+                ToolCallPart(tool_name='ping', args={}, tool_call_id='1'),
+            ])
+        if len(steps) == 2:
+            raise _overflow()
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    cm = ContextManager(model_limit=20_000)
+    monkeypatch.setattr(engine._history, 'load', lambda session_id: _history())
+    monkeypatch.setattr(engine._history, 'persist', lambda s, m: None)
+
+    agent = Agent(
+        model=FunctionModel(respond, model_name='local-model'),
+        toolsets=[FunctionToolset([ping])],
+    )
+    result = asyncio.run(engine._run_agent(
+        agent, 'go', _history(), 'local-model', lambda e: None, [],
+        persist=lambda msgs: None, stream=False, cm=cm,
+        on_overflow=lambda exc: engine._trim_after_overflow(
+            'session', _prepared(cm), exc, lambda e: None,
+        ),
+    ))
+
+    assert result.output == 'done'
+    assert len(steps) == 3, 'two requests in attempt 1, one in the retry'
+    # Both requests that actually reached the model are billed, not just the
+    # retry's: the refused attempt's spend would otherwise vanish from the run.
+    assert result.usage.requests == 2, (
+        f'expected both model requests billed, got {result.usage.requests}'
+    )
+
+
 def test_one_overflow_is_retried_with_a_trimmed_history(engine, monkeypatch):
     recorder = _Recorder()
     history = _history()
