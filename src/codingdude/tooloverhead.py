@@ -35,6 +35,9 @@ class ToolOverhead:
 
     tokens: int = 0
     tool_count: int = 0
+    #: Tools held back by deferred loading — real tools, zero wire cost until
+    #: the model reveals them (#464).
+    deferred_count: int = 0
     #: (toolset class name, error) for every toolset that could not be read.
     failures: tuple[tuple[str, str], ...] = ()
 
@@ -65,6 +68,7 @@ async def tool_schema_tokens(
     ctx: RunContext[None] = RunContext(deps=None, model=model, usage=RunUsage())
     tokens = 0
     count = 0
+    deferred = 0
     failures: list[tuple[str, str]] = []
     for toolset in toolsets or ():
         try:
@@ -78,6 +82,15 @@ async def tool_schema_tokens(
             )
             continue
         for tool in tools.values():
+            # #464: a deferred definition is NOT on the wire until the model
+            # reveals it — charging it would keep the very cost the deferral
+            # removes, and the budget would never show the saving.
+            if getattr(tool.tool_def, 'defer_loading', False):
+                deferred += 1
+                continue
             tokens += cm.estimate_tokens(tool_definition_text(tool.tool_def))
             count += 1
-    return ToolOverhead(tokens=tokens, tool_count=count, failures=tuple(failures))
+    return ToolOverhead(
+        tokens=tokens, tool_count=count, deferred_count=deferred,
+        failures=tuple(failures),
+    )

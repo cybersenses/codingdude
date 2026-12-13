@@ -352,10 +352,15 @@ class ContextManager:
         model_limit: int = DEFAULT_MODEL_LIMIT,
         compact_at: float = DEFAULT_COMPACT_AT,
         reserved: int = 0,
+        windows: tuple[tuple[str, int], ...] = (),
     ):
         self.model_limit = model_limit
         self.compact_at = compact_at
         self.reserved = max(0, reserved)
+        #: (model name, window) for every model this budget was derived from
+        #: (#467). More than one entry means a failover chain, and
+        #: `model_limit` is the smallest window in it.
+        self.windows = windows
 
     @property
     def available(self) -> int:
@@ -509,6 +514,10 @@ _TRUNCATED_MARK = "…[truncated to reclaim context]"
 _MIDDLE_MARK = "\n...[middle dropped]...\n"
 #: What an old assistant text part is replaced with (#463).
 ASSISTANT_STUB = "[earlier assistant text cleared to reclaim context]"
+#: Share of the window a post-overflow trim aims to leave occupied (#466).
+#: The provider refuses a request that leaves nothing to answer in, so a trim
+#: that lands exactly at the window would be refused for the next reason.
+OVERFLOW_TARGET_FRACTION = 0.7
 
 
 def _head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
@@ -536,6 +545,7 @@ def mechanical_compact(
     *,
     keep_budget_fraction: float = 0.5,
     max_part_chars: int = 8000,
+    force: bool = False,
 ) -> tuple[list, int]:
     """LLM-free per-request compaction: stub/truncate oversized tool returns.
 
@@ -554,9 +564,13 @@ def mechanical_compact(
     stay verbatim wherever they sit. The input list and its messages are
     not mutated.
 
+    `force` skips the `needs_compaction` gate (#466): after a provider has
+    rejected a request the estimate is known to be low, so "it fits" is
+    precisely the answer that cannot be trusted.
+
     Returns (new_messages, cleared_count).
     """
-    if not cm.usage(messages).needs_compaction:
+    if not force and not cm.usage(messages).needs_compaction:
         return messages, 0
     keep_budget = cm.available * keep_budget_fraction
     # Walk newest -> oldest; once the budget is spent, everything older

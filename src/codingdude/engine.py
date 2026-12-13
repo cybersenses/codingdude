@@ -42,6 +42,7 @@ from .run_pipeline import (
     PromptAssembler,
     RunServices,
     context_capabilities,
+    failover_names,
     operator_model_name,
     shell_bin_for,
 )
@@ -693,6 +694,10 @@ class Engine:
                     persist=lambda msgs: self._history.persist(session_id, msgs),
                     stream=emit is not None,
                     usage_limits=self._services.usage_limits(),
+                    cm=prepared.cm,
+                    on_overflow=lambda exc: self._trim_after_overflow(
+                        session_id, prepared, exc, traced,
+                    ),
                 )
             except GateRequired as gate:
                 # ADR-0003: unattended runs abort on gates. The Session keeps
@@ -894,7 +899,9 @@ class Engine:
             self._db.replace_messages(session_id, [])
             self._db.set_session_phase(session_id, phase.function)
             history: list = []
-            cm = self._history.context_manager(model_name)
+            cm = self._history.context_manager(
+                model_name, chain=failover_names(resolved),
+            )
             ctx_stats = cm.usage(history)
             traced({
                 'type': 'CONTEXT_USAGE',
@@ -917,7 +924,9 @@ class Engine:
         history = self._history.load(session_id)
         traced({'type': 'USER_PROMPT', 'text': prompt})
         traced(boot_event)
-        cm = self._history.context_manager(model_name)
+        cm = self._history.context_manager(
+            model_name, chain=failover_names(resolved),
+        )
         # R106 #462: the summarising compaction moved into _assemble_agent.
         # Its budget is "what is left of the window", and what is left is not
         # known until the instructions and tool schemas of THIS request are
@@ -1073,8 +1082,21 @@ class Engine:
             'instructions_tokens': instructions_tokens,
             'tool_tokens': tool_cost.tokens,
             'tool_count': tool_cost.tool_count,
+            # #464: present only when schemas are held back, so a trace shows
+            # why the reserve is smaller than the tool surface suggests.
+            **(
+                {'deferred_tool_count': tool_cost.deferred_count}
+                if tool_cost.deferred_count else {}
+            ),
             'window': prepared.cm.model_limit,
             'history_budget': budget,
+            # #467: present only for a failover chain; the budget above is its
+            # smallest window, so the number the run compacted against is
+            # explainable from the trace alone.
+            **(
+                {'failover_windows': [list(w) for w in prepared.cm.windows]}
+                if len(prepared.cm.windows) > 1 else {}
+            ),
         })
         if prepared.cm.cannot_fit_any_history:
             # #462: refuse rather than send what the provider must reject. The
@@ -1329,8 +1351,64 @@ class Engine:
         assembled. Bounded — a stuck tail delays but never blocks."""
         await self.drain_post_run()
 
+    def _trim_after_overflow(self, session_id: str, prepared, exc: BaseException,
+                             traced) -> list | None:
+        """Reclaim context after a provider rejected the request (#466).
+
+        Returns the trimmed history (already persisted) or None when nothing
+        could be reclaimed — the caller then re-raises, because a request the
+        provider has already refused unchanged cannot succeed.
+
+        The trim target uses the provider's own report, not our estimate. The
+        guard compacts against `cm.usage()`, and this path exists precisely
+        because that estimate came out low, so "it fits now" is not evidence:
+        the observed overflow said `prompt (153021 tokens)` for a history the
+        estimator put far below that. `bias = reported / estimated` turns the
+        reported prompt back into estimator units, so the budget the
+        mechanical pass keeps is the one the provider will accept.
+        """
+        from .context import OVERFLOW_TARGET_FRACTION, mechanical_compact
+        from .errors import context_overflow_from
+
+        overflow = context_overflow_from(exc)
+        if overflow is None:
+            return None
+        cm = prepared.cm
+        history = self._history.load(session_id)
+        estimated_before = cm.usage(history).total_tokens or 1
+        # The provider counts the WHOLE request (fixed cost + history); our
+        # estimate of the history alone. Subtract the fixed cost from both
+        # sides so the ratio is a bias on the history, not a blend of the two —
+        # blending would under-trim by exactly the reserved amount.
+        target_total = int(cm.model_limit * OVERFLOW_TARGET_FRACTION)
+        target_history = max(1, target_total - cm.reserved)
+        bias = 1.0
+        if overflow.prompt_tokens:
+            reported_history = overflow.prompt_tokens - cm.reserved
+            bias = max(1.0, reported_history / estimated_before)
+        fraction = min(1.0, max(0.05, (target_history / bias) / max(1, cm.available)))
+        trimmed, cleared = mechanical_compact(
+            history, cm, keep_budget_fraction=fraction, force=True,
+        )
+        if not cleared:
+            return None
+        self._history.persist(session_id, trimmed)
+        traced({
+            'type': 'CONTEXT_RETRY',
+            'reason': 'provider overflow',
+            'provider_prompt_tokens': overflow.prompt_tokens,
+            'provider_window': overflow.window,
+            'estimated_before': estimated_before,
+            'estimate_bias': round(bias, 2),
+            'keep_fraction': round(fraction, 3),
+            'cleared_parts': cleared,
+            'estimated_after': cm.usage(trimmed).total_tokens,
+        })
+        return trimmed
+
     async def _run_agent(self, agent, prompt, history, model_name, traced, cp_holder,
-                         persist=None, stream: bool = True, usage_limits=None):
+                         persist=None, stream: bool = True, usage_limits=None,
+                         cm=None, on_overflow=None):
         """Drive one agent run; stream AG-UI deltas only when `stream` is set.
 
         History is snapshotted after every tool turn (self-review H7), so a
@@ -1340,7 +1418,39 @@ class Engine:
         pydantic-ai executes the model on its non-streaming path and reports
         exact usage — keeping the Budget Cap correct. `traced` is a no-op
         when no emitter is attached.
+
+        #466: a provider that rejects the request as too large gets exactly
+        one retry with a mechanically trimmed history (`on_overflow` returns
+        it, or None when nothing could be reclaimed — then the error stands).
+        The retry is deliberately not a loop: a second identical rejection
+        means the trim cannot make it fit, and repeating it would spend money
+        on a request the provider has already refused.
         """
+        if stream:
+            traced({'type': 'RUN_STARTED'})
+        try:
+            return await self._drive_agent(
+                agent, prompt, history or None, traced, cp_holder,
+                persist=persist, stream=stream, usage_limits=usage_limits,
+            )
+        except Exception as exc:
+            if on_overflow is None:
+                raise
+            trimmed = on_overflow(exc)
+            if trimmed is None:
+                raise
+            if stream:
+                # The overflowing attempt may have opened a text message; close
+                # it so the retry's deltas do not append to a dead one.
+                traced({'type': 'TEXT_MESSAGE_END'})
+            return await self._drive_agent(
+                agent, prompt, trimmed or None, traced, cp_holder,
+                persist=persist, stream=stream, usage_limits=usage_limits,
+            )
+
+    async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
+                           persist=None, stream: bool = True, usage_limits=None):
+        """One pass of the agent loop; `_run_agent` owns retry and events."""
         from pydantic_ai.messages import (
             FunctionToolCallEvent,
             FunctionToolResultEvent,
@@ -1351,8 +1461,6 @@ class Engine:
         )
 
         emit = traced
-        if stream:
-            emit({'type': 'RUN_STARTED'})
         async with agent.iter(prompt, message_history=history or None,
                               usage_limits=usage_limits) as run:
             async for node in run:

@@ -277,14 +277,6 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     # instructions with a different diff every call, so only the prefix is
     # worth caching.
     reviewer_caps = cache_capabilities(models, ONE_SHOT)
-    reviewer = Agent(
-        name='planning-reviewer',
-        model=review_model,
-        instructions=load_prompt('review'),
-        toolsets=toolsets,
-        model_settings=settings,
-        capabilities=reviewer_caps,
-    )
     plan_section = ''
     if plan:
         plan_section = (
@@ -295,6 +287,34 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     prompt = (
         f'{plan_section}'
         f'DIRECTIVES:\n{checklist[:2000]}\n\nDIFF:\n{_capped_diff(diff)}'
+    )
+    # #461: the reviewer READS the repository, and `read_file` returns up to
+    # 256 KB (~64k tokens) in ONE call — half a 128k window, and more than a
+    # 40,960 one before the first verdict. One-shot agents carried no context
+    # accounting, so the only bound was the provider refusing them (observed:
+    # 47,224 prompt tokens on a 40,960 window, "REVIEW FAILED"). The reviewer
+    # now gets what the main run already has — a budget for ITS model charged
+    # with ITS fixed cost, the same mechanical per-request guard, and the same
+    # bounded tool output — from the same implementations, not copies.
+    from .run_pipeline import context_capabilities, one_shot_context_manager
+    from .tooloverhead import tool_schema_tokens
+
+    instructions = load_prompt('review')
+    reviewer_cm = one_shot_context_manager(models, review_model)
+    overhead = await tool_schema_tokens(toolsets, review_model, reviewer_cm)
+    reviewer_cm.reserve(
+        reviewer_cm.estimate_tokens(instructions + prompt) + overhead.tokens,
+    )
+    reviewer_caps = reviewer_caps + context_capabilities(
+        reviewer_cm, per_request=True, models=None,
+    )
+    reviewer = Agent(
+        name='planning-reviewer',
+        model=review_model,
+        instructions=instructions,
+        toolsets=toolsets,
+        model_settings=settings,
+        capabilities=reviewer_caps,
     )
     try:
         # Bounds the read loop so a tool-happy reviewer cannot spin inside the

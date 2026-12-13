@@ -30,7 +30,7 @@ ownership moves, not behavior changes.
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -313,26 +313,55 @@ def operator_model_name(resolved) -> str:
     return str(getattr(resolved, 'model_name', resolved))
 
 
-def context_manager_for(services: RunServices, model_name: str) -> ContextManager:
+def failover_names(resolved) -> list[str]:
+    """The names of every model a failover wrapper can fall back to (#467).
+
+    `operator_model_name` answers the complementary question — which model
+    serves the request *first*, since that is whose window the request has to
+    fit. This one answers "which window can this run end up on?", so the
+    per-request guard can be sized for the smallest of them.
+    """
+    models = getattr(resolved, 'models', None)
+    if not isinstance(resolved, FallbackModel) or not models:
+        return []
+    return [str(getattr(m, 'model_name', m)) for m in models[1:]]
+
+
+def context_manager_for(
+    services: RunServices, model_name: str, *, chain: Sequence[str] = (),
+) -> ContextManager:
     """The ContextManager for a resolved model: per-model context limit
     (config override wins; see context.model_limit_for).
 
     One resolution for both the history pass (HistoryManager) and the
     post-run guard — the claims retry replays the full grown history and
     needs the same limit the run used (R91 #338).
+
+    #467: `chain` is the rest of the failover chain (`failover_names`). The
+    budget is the SMALLEST window in it, because a request the guard blesses
+    may be served by any member: #463 sized this from the primary alone, so a
+    run that failed over to a smaller model was measured against the larger
+    one. With no chain the number is exactly the primary's — byte-compatible
+    with the single-model case, which is the common one.
     """
     from .context import model_limit_for
 
     models = services.config.models
-    override = (
-        models.context_limit
-        if override_applies(models.main, model_name) else None
+    windows = tuple(
+        (
+            name,
+            model_limit_for(
+                name,
+                models.context_limit
+                if override_applies(models.main, name) else None,
+                models.context_limits,
+            ),
+        )
+        for name in (model_name, *chain)
     )
-    # #463: the per-model map is the operator's explicit fact and the probe
-    # cache holds what the endpoint reported; both are consulted (in that
-    # order) ahead of the role-scoped legacy override.
     return ContextManager(
-        model_limit=model_limit_for(model_name, override, models.context_limits)
+        model_limit=min(window for _, window in windows),
+        windows=windows,
     )
 
 
@@ -369,6 +398,42 @@ def one_shot_capabilities(services: RunServices) -> list:
     exactly equivalent to passing `capabilities=None`.
     """
     return cache_capabilities(services.config.models, ONE_SHOT)
+
+
+def one_shot_context_manager(
+    models, model, fixed_cost_tokens: int = 0,
+) -> ContextManager:
+    """A ContextManager for a one-shot agent's own model (#461).
+
+    One-shot agents carried no context accounting at all: `one_shot_capabilities`
+    is caching only, so the only thing bounding a reviewer that reads the
+    repository with `read_file` (up to 256 KB per call — `tools.MAX_READ_BYTES`)
+    was the provider refusing it. That is exactly how #461 died: 47,224 prompt
+    tokens against a 40,960 window, a review that never ran.
+
+    This builds the same budget the main run uses, from the same per-model table
+    (#463), and charges the agent's own fixed cost (its instructions, its
+    prompt, the schemas of the tools it is given) so the guard measures what is
+    left rather than the whole window.
+    """
+    from .context import model_limit_for
+
+    if models is None:
+        # No resolved `[models]` config (tests, and callers that predate one):
+        # there is no per-model fact to consult, so use the default window
+        # rather than inventing one. The budget is still charged and guarded.
+        cm = ContextManager()
+        cm.reserve(fixed_cost_tokens)
+        return cm
+    name = operator_model_name(model)
+    limit = model_limit_for(
+        name,
+        models.context_limit if override_applies(models.main, name) else None,
+        models.context_limits,
+    )
+    cm = ContextManager(model_limit=limit)
+    cm.reserve(fixed_cost_tokens)
+    return cm
 
 
 #: A single tool return above this many characters is truncated before it can
@@ -535,10 +600,14 @@ class HistoryManager:
             session_id, [encode_messages([m]) for m in msgs]
         )
 
-    def context_manager(self, model_name: str):
+    def context_manager(self, model_name: str, chain: Sequence[str] = ()):
         """The ContextManager for the resolved model: per-model context limit
-        (config override wins; see context.model_limit_for)."""
-        return context_manager_for(self._services, model_name)
+        (config override wins; see context.model_limit_for).
+
+        `chain` is the rest of a failover wrapper's models (#467); the budget
+        it returns is the smallest window in it.
+        """
+        return context_manager_for(self._services, model_name, chain=chain)
 
     async def maybe_compact(self, history, resolved: Model, on_event,
                                 session_id: str, cm: ContextManager, traced=None):
@@ -878,7 +947,9 @@ class PostRunPipeline:
         # re-read: the audit prompt plus the whole history).
         model_name = operator_model_name(resolved)
         retry_caps = context_capabilities(
-            context_manager_for(self._services, model_name),
+            context_manager_for(
+                self._services, model_name, chain=failover_names(resolved),
+            ),
             emit,
             per_request=self._services.config.models.compact_per_request,
             models=self._services.config.models,

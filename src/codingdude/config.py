@@ -66,6 +66,10 @@ def _default_config_toml(lineup: ModelLineup) -> str:
         '# Per-request context compaction + prompt caching (R91): stub oversized\n'
         '# old tool returns before every model request; cache the prompt prefix.\n'
         '# compact_per_request = true\n'
+        '# MCP tool schemas on demand instead of in every request (#464): the\n'
+        '# model asks for a server\'s tools once, so their schemas cost nothing\n'
+        '# until then. Set false only for a model that cannot drive tool search.\n'
+        '# defer_mcp_tools = true\n'
         '# false | true | retention tier ("5m" | "30m" | "1h" | "12h").\n'
         '# "1h" outlives the 1800s ask timeout; unsupported tiers snap down to\n'
         '# the nearest tier the provider has (implicit-cache models ignore it).\n'
@@ -148,6 +152,14 @@ class ModelLineup:
     # they must be quoted TOML keys:
     #   context_limits = { "local:qwen3-8b" = 24576, "deepseek" = 128000 }
     context_limits: dict[str, int] | None = None
+    # Ship MCP tool schemas on demand instead of in every request (#464).
+    # MCP is half the fixed per-request tax: 21,228 estimated tokens over 80
+    # tools across four servers, charged whether or not the run touches MCP.
+    # With this on, the model is told the tools exist only after asking
+    # (pydantic-ai's `search_tools`), so the schemas are revealed on demand.
+    # Turn it off for a model that cannot drive tool search: it loses reach
+    # into MCP, which is worse than paying the tax.
+    defer_mcp_tools: bool = True
     # Max model requests per run. pydantic-ai defaults to 50, which a long
     # agentic session exhausts; raise it so long runs aren't cut off.
     request_limit: int = 500
@@ -380,6 +392,8 @@ class ModelLineupIn(BaseModel):
     # would collapse the budget to the 1-token floor (ContextManager.available)
     # and compact every history to nothing.
     context_limits: dict[str, int] | None = None
+    # #464: on-demand MCP schemas (see ModelLineup.defer_mcp_tools).
+    defer_mcp_tools: bool = True
     request_limit: int = Field(default=500, ge=1)
     max_cost_usd: float | None = Field(default=None, gt=0)
     max_total_tokens: int | None = Field(default=None, gt=0)
@@ -514,6 +528,10 @@ def models_payload(config: Config) -> dict:
             'max_cost_usd': config.models.max_cost_usd,
             'max_total_tokens': config.models.max_total_tokens,
             'compact_per_request': config.models.compact_per_request,
+            # #464: carried like every other field — dropping it here reset
+            # on-demand MCP schemas on any project that pins a `[models]`
+            # override, the failure R94-B #346 fixed for the ceilings.
+            'defer_mcp_tools': config.models.defer_mcp_tools,
             'prompt_cache': config.models.prompt_cache,
             'prompt_cache_messages': config.models.prompt_cache_messages,
             'prompt_cache_settings': config.models.prompt_cache_settings,
@@ -1419,6 +1437,8 @@ def load_config(home: Path | None = None) -> Config:
             ),
             compact_per_request=models.get(
                 'compact_per_request', defaults.models.compact_per_request),
+            defer_mcp_tools=bool(models.get(
+                'defer_mcp_tools', defaults.models.defer_mcp_tools)),
             prompt_cache=parse_cache_retention(
                 models.get('prompt_cache', defaults.models.prompt_cache),
                 where='config.toml [models] prompt_cache',
@@ -1556,6 +1576,9 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         'max_cost_usd': config.models.max_cost_usd,
         'max_total_tokens': config.models.max_total_tokens,
         'compact_per_request': config.models.compact_per_request,
+        # #464: carried like every other field — dropping it here flipped MCP
+        # schemas back to eager on any project that pins a `[models]` override.
+        'defer_mcp_tools': config.models.defer_mcp_tools,
         'prompt_cache': config.models.prompt_cache,
         'prompt_cache_messages': config.models.prompt_cache_messages,
         'prompt_cache_settings': config.models.prompt_cache_settings,
@@ -1588,6 +1611,7 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         max_cost_usd=validated.max_cost_usd,
         max_total_tokens=validated.max_total_tokens,
         compact_per_request=validated.compact_per_request,
+        defer_mcp_tools=validated.defer_mcp_tools,
         prompt_cache=validated.prompt_cache,
         prompt_cache_messages=validated.prompt_cache_messages,
         prompt_cache_settings=validated.prompt_cache_settings,

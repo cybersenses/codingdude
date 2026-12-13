@@ -2462,3 +2462,98 @@ Consequence, stated plainly: a successful probe now beats a stale override, so r
 - `RESULT {"control_trims": 0, "switch_trims": 1, "pin": 65536, "tax": 24765, "windows": [65536], "fits": [true], "switch_back_trims": 0, "verdict": "PASS"}`.
 
 **One measured inconsistency this surfaced, deliberately not fixed here.** The "fixed" per-request tax is not fixed. Two consecutive runs of this commit reported `CONTEXT_RESERVED` overhead **35,284** tokens (159 tools) and **24,765** tokens (instructions 6,363 + tool schemas 18,402, 114 tools). The difference is which MCP servers answered inside their boot window; a server that fails to boot is reported to the model by `mcp_status_block` and simply stops contributing schemas. The reserve is right per run - it measures what this run actually ships - while any statement of "the tax is N" is only true of one boot. That variance is #464's subject (MCP schemas loaded on demand), not this ticket's.
+
+## R106 #466/#467/#461/#464 - the closing four: recover, size, bound, defer
+
+Four gaps were left open by #462/#463/#465, and each one closed the same way:
+measure what the failing path actually does before writing the fix. Two of the
+four diagnoses in the tickets were **wrong**, and only the measurement showed it.
+
+**#466 - retry-with-trim (new).** The guard's `CONTEXT_RESERVED` is an estimate
+(measured 0.97-1.11 bias, and far worse in the overflow case), so an estimate
+that comes out low used to end the run at the provider even though the provider
+had just said how much to remove. `errors.context_overflow_from` recognises an
+overflow from **either** route, because the type alone is not enough: pydantic-ai
+raises `ModelContextWindowExceededError` only for the phrasings it knows, and the
+local server used for the proof words it differently - observed verbatim, HTTP
+400, `request exceeds the context window: prompt (153021 tokens) leaves no room
+to answer in the context (131072); requests are never truncated`, which
+pydantic-ai classifies as a plain `ModelRequestRejectedError`. The detector
+therefore matches provider text for a `ModelAPIError` only (a tool's own message
+about a context window is not a rejection) and parses the two numbers when they
+are present.
+
+`Engine._trim_after_overflow` then trims **mechanically only** (`force=True` skips
+`needs_compaction`: after a rejection "it fits" is exactly the answer that cannot
+be trusted) and gives `_run_agent` exactly one retry. The target is computed in
+the provider's units, not ours: `bias = reported_prompt / estimated_history`
+turns the reported prompt back into estimator units, so the budget kept is the
+one the provider will accept; the correction only ever applies downwards. One
+retry, never a loop - a second identical refusal means the trim cannot make it
+fit, and repeating it would spend money on a request already refused. `None` from
+the seam (nothing reclaimable - e.g. the bulk is a single user prompt, which the
+pass never touches) re-raises the original error rather than resending it.
+
+**#467 - mid-run failover.** #463 sized the run's `ContextManager` from the model
+that answers *first* (`operator_model_name` deliberately unwraps a `FallbackModel`).
+That is right for the primary and wrong the moment the fallback answers with a
+smaller window: the guard kept measuring against the larger one. `run_pipeline.failover_names(resolved)`
+is the complementary question - which windows can this run end up on - and
+`context_manager_for(services, name, chain=...)` takes the **minimum**. With no
+chain the number is exactly the primary's (byte-compatible with the common
+single-model case); a *larger* fallback buys no headroom on the primary.
+`ContextManager.windows` records the pair(s) and `CONTEXT_RESERVED` gains
+`failover_windows` only when there is a chain, so the number the run compacted
+against is explainable from the trace alone.
+
+**#461 - corrected diagnosis, then the real fix.** The ticket blamed tool-schema
+overhead and named four MCP servers. **Measured and wrong:** `_review_impl`
+builds `build_toolset(workdir, read_only=True)`, which registers exactly four
+functions, and the static request is ~2,777 tokens (persona 579 chars, directives
+capped 2,000, diff capped 8,000, four tool schemas 133). The overflow was **tool
+returns**: `tools.MAX_READ_BYTES` is 256 KB, so one `read_file` may deliver ~64k
+tokens in a single return, and one-shot agents carried *no* context accounting at
+all (`one_shot_capabilities` is caching only). 47,224 - 2,777 ~ 44,447 tokens
+~ 178 KB of file text: one or two large returns, not schemas. Reproduced as a
+test first: the old wiring fails at **65,612** prompt tokens against a 4,096
+window, and passes once the reviewer carries what the main run already has -
+`one_shot_context_manager` (the #463 per-model table, charged with the reviewer's
+own fixed cost) plus `context_capabilities(cm, per_request=True)`, which brings
+the mechanical guard *and* the bounded tool output, reused rather than copied.
+The evaluator has the identical shape (one-shot, read-only repo surface,
+caching-only capabilities) so it took the same two lines - that is the sibling
+sweep, not scope creep.
+
+**#464 - deferred MCP schemas.** Measured live through the same seam the reserve
+uses: 80 MCP tools cost **21,228** estimated tokens on every request, whether or
+not the run touched MCP. pydantic-ai 2.68 already ships the mechanism
+(`DeferredLoadingToolset` + the auto-injected `ToolSearch` capability), so this
+is adoption: `plugins.build_all` wraps each healthy MCP toolset (behind
+`models.defer_mcp_tools`, default on), and `tooloverhead.tool_schema_tokens`
+stops charging a `defer_loading=True` definition, because it is not on the wire
+until revealed - without that rule the reserve would keep charging exactly the
+tax the deferral removes and the saving would be invisible where it matters.
+Measured after: the same 80 tools charge **0** tokens (`deferred_count` 80),
+total tool tokens fall from 28,990 to ~7.8k. The load-bearing assumption was
+proven rather than assumed - a scripted model calls `search_tools`, is offered
+the hidden tool, calls it, and completes - because if discovery did not work the
+deferral would silently remove MCP from the run instead of trading tax for a step.
+`CONTEXT_RESERVED` gains `deferred_tool_count` when anything is held back.
+
+**Consistency swept with the change.** The manual documented `compact_per_request`
+but never `context_limits` (#463), so both it and `defer_mcp_tools` now have rows
+plus a `Context windows` section stating the resolution order (explicit map ->
+loopback probe -> role-scoped legacy override -> name table -> default) and that
+a failover chain budgets the smaller window. Two MCP tests encoded the pre-#464
+contract (a tool callable without discovery) and now pin both branches of the
+switch instead - one exercises discovery, one sets `defer_mcp_tools = false`,
+which is what that escape hatch is for.
+
+**Verification (this session).** `uv run pytest -q` -> **1771 passed, 1 skipped**
+(exit 0, 747.98s). `uv run ruff check src tests` -> All checks passed.
+`uv run mypy` -> Success: no issues found in 87 source files. Red proofs, not
+assertions: the reviewer test fails at 65,612 prompt tokens with the protections
+removed; the overflow detector is pinned on the verbatim server body; the
+deferral measurement is before/after on the same 80 tools.
+
+

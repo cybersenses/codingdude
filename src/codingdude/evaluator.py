@@ -242,13 +242,29 @@ class WorkEvaluator:
             build_toolset(self.workdir, read_only=True),
             FunctionToolset([submit_verdict]),
         ])]
+        # #461 sibling: the evaluator has the reviewer's exact shape — a
+        # one-shot agent with the read-only repo surface and caching-only
+        # capabilities — so it had the same unbounded `read_file` return (256 KB
+        # per call) and the same absent context accounting. Same fix, same
+        # implementations.
+        from .run_pipeline import context_capabilities, one_shot_context_manager
+        from .tooloverhead import tool_schema_tokens
+
+        instructions = load_prompt('evaluator')
+        eval_cm = one_shot_context_manager(self.models, self.model)
+        overhead = await tool_schema_tokens(toolsets, self.model, eval_cm)
+        eval_cm.reserve(
+            eval_cm.estimate_tokens(instructions + prompt) + overhead.tokens,
+        )
         agent = Agent(
             name='evaluator',
             model=self.model,
-            instructions=load_prompt('evaluator'),
+            instructions=instructions,
             toolsets=toolsets,
             model_settings=settings,
-            capabilities=self._cache_capabilities,
+            capabilities=self._cache_capabilities + context_capabilities(
+                eval_cm, per_request=True, models=None,
+            ),
         )
         eval_id = 'eval-' + _uuid.uuid4().hex[:8]
         try:

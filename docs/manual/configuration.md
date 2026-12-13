@@ -118,7 +118,9 @@ endpoints must be `https://`.
 | `thinking` | *(unset)* | reasoning depth for models that support it: `minimal`–`xhigh`, or `off` |
 | `max_tokens` | provider default | max response tokens — raise if responses get truncated |
 | `context_limit` | inferred from model name | context-window override; drives compaction timing and the sidebar meter |
+| `context_limits` | *(unset)* | per-model windows, keyed `"provider:model"` (or any unique substring); the endpoint probe answers first, then the name table, then `context_limit` — see [Context windows](#context-windows) |
 | `compact_per_request` | `true` | mechanical, model-free compaction before every request while a run is live; `false` restores run-start-only compaction |
+| `defer_mcp_tools` | `true` | MCP tool schemas are revealed on demand (`search_tools`) instead of shipped in every request — measured 21,228 tokens of the fixed per-request cost. `false` ships them eagerly; do that only for a model that cannot drive tool search |
 | `prompt_cache` | `"1h"` | prompt caching for every agent: `true`, `false`, or a retention tier — see [Prompt caching](#prompt-caching) |
 | `prompt_cache_messages` | `true` | also cache the growing conversation (main loop only; one-shot agents never do) |
 | `prompt_cache_settings` | `{}` | provider-specific cache settings; takes precedence over `prompt_cache` for that provider |
@@ -168,6 +170,29 @@ They do not disagree: the session cap is the ledger total, the per-`agent.run()`
 cap is where a call is actually refused, and a delegation gets the remainder it may
 reach. A malformed value in either `[models]` ceiling fails loudly at load rather
 than silently becoming no cap.
+
+### Context windows
+
+The window a run budgets against is resolved in one order, per model:
+
+1. **`context_limits`** — an explicit per-model entry. It wins over everything,
+   including the endpoint probe: the escape hatch for a server whose advertised
+   `n_ctx` is not the window you want to budget.
+2. **The endpoint probe** — `llama.cpp`'s `/props` or `/v1/models` on a
+   **loopback** endpoint, asked once per worker. A server that cannot be asked,
+   or a provider reached over the network, falls through silently.
+3. **`context_limit`** — the older role-scoped override. It applies only when
+   `main` still *is* the model it names: a value measured for one model is never
+   inherited by the model that replaced it.
+4. **The built-in name table**, then a conservative default.
+
+A run whose `fallback` has a smaller window budgets for the smaller one: the
+request the guard approves may be served by either model.
+
+If the fixed per-request cost (instructions + tool schemas) alone fills the
+window, the run is refused before the first request and the refusal names the
+numbers — compaction cannot shrink a cost that is not in the history. Two levers
+reduce it: `defer_mcp_tools` (above) and a smaller tool surface.
 
 ### Prompt caching
 

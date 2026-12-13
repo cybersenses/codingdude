@@ -232,6 +232,16 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
         # Pre-flight: a flaky MCP spawn must degrade to "no MCP this run",
         # not kill the run mid-flight (agent can't fix itself otherwise).
         healthy, report = await verify_mcp_toolsets(names, mcp_toolsets)
+        # #464: MCP schemas are half the fixed per-request tax — measured
+        # 21,228 estimated tokens over 80 tools across four servers, and they
+        # rode EVERY request whether or not the run touched MCP. Marking them
+        # deferred hides the definitions until the model asks for them
+        # (pydantic-ai injects the `search_tools` capability itself), so the
+        # tax is paid only for the servers a run actually reaches into.
+        if ctx.config.models.defer_mcp_tools:
+            from pydantic_ai.toolsets import DeferredLoadingToolset
+
+            healthy = [DeferredLoadingToolset(toolset) for toolset in healthy]
         toolsets.extend(healthy)
         ctx.mcp_health = report
         if ctx.emitter is not None and any(not r['ok'] for r in report):
