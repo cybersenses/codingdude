@@ -1989,7 +1989,7 @@ Fixed overhead was therefore most of the window. On 24k the real working room wa
 - `.scratch/models.ini` preset `coder-7b` stays at 24k until measured at 40k (recorded, not assumed).
 
 ## R107 — Memories never disappear: a background memory compactor with an agent recall skill
-**Status:** open
+**Status:** done
 
 ## Problem
 
