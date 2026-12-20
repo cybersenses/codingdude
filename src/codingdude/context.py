@@ -528,7 +528,7 @@ ASSISTANT_STUB = "[earlier assistant text cleared to reclaim context]"
 OVERFLOW_TARGET_FRACTION = 0.7
 
 
-def _head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
+def head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
     """Keep both ends of an oversized text and drop the middle (#463).
 
     The old slice kept the first `limit` chars, which threw away exactly the
@@ -536,6 +536,9 @@ def _head_tail(text: str, limit: int, *, tail_ratio: float = 0.5) -> str:
     their output. `tooloverhead`'s harness band already truncates with
     `TruncationStrategy.head_tail`; this is that policy for our own pass, so
     the two truncators in one run cannot disagree again.
+
+    Public since R107-2: the memory compactor builds its machine-readable
+    digest with this same policy — one truncator, one shape.
     """
     if len(text) <= limit:
         return text
@@ -650,7 +653,7 @@ def mechanical_compact(
             if len(content) > cap_chars:
                 new_parts.append(
                     _replaced_part(
-                        part, _head_tail(content, cap_chars) + _TRUNCATED_MARK
+                        part, head_tail(content, cap_chars) + _TRUNCATED_MARK
                     )
                 )
                 changed = True

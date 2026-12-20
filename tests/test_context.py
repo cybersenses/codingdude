@@ -22,7 +22,7 @@ from codingdude.context import (
     CLEARED_STUB,
     DEFAULT_PART_CHARS,
     ContextManager,
-    _head_tail,
+    head_tail,
     mechanical_compact,
     model_limit_for,
 )
@@ -301,7 +301,7 @@ def test_head_tail_stays_bounded_at_the_ratio_extremes():
     """
     text = "x" * 5_000
     for ratio in (0.0, 0.5, 1.0):
-        kept = _head_tail(text, 1_000, tail_ratio=ratio)
+        kept = head_tail(text, 1_000, tail_ratio=ratio)
         assert len(kept) <= 1_100            # limit + marker
         assert 'middle dropped' in kept      # it really did drop the middle
         assert kept.endswith("x")            # the tail (the verdict) survives

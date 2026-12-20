@@ -2720,3 +2720,39 @@ semantic recall over the archive (keyword first; the same store can take an
 embedding later).
 
 **Not implemented here:** the design and its tickets only (R107 #468-#471).
+
+**As built (R107-2..4)** - what the implementation settled that the design did
+not:
+
+- `context.head_tail` is public (renamed from `_head_tail`, one rename, one
+  call site). The digest is that same head+tail policy: one truncator in the
+  codebase, so a digest and a truncated tool return cannot disagree about what
+  "keep both ends" means.
+- `MemoryArchiveStore` gained `stage` (the same INSERT, no commit) and
+  `archive_id_for(source, source_ref)`. The CAS needs the archive row and the
+  live stub in ONE transaction, so `add` is now `stage` + commit; and a part
+  re-persisted verbatim by a worker writing its in-memory history back is
+  re-stubbed with the id it already has instead of violating
+  `UNIQUE (source, source_ref)`.
+- Stub text: `[archived #<id>: <kind>, <chars> chars - open_archive(<id>)]`. A
+  stubbed `thinking` part also drops `signature` / `provider_details` - they
+  authenticate the text they were issued for, and sending a signature over
+  text it never signed is a provider error, not a saving.
+- Numbers: `VERBATIM_MESSAGES = 10` (the tail a session keeps verbatim),
+  `SCAN_MESSAGES = 200`, `MIN_COMPACT_CHARS = 200` (below it the stub plus the
+  id costs about what it replaced), `DIGEST_CHARS = 400`, `SUBJECT_CHARS = 80`,
+  loop cadence 60 s with a 20-part batch.
+- The idle-session guard is the `runs` table, not process memory: a session is
+  skipped while any run for it is `status = 'running'`.
+- Both sources share one CAS rule, and each states it in the form its data
+  allows: history compares-and-sets the `messages.payload` it is rewriting;
+  a `memory` row is not rewritten at all, so the assert is a no-op
+  `UPDATE memory SET content = ? WHERE id = ? AND content = ?` - an UPDATE
+  rather than a SELECT because only DML begins the write transaction that
+  makes the assert atomic. `pending()` excludes blank rows: `stage` refuses
+  one, and a refusal among the newest rows would stall the backlog behind it.
+- Provenance: `MEMORY_ARCHIVED` trace line per archived history part, appended
+  to the session's own trace file (no new artefact, no run id to invent);
+  `MEMORY_COMPACTED` is the loop's per-sweep log line.
+- The recall skill ships in `.codingdude-seed/skills/memory-recall/SKILL.md`,
+  so `seed.py` backfills it into existing homes on the next seed run.

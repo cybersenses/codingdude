@@ -60,6 +60,7 @@ from codingdude.mcp_config import (
     verify_mcp_toolsets,
 )
 from codingdude.memory import MemoryStore, build_memory_toolset
+from codingdude.memory_archive import MemoryArchiveStore, build_archive_toolset
 from codingdude.planning import build_planning_toolset
 from codingdude.refactor import build_refactor_toolset
 from codingdude.references import build_references_toolset
@@ -267,6 +268,11 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     registry = SkillRegistry(ctx.home)
     toolsets.append(build_skills_toolset(registry))
     toolsets.append(build_memory_toolset(MemoryStore(ctx.db), str(ctx.workdir)))
+    # R107-4 (ADR #205): the way back into compacted context. Nothing from the
+    # archive enters the prompt on its own - these two tools are the search.
+    toolsets.append(build_archive_toolset(
+        MemoryArchiveStore(ctx.db), str(ctx.workdir),
+    ))
 
     from codingdude.projectnotes import ProjectNoteStore, build_project_notes_toolset
 

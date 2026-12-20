@@ -422,6 +422,40 @@ async def _run_janitor(channels: dict, db: Database) -> None:
                 worker.terminate()
 
 
+# R107 (ADR #207): the memory compactor's own cadence. Slow on purpose — a
+# sweep is CPU and disk work nobody asked for, the request path never waits on
+# it, and the backlog it drains only grows one conversation at a time.
+_COMPACTOR_INTERVAL_S = 60.0
+#: Parts archived per sweep. Bounded so one sweep cannot monopolise the shared
+#: database while a run is writing to it.
+_COMPACTOR_BATCH = 20
+
+
+async def _run_memory_compactor(db: Database, home: Path) -> None:
+    """R107 (ADR #207): archive old context between turns, never inside one.
+
+    Sibling of `_run_janitor` and always on, for the same reason: the
+    compaction the request path can do is bounded by what it may touch and by
+    having to finish before the model call, so it reclaims ~0-1k tokens of a
+    ~72k history (measured). This loop is not awaited by any request — it
+    walks the newest session first and works backwards, one bounded batch per
+    sweep, so the next turn's prompt gets smaller without ever waiting.
+    """
+    from .memory_compactor import MemoryCompactor
+
+    log = logging.getLogger('codingdude.server')
+    while True:
+        await asyncio.sleep(_COMPACTOR_INTERVAL_S)
+        try:
+            compactor = MemoryCompactor(db, home=home)
+            out = await asyncio.to_thread(compactor.sweep, batch=_COMPACTOR_BATCH)
+        except Exception:  # noqa: BLE001 -- housekeeping must never kill the loop
+            log.warning('memory compaction sweep failed', exc_info=True)
+            continue
+        if out.get('archived') or out.get('memory_archived'):
+            log.info('MEMORY_COMPACTED %s', out)
+
+
 def _project_codegraph_boot(workdir: Path, boot=None) -> dict:
     """Boot the codegraph index for a project (module-level so tests can
     stub it); best-effort — a failure is reported and logged, never raised."""
@@ -513,6 +547,11 @@ def create_app(
     async def _start_run_janitor() -> None:
         # #148: independent worker-lifecycle watchdog (see _run_janitor).
         app.state.janitor_task = asyncio.create_task(_run_janitor(channels, db))
+        # R107 (ADR #207): the memory compactor, started with the server and
+        # never awaited by a request (see _run_memory_compactor).
+        app.state.compactor_task = asyncio.create_task(
+            _run_memory_compactor(db, home)
+        )
     # Stale prompt files (run 500'd before the worker consumed them) would
     # otherwise linger forever holding full prompt text on disk. Same policy
     # for the worker stderr captures (#264): small, but unbounded growth in
