@@ -2671,3 +2671,52 @@ threading `monkeypatch` through ~20 call sites in files this PR does not touch.
 
 [probe: uv run pytest tests/test_config_api.py tests/test_server.py -q -> 59
 passed in 297.64s after the fix, 3 failed before it]
+
+## R107 - memories never disappear: a background compactor and a recall skill (design)
+
+Design record, not an implementation note: tech design #9, ADRs #205/#206/#207.
+
+**Problem (measured on a live session: 98 messages, ~72k est tokens).**
+`mechanical_compact` fires on every request and reclaims ~0-1k tokens: the
+only parts it may touch (`tool-return`, old `text`) are already exhausted, and
+the bulk of the history is `thinking` (27k, 37%), `tool-return` (21k, 29%) and
+`user-prompt` (19k, 26%) - thinking and user prompts are never touched. A
+cleared part is a dead stub (`CLEARED_STUB` / `ASSISTANT_STUB`, `context.py`);
+the original is unrecoverable.
+
+Two seams keep the design out of the obvious places:
+
+- the worker's post-run tail (`engine.py:1297`) is drained before the next
+  prompt is assembled (`_drain_pending_post_run`, `engine.py:633`) - it blocks,
+  so a compactor that must not slow the user cannot ride it;
+- the worker is a per-run `subprocess.Popen` (`server.py:789`) - a task inside
+  it dies with the run.
+
+**Design.**
+
+- `memory_archive` table: `source` ('history' | 'memory'), `session_id`,
+  `workdir`, `kind`, `subject`, `digest` (machine-readable compressed form),
+  `original` (human-readable, immutable, never deleted), `tokens_before` /
+  `tokens_after`, `created_at`, `compacted_at`.
+- `MemoryArchiveStore` (sibling of `MemoryStore`, `memory.py`) with `add` /
+  `pending` / `search` / `open` and **no delete method** - the retention
+  invariant is the type, not a convention.
+- `MemoryCompactor` - one seam over both sources: a history part or a `memory`
+  row becomes `(subject, digest)`; a history part is then replaced by a stub
+  carrying the archive id, so the reference survives `replace_messages`
+  renumbering `seq`.
+- `_run_memory_compactor` - a server-side always-on loop, the shape of
+  `_run_janitor` (`server.py:512` startup). Newest first, bounded batch per
+  sweep; only sessions with no in-flight run; compare-and-set on the payload;
+  a lost race retries.
+- `build_archive_toolset` plus a `memory-recall` skill: `recall(query)` returns
+  digests, `open_archive(id)` the original. The skill blurb is constant size
+  and never enumerates memories - the rejected alternative (an injected subject
+  index) grows with the archive and is the tax being fixed.
+
+**Deliberately left open:** retention (the archive grows without bound by
+design), an LLM-summarised digest (the default is deterministic and LLM-free),
+semantic recall over the archive (keyword first; the same store can take an
+embedding later).
+
+**Not implemented here:** the design and its tickets only (R107 #468-#471).

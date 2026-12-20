@@ -28,6 +28,14 @@ _Avoid_: Worker, delegate, minion
 A durable fact banked across sessions, scoped globally or to a Workdir, retrievable at session start.
 _Avoid_: Note, preference (when meaning a stored fact), knowledge
 
+**Memory Archive**:
+The durable store of compressed memories: the human-readable original (immutable, never deleted) beside a maximally compressed machine-readable digest. Retrieved on demand by the agent, never injected as an index.
+_Avoid_: Index, summary store, memory index
+
+**Memory Compactor**:
+The server-side background loop that re-encodes old memories into the Memory Archive, newest first, never on the request path.
+_Avoid_: Trim agent, summariser, cleaner
+
 **Project Context**:
 The `AGENT.md` file at a Workdir root holding durable user-authored instructions, auto-loaded every session.
 _Avoid_: README, instructions file, system prompt

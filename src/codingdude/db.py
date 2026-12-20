@@ -245,6 +245,22 @@ CREATE TABLE IF NOT EXISTS tech_designs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL CHECK (source IN ('history', 'memory')),
+    source_ref TEXT NOT NULL,
+    session_id TEXT,
+    workdir TEXT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    original TEXT NOT NULL,
+    tokens_before INTEGER,
+    tokens_after INTEGER,
+    created_at TEXT NOT NULL,
+    compacted_at TEXT NOT NULL,
+    UNIQUE (source, source_ref)
+);
 """
 
 # #351 (prds) and #352 (tech_designs): a document type gained a status the
