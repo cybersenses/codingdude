@@ -70,18 +70,24 @@ class MemoryArchiveStore:
         return cur.lastrowid
 
     def search(self, query: str, kind: str | None = None,
-               limit: int = 10) -> list[dict]:
+               workdir: str | None = None, limit: int = 10) -> list[dict]:
         """Entries whose subject or digest matches `query`, newest first.
+
+        Scope follows `MemoryStore.retrieve`: `workdir=None` searches every
+        project, a workdir searches global entries (`workdir IS NULL`) plus
+        its own, so one project's archive cannot leak into another.
 
         Returns the machine-readable tier only; `original` is deliberately
         absent - `open` is the one way back to it.
         """
         rows = self._db._conn.execute(
-            'SELECT id, source, kind, subject, digest, created_at'
+            'SELECT id, source, kind, subject, digest, workdir, created_at'
             ' FROM memory_archive ORDER BY created_at DESC, id DESC'
         ).fetchall()
         if kind is not None:
             rows = [r for r in rows if r['kind'] == kind]
+        if workdir is not None:
+            rows = [r for r in rows if r['workdir'] in (None, workdir)]
         terms = [t.lower() for t in query.split() if len(t) > 2]
         if not terms and query.strip():
             # All tokens were short ('uv pip') - match the raw query so a

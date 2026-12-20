@@ -109,6 +109,38 @@ def test_a_source_ref_is_archived_once(db):
                   original='use uv, never pip', source_ref='memory:1')
 
 
+def test_deleting_the_session_keeps_the_archived_original(db):
+    store = MemoryArchiveStore(db)
+    archive_id = store.add(
+        source='history', kind='thinking', subject='context budget',
+        digest='ctx budget 24k', original=_ORIGINAL,
+        source_ref='history:s1#3:0', session_id='s1', workdir='C:/proj',
+    )
+    db.delete_session('s1')
+    assert store.open(archive_id)['original'] == _ORIGINAL
+
+
+def test_search_is_scoped_to_the_workdir(db):
+    store = MemoryArchiveStore(db)
+    mine = store.add(
+        source='history', kind='text', subject='budget', digest='budget notes',
+        original='o-mine', source_ref='history:s1#1:0', workdir='C:/proj',
+    )
+    shared = store.add(
+        source='history', kind='text', subject='budget', digest='budget notes',
+        original='o-shared', source_ref='history:s2#1:0',
+    )
+    other = store.add(
+        source='history', kind='text', subject='budget', digest='budget notes',
+        original='o-other', source_ref='history:s3#1:0', workdir='C:/other',
+    )
+    assert {hit['id'] for hit in store.search('budget', workdir='C:/proj')} == {
+        mine, shared,
+    }
+    assert {hit['id'] for hit in store.search('budget')} == {mine, shared, other}
+    assert all('workdir' in hit for hit in store.search('budget'))
+
+
 def test_pending_is_the_memory_rows_without_an_archive_entry(db):
     memories = MemoryStore(db)
     older = memories.add('older fact about pip', scope='global')
