@@ -245,7 +245,28 @@ CREATE TABLE IF NOT EXISTS tech_designs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL CHECK (source IN ('history', 'memory')),
+    source_ref TEXT NOT NULL,
+    session_id TEXT,
+    workdir TEXT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    original TEXT NOT NULL,
+    tokens_before INTEGER,
+    tokens_after INTEGER,
+    created_at TEXT NOT NULL,
+    compacted_at TEXT NOT NULL,
+    UNIQUE (source, source_ref)
+);
 """
+
+# R107 (ADR #206): tables that outlive the session they are keyed by. The
+# session cascade in `_session_scoped_tables` is derived from the schema, so
+# the exceptions are named here rather than left to a column-name accident.
+_SESSION_SURVIVING_TABLES = frozenset({'memory_archive'})
 
 # #351 (prds) and #352 (tech_designs): a document type gained a status the
 # schema's CHECK never allowed. `_SCHEMA` above declares the widened CHECK for a
@@ -855,7 +876,12 @@ class Database:
 
     def _session_scoped_tables(self) -> list[str]:
         """Every table keyed by session_id (M6: derived from the schema, so
-        delete_session can never lag new tables)."""
+        delete_session can never lag new tables).
+
+        R107 (ADR #206): the memory archive is the one keyed table that must
+        OUTLIVE its session - deleting a session must not take the retained
+        human-readable originals with it - so it is named here explicitly.
+        """
         names = [
             r[0] for r in self._conn.execute(
                 "SELECT name FROM sqlite_master"
@@ -867,6 +893,8 @@ class Database:
             # name comes from sqlite_master, never user input; validated to
             # a plain identifier so the formatted query stays literal
             if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                continue
+            if name in _SESSION_SURVIVING_TABLES:
                 continue
             # pragma_table_info(?) is parameterizable (unlike PRAGMA);
             # the SELECT projects exactly one column: the name

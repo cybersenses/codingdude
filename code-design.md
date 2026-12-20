@@ -2422,7 +2422,7 @@ Consequence, stated plainly: a successful probe now beats a stale override, so r
 
 **Switchover trim (the "auto-trim after switch" requirement).** `HistoryManager.maybe_compact` is target-driven now. After the reserve, history must land under `compact_at` of `available`; the pass re-measures after each round, allows one retry (two summary rounds maximum), then hands the remainder to the LLM-free `mechanical_compact`. The summariser is `RunServices.extraction_model` when configured, falling back to the run's own model - a switch *to* a small local model is exactly when that model is least able to digest the history it must shed. Every pass emits `CONTEXT_TRIMMED` with before/after tokens, window, history budget, model and `fits` - emitted even when nothing changed, because a history the ladder cannot reclaim has to be visible rather than look like a fit.
 
-**One truncation policy.** `mechanical_compact` truncated with `content[:max_part_chars]`, head only, while the harness band truncates with `TruncationStrategy.head_tail`. pytest, mypy and ruff report at the END of their output, so the reclamation pass was deleting the very evidence it exists to preserve. Both are head+tail now (`context._head_tail`). Sibling found in the same sweep: assistant text was never reclaimed at all - only `tool-return` parts were - so a history whose bulk was narration overflowed with the guard silent. Old prose becomes `ASSISTANT_STUB`; the recent messages keep their text verbatim.
+**One truncation policy.** `mechanical_compact` truncated with `content[:max_part_chars]`, head only, while the harness band truncates with `TruncationStrategy.head_tail`. pytest, mypy and ruff report at the END of their output, so the reclamation pass was deleting the very evidence it exists to preserve. Both are head+tail now (`context.head_tail`, public since R107 - it was `_head_tail`). Sibling found in the same sweep: assistant text was never reclaimed at all - only `tool-return` parts were - so a history whose bulk was narration overflowed with the guard silent. Old prose becomes `ASSISTANT_STUB`; the recent messages keep their text verbatim.
 
 **Name shape, the defect the review caught (and my own proof hid).** Everything above compares a model NAME, and there are two shapes of it: config and the probe cache speak `provider:model` (`local:inkling-2-mini-sq-10`) while `context_manager_for` is handed the resolved model's `model_name`, which is bare (`inkling-2-mini-sq-10`) - the same asymmetry `override_applies` normalises for. The first cut compared the full key against the bare name and read the probe cache with an exact dict get, so both the operator map and the probe were inert at the one seam that matters: a stale `context_limit` stayed in charge of a 131,072 server, which is the failure this ticket exists to prevent. My live proof passed anyway because it called `model_limit_for` with the *configured* name - the test exercised the value, not the seam. Fixed with one matcher (`context._match_window`) that compares BOTH sides on their bare form: exact bare match first, then the longest key that is a substring of the bare name (`qwen3-8b` matches `local:qwen3-8b`, and `qwen3-8b` inside `fallback:qwen3-8b,deepseek-flash`), longest key still winning. `test_the_run_seam_passes_a_bare_name_and_still_resolves_the_window` is the regression test, and the live probe now asserts both shapes.
 
@@ -2671,3 +2671,88 @@ threading `monkeypatch` through ~20 call sites in files this PR does not touch.
 
 [probe: uv run pytest tests/test_config_api.py tests/test_server.py -q -> 59
 passed in 297.64s after the fix, 3 failed before it]
+
+## R107 - memories never disappear: a background compactor and a recall skill (design)
+
+Design record, not an implementation note: tech design #9, ADRs #205/#206/#207.
+
+**Problem (measured on a live session: 98 messages, ~72k est tokens).**
+`mechanical_compact` fires on every request and reclaims ~0-1k tokens: the
+only parts it may touch (`tool-return`, old `text`) are already exhausted, and
+the bulk of the history is `thinking` (27k, 37%), `tool-return` (21k, 29%) and
+`user-prompt` (19k, 26%) - thinking and user prompts are never touched. A
+cleared part is a dead stub (`CLEARED_STUB` / `ASSISTANT_STUB`, `context.py`);
+the original is unrecoverable.
+
+Two seams keep the design out of the obvious places:
+
+- the worker's post-run tail (`engine.py:1297`) is drained before the next
+  prompt is assembled (`_drain_pending_post_run`, `engine.py:633`) - it blocks,
+  so a compactor that must not slow the user cannot ride it;
+- the worker is a per-run `subprocess.Popen` (`server.py:789`) - a task inside
+  it dies with the run.
+
+**Design.**
+
+- `memory_archive` table: `source` ('history' | 'memory'), `session_id`,
+  `workdir`, `kind`, `subject`, `digest` (machine-readable compressed form),
+  `original` (human-readable, immutable, never deleted), `tokens_before` /
+  `tokens_after`, `created_at`, `compacted_at`.
+- `MemoryArchiveStore` (sibling of `MemoryStore`, `memory.py`) with `add` /
+  `pending` / `search` / `open` and **no delete method** - the retention
+  invariant is the type, not a convention.
+- `MemoryCompactor` - one seam over both sources: a history part or a `memory`
+  row becomes `(subject, digest)`; a history part is then replaced by a stub
+  carrying the archive id, so the reference survives `replace_messages`
+  renumbering `seq`.
+- `_run_memory_compactor` - a server-side always-on loop, the shape of
+  `_run_janitor` (`server.py:512` startup). Newest first, bounded batch per
+  sweep; only sessions with no in-flight run; compare-and-set on the payload;
+  a lost race retries.
+- `build_archive_toolset` plus a `memory-recall` skill: `recall(query)` returns
+  digests, `open_archive(id)` the original. The skill blurb is constant size
+  and never enumerates memories - the rejected alternative (an injected subject
+  index) grows with the archive and is the tax being fixed.
+
+**Deliberately left open:** retention (the archive grows without bound by
+design), an LLM-summarised digest (the default is deterministic and LLM-free),
+semantic recall over the archive (keyword first; the same store can take an
+embedding later).
+
+**Not implemented here:** the design and its tickets only (R107 #468-#471).
+
+**As built (R107-2..4)** - what the implementation settled that the design did
+not:
+
+- `context.head_tail` is public (renamed from `_head_tail`, one rename, one
+  call site). The digest is that same head+tail policy: one truncator in the
+  codebase, so a digest and a truncated tool return cannot disagree about what
+  "keep both ends" means.
+- `MemoryArchiveStore` gained `stage` (the same INSERT, no commit) and
+  `archive_id_for(source, source_ref)`. The CAS needs the archive row and the
+  live stub in ONE transaction, so `add` is now `stage` + commit; and a part
+  re-persisted verbatim by a worker writing its in-memory history back is
+  re-stubbed with the id it already has instead of violating
+  `UNIQUE (source, source_ref)`.
+- Stub text: `[archived #<id>: <kind>, <chars> chars - open_archive(<id>)]`. A
+  stubbed `thinking` part also drops `signature` / `provider_details` - they
+  authenticate the text they were issued for, and sending a signature over
+  text it never signed is a provider error, not a saving.
+- Numbers: `VERBATIM_MESSAGES = 10` (the tail a session keeps verbatim),
+  `SCAN_MESSAGES = 200`, `MIN_COMPACT_CHARS = 200` (below it the stub plus the
+  id costs about what it replaced), `DIGEST_CHARS = 400`, `SUBJECT_CHARS = 80`,
+  loop cadence 60 s with a 20-part batch.
+- The idle-session guard is the `runs` table, not process memory: a session is
+  skipped while any run for it is `status = 'running'`.
+- Both sources share one CAS rule, and each states it in the form its data
+  allows: history compares-and-sets the `messages.payload` it is rewriting;
+  a `memory` row is not rewritten at all, so the assert is a no-op
+  `UPDATE memory SET content = ? WHERE id = ? AND content = ?` - an UPDATE
+  rather than a SELECT because only DML begins the write transaction that
+  makes the assert atomic. `pending()` excludes blank rows: `stage` refuses
+  one, and a refusal among the newest rows would stall the backlog behind it.
+- Provenance: `MEMORY_ARCHIVED` trace line per archived history part, appended
+  to the session's own trace file (no new artefact, no run id to invent);
+  `MEMORY_COMPACTED` is the loop's per-sweep log line.
+- The recall skill ships in `.codingdude-seed/skills/memory-recall/SKILL.md`,
+  so `seed.py` backfills it into existing homes on the next seed run.

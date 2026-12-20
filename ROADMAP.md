@@ -1988,3 +1988,26 @@ Fixed overhead was therefore most of the window. On 24k the real working room wa
 - `models.context_limit` must always equal the served `n_ctx`; a stale override makes the harness budget for a window the server does not have.
 - `.scratch/models.ini` preset `coder-7b` stays at 24k until measured at 40k (recorded, not assumed).
 
+## R107 — Memories never disappear: a background memory compactor with an agent recall skill
+**Status:** open
+
+## Problem
+
+Compaction is a safety net that reclaims almost nothing, and what it does reclaim it destroys. Measured on a live session (98 messages, ~72k est tokens): `mechanical_compact` fires every request and reclaims ~0–1k, because the parts it may touch (`tool-return`, old `text`) are already exhausted. The bulk is `thinking` (27k, 37%), `tool-return` (21k, 29%), `user-prompt` (19k, 26%) — `thinking` and user prompts are never touched. A cleared part is a dead stub; the original is unrecoverable.
+
+The only "background" seam today is the worker's post-run tail, and it is drained before the next prompt is assembled — it blocks; the worker is also a per-run subprocess that dies with the run.
+
+## Direction
+
+- **Two-tier memory**: keep the human-readable original forever and a maximally compressed machine-readable digest for the agent. Compaction becomes archival, not lossy; a stub carries the archive id.
+- **Background compactor**: a server-side always-on loop (never on the request path), processing newest memory first and working backwards to older.
+- **Both memory families**: conversation history (`thinking` and old parts) and `MemoryStore` entries (fact / solution).
+- **Access is a skill + search, not an injected index**: a `memory-recall` skill and `recall` / `open_archive` tools. Constant prompt cost; context grows with need, not with memory size. The agent never forgets — it is simply not all in context.
+- The in-request guard stays the safety net.
+
+## References
+
+- Tech design #9 — memory archive, data contract, alternatives.
+- ADR #205 — retrieval on demand, never an injected index.
+- ADR #206 — archival, never lossy: the original is retained.
+- ADR #207 — the compactor is a server loop, not the worker.
