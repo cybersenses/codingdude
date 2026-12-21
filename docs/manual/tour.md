@@ -39,7 +39,11 @@ explorer, the editor and the chat itself.
 - **StatusFooter** — active session id and workdir (with a ⚠ warning if the
   session is not in the selected project), UI and server build/version
   stamps (useful when a fix "isn't showing up" — compare the two), the
-  light/dark theme toggle, and a live/spawned process counter.
+  light/dark theme toggle, and a live/spawned process counter. A `-dirty`
+  suffix on the UI stamp means the UI's own sources differed from that commit
+  when the bundle was built; `GET /health` reports the same stamp as `ui`
+  (`sha`, `built_at`, and `stale` when the bundle names a commit other than
+  the one the server is running).
 
 ## Arranging the workspace
 

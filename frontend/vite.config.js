@@ -18,17 +18,32 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { readFileSync } from 'node:fs'
 
-import { gitSha } from './buildStamp.js'
+import { gitSha, writeBuildStamp } from './buildStamp.js'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8'))
 
+// #382: one stamp, two readers — the footer (baked in by `define`) and
+// `/health` (the sidecar the build writes next to index.html).
+const sha = gitSha()
+const builtAt = new Date().toISOString()
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'codingdude-build-stamp',
+      apply: 'build',
+      writeBundle(options) {
+        writeBuildStamp(options.dir ?? 'dist', { sha, builtAt })
+      },
+    },
+  ],
   // Build-time constants so the running bundle identifies itself on screen.
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
-    __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
-    __GIT_SHA__: JSON.stringify(gitSha()),
+    __BUILD_TIME__: JSON.stringify(builtAt),
+    __GIT_SHA__: JSON.stringify(sha),
   },
   server: {
     proxy: {

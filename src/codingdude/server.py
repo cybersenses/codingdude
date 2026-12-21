@@ -97,6 +97,40 @@ def _git_sha() -> str:
         return ''
 
 
+def _bundle_predates(sha: str, head: str) -> bool | None:
+    """Whether the bundle names a commit other than the running one.
+
+    None when either side is unknown: the build stamps the literal `unknown`
+    when git cannot be run, and that compares to nothing.
+    """
+    built = sha.removesuffix('-dirty')
+    if not built or built == 'unknown' or not head:
+        return None
+    return built != head
+
+
+def _ui_stamp(head: str) -> dict | None:
+    """#382: what the built bundle says about itself, or None without one.
+
+    `frontend/dist` is gitignored and built on demand, so the bundle the server
+    serves can go on naming a commit that is no longer the running one. The
+    build writes `build-stamp.json` next to `index.html` (frontend/buildStamp.js)
+    carrying the same `<sha>` the footer shows; reporting it beside `_git_sha()`
+    is what turns that staleness into an observable field.
+    """
+    path = _frontend_dist() / 'build-stamp.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    sha = str(data.get('sha') or '')
+    return {
+        'sha': sha,
+        'built_at': str(data.get('built_at') or ''),
+        'stale': _bundle_predates(sha, head),
+    }
+
+
 def _image_extension(data: bytes) -> str:
     """Sniff the real media type so a JPEG upload isn't stored as `.png`."""
     if data[:8] == b'\x89PNG\r\n\x1a\n':
@@ -2249,14 +2283,18 @@ def create_app(
 
     @app.get('/health')
     def health() -> dict:
+        head = _git_sha()
         return {
             'ok': True,
             'version': __version__,
-            'git_sha': _git_sha(),
+            'git_sha': head,
             'started_at': _STARTED_AT,
             # DE-6 (#300): the active long-run level, so the operator can
             # see the mode a live run is in.
             'long_run_level': db.newest_running_long_run(),
+            # #382: the served bundle's own stamp — `stale` when it names a
+            # commit other than the one this process is running.
+            'ui': _ui_stamp(head),
         }
 
     @app.middleware('http')

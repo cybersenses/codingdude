@@ -1954,6 +1954,68 @@ reverted, `tests/test_otel.py` passes in full. `urlparse(...).port` raises
 `ValueError` for both `http://127.0.0.1:abc` and `:99999`, and
 `collector_reachable` now answers `False` for each.
 
+## #382 - the build stamp answers about the bundle, and the bundle is tied to HEAD
+
+**Problem.** Two ways the footer stamp misdescribed the running code (R104).
+(a) `gitSha` ran `git status --porcelain` with no pathspec, so it answered "is
+the repo clean?" rather than "does this bundle match the commit it names": a
+ROADMAP bookkeeping edit stamped a byte-identical UI build `-dirty`. (b)
+`frontend/dist` is gitignored and built on demand, so nothing tied the served
+bundle to HEAD - after a merge the stamp went on naming the old commit until
+somebody rebuilt by hand. The stamp could cry dirty on a clean UI and name a
+commit that was not the code being served.
+
+**Design - scope the probe, publish the stamp.**
+
+1. *Scope* (`frontend/buildStamp.js`): `BUNDLE_INPUT_PATHS` is the list of
+   things Vite compiles, copies or reads (the sources, the `public` tree, the
+   HTML entry, and the configs), and the probe is
+   `git status --porcelain -- <those>` run with `cwd` pinned to the frontend
+   root, because pathspecs are relative to git's cwd and the build may be
+   started from either the repo root or `frontend/`. `-dirty` therefore means
+   "this bundle's inputs differ from `<sha>`".
+2. *Publish* (same module): `writeBuildStamp(outDir, {sha, builtAt})` writes a
+   build-stamp.json sidecar next to the index.html the build produced. Vite
+   inlines `__GIT_SHA__` into hashed JS where the server cannot read it, so the
+   sidecar is where the same value becomes machine-readable; `vite.config.js`
+   computes the stamp once and feeds both readers (the `define` block and a
+   `writeBundle` plugin), so there is still one stamp builder.
+3. *Observe* (`server._ui_stamp`): `/health` gains a `ui` object - the bundle's
+   `sha`, its `built_at`, and `stale`, which is the comparison of the stamp's
+   base sha (a `-dirty` suffix stripped) against `_git_sha()`. `None` when
+   there is no sidecar, and `stale` is `None` when either side is unknown
+   (the build stamps the literal `unknown` when git could not be run).
+
+**Impact - checked upstream and downstream.**
+
+| touched | upstream (who calls it) | downstream (what it calls) |
+| --- | --- | --- |
+| `buildStamp.gitSha` | `vite.config.js` define block | `execSync` with an added pathspec and cwd; same return shape |
+| `buildStamp.writeBuildStamp` | the `writeBundle` plugin in `vite.config.js` | `node:fs`; writes one file into the build output |
+| `server._ui_stamp` | `/health` only | reads the sidecar; never raises, missing/unparseable is `None` |
+| `/health` payload | the UI, the CLI status probe, tests | additive `ui` key; existing keys unchanged |
+
+Seams reused rather than reinvented: `_frontend_dist()` and `_test_app` from
+`tests/test_static_cache.py`, the injected `exec` fake in the vitest suite, and
+the `gitSha` seam itself (#364) rather than a second stamp builder.
+
+**Alternatives rejected.** (a) A content hash of the inputs - a second source
+of truth about what the bundle contains, and it still cannot answer "which
+commit". (b) Building at landing time - the bundle is a local, gitignored
+artifact; a merge does not rebuild it and no daemon does. (c) Comparing mtimes
+of the sources against the assets - what R104 measured by hand, and exactly the
+"detective work" the ticket asks to remove. (d) Excluding the test files under
+`frontend/src` with pathspec magic - a regex-shaped maintenance burden for a
+rarer misfire than the one being fixed.
+
+**Verification (2026-12-21).** Measured on `9e8f1ab` with three real builds:
+clean tree -> `9e8f1ab`; a ROADMAP.md-only edit -> `9e8f1ab` (the defect: it
+stamped `-dirty`); a `frontend/src` edit -> `9e8f1ab-dirty`. `/health` answers
+`ui` as `{"sha": "9e8f1ab", "built_at": "...", "stale": false}`, `stale: true`
+for a sidecar naming another commit, and `false` for the same commit stamped
+`-dirty`. 8 vitest tests in the stamp suite (351 across the frontend), 6 in
+`tests/test_ui_stamp.py`.
+
 ## #361 - tracing at the engine entry points, not the worker
 
 **Problem.** `configure_tracing` was one line in `worker.run()`: of the four

@@ -95,6 +95,22 @@
 
 ### Fixed
 
+- **The build stamp now speaks about the UI, and a bundle that predates the
+  running commit says so (#382, R104)**: `gitSha()` ran `git status --porcelain`
+  with no pathspec, so it answered "is the repo clean?" instead of "does this
+  bundle match the commit it names" — a ROADMAP bookkeeping edit stamped a
+  byte-identical UI build `<sha>-dirty`. And because `frontend/dist` is
+  gitignored and built on demand, nothing tied the served bundle to HEAD: after
+  a merge the footer kept naming the old commit. The probe is now restricted to
+  the paths Vite compiles, copies or reads (pinned to the frontend root, since
+  pathspecs are relative to git's cwd), so `-dirty` means "this bundle's inputs
+  differ from `<sha>`". The build also writes a build-stamp.json sidecar beside
+  the index.html it produced, and `/health` reports it as
+  `ui: {sha, built_at, stale}` — `stale` comparing the bundle's base sha against
+  the server's own. No sidecar answers null rather than a claim, and the
+  build's literal `unknown` (git unavailable at build time) is reported as
+  unknown, not as stale.
+
 - **The map panel showed a control that could never work (#381)**: floorplan's
   page carries an Ask bar that shells out to a `claude` or `codex` CLI, and these
   runs one neither — so the frame drew a permanently disabled strip reading
