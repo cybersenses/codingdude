@@ -2013,7 +2013,7 @@ The only "background" seam today is the worker's post-run tail, and it is draine
 - ADR #207 — the compactor is a server loop, not the worker.
 
 ## R108 — Per-model thinking depth: forward the thinking level and clamp it to each model's accepted reasoning efforts
-**Status:** in_progress
+**Status:** done
 
 The configured `thinking` level is only forwarded to models that `supports_thinking` recognizes (ZAI GLM / DeepSeek). Local OpenAI-compatible models (e.g. Bonsai) get the setting silently dropped, so `thinking = "medium"` is inert.
 
