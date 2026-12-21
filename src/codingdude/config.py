@@ -1122,6 +1122,32 @@ def provider_effective_key(name: str, d: ProviderDef) -> str | None:
     return os.environ.get(d.env_var or provider_env_var(name)) or d.api_key
 
 
+#: Reasoning-effort levels each known local (custom) model accepts, keyed by a
+#: lowercased substring of the model name (longest match wins). The unified
+#: `thinking` setting is clamped to the closest accepted level instead of being
+#: sent verbatim — a model that rejects some levels (Bonsai accepts only
+#: low/medium/xhigh) would otherwise 400 on high/minimal/off.
+_LOCAL_REASONING_EFFORTS: dict[str, frozenset[str]] = {
+    'bonsai': frozenset({'low', 'medium', 'xhigh'}),
+}
+
+
+def local_reasoning_efforts(model_name: str) -> frozenset[str] | None:
+    """Accepted reasoning_effort levels for a known local model, else None.
+
+    Keys are lowercased substrings of the model name; the longest match wins.
+    When not None, the model's OpenAI profile pins these efforts so pydantic-ai
+    clamps the configured thinking level to the closest one the model accepts.
+    """
+    name = str(model_name).lower()
+    best: frozenset[str] | None = None
+    best_len = 0
+    for key, efforts in _LOCAL_REASONING_EFFORTS.items():
+        if key in name and len(key) > best_len:
+            best, best_len = efforts, len(key)
+    return best
+
+
 @dataclass(frozen=True)
 class TraceConfig:
     """Trace streaming-delta recording mode (R79 #291).

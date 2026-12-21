@@ -351,3 +351,102 @@ def test_verify_uses_catalog_smoke_for_openai_compatible_entries(monkeypatch):
     results2 = verify_provider_keys(config2, transport=fake_transport)
     assert results2['mystery']['ok'] is None
     assert 'base_url' in results2['mystery']['detail']
+
+
+def test_local_reasoning_efforts_known_and_unknown():
+    """The helper returns the declared efforts for a known local model name,
+    None for anything else (R108 #472)."""
+    from codingdude.config import local_reasoning_efforts
+
+    assert local_reasoning_efforts('Ternary-Bonsai-2.5-27B-PTQ1_0-mtp') == frozenset({'low', 'medium', 'xhigh'})
+    assert local_reasoning_efforts('some-other-model') is None
+    assert local_reasoning_efforts('') is None
+
+
+def test_custom_provider_model_pins_bonsai_reasoning_efforts(monkeypatch):
+    """A local model with a known accepted-effort set gets its OpenAI profile
+    pinned, so the thinking level clamps instead of 400ing (R108 #472).
+
+    `supports_thinking` must be set as well: without it the unified `thinking`
+    setting never reaches the request, so no reasoning_effort would be sent.
+    """
+    from codingdude.engine import _model_from_name
+
+    monkeypatch.setenv('LOCAL_API_KEY', ENV_VALUE)
+    model = _model_from_name(
+        'local:Ternary-Bonsai-2.5-27B-PTQ1_0-mtp', None,
+        providers={'local': ProviderDef(base_url=OR_URL)},
+    )
+    assert model.profile['openai_reasoning_efforts'] == frozenset({'low', 'medium', 'xhigh'})
+    assert model.profile['supports_thinking'] is True
+
+
+def test_custom_provider_model_forwards_thinking_to_request(monkeypatch):
+    """The unified `thinking` setting survives prepare_request for a local model
+    with a pinned profile (the seam that previously dropped it), so the request
+    carries a reasoning_effort (R108 #472)."""
+    from pydantic_ai.models import ModelRequestParameters
+
+    from codingdude.engine import _model_from_name
+
+    monkeypatch.setenv('LOCAL_API_KEY', ENV_VALUE)
+    model = _model_from_name(
+        'local:Ternary-Bonsai-2.5-27B-PTQ1_0-mtp', None,
+        providers={'local': ProviderDef(base_url=OR_URL)},
+    )
+    settings, params = model.prepare_request({'thinking': 'medium'}, ModelRequestParameters())
+    assert params.thinking == 'medium'
+    assert (settings or {}).get('thinking') is None
+
+
+def test_custom_provider_model_no_profile_for_unknown_local(monkeypatch):
+    """A local model with no declared efforts keeps the generic profile (no
+    regression for other local models)."""
+    from codingdude.engine import _model_from_name
+
+    monkeypatch.setenv('LOCAL_API_KEY', ENV_VALUE)
+    model = _model_from_name(
+        'local:some-other-model', None,
+        providers={'local': ProviderDef(base_url=OR_URL)},
+    )
+    assert model.profile.get('openai_reasoning_efforts') is None
+
+
+def test_supports_thinking_recognizes_bonsai(monkeypatch):
+    """Bonsai (a local model with declared efforts) forwards the thinking
+    setting; an unknown local model does not (R108 #472)."""
+    from codingdude.engine import _model_from_name
+    from codingdude.run_pipeline import supports_thinking
+
+    monkeypatch.setenv('LOCAL_API_KEY', ENV_VALUE)
+    bonsai = _model_from_name(
+        'local:Ternary-Bonsai-2.5-27B-PTQ1_0-mtp', None,
+        providers={'local': ProviderDef(base_url=OR_URL)},
+    )
+    other = _model_from_name(
+        'local:some-other-model', None,
+        providers={'local': ProviderDef(base_url=OR_URL)},
+    )
+    assert supports_thinking(bonsai) is True
+    assert supports_thinking(other) is False
+
+
+def test_bonsai_profile_clamps_thinking_to_accepted_efforts(monkeypatch):
+    """The pinned profile clamps the unified thinking level to the closest
+    Bonsai-accepted effort (high->xhigh, minimal/off->low) instead of sending
+    a value Bonsai rejects (R108 #472)."""
+    from pydantic_ai.models.openai._reasoning import resolve_openai_thinking_effort
+
+    from codingdude.engine import _model_from_name
+
+    monkeypatch.setenv('LOCAL_API_KEY', ENV_VALUE)
+    model = _model_from_name(
+        'local:Ternary-Bonsai-2.5-27B-PTQ1_0-mtp', None,
+        providers={'local': ProviderDef(base_url=OR_URL)},
+    )
+    resolved = {
+        True: 'medium', False: 'low', 'minimal': 'low', 'low': 'low',
+        'medium': 'medium', 'high': 'xhigh', 'xhigh': 'xhigh',
+    }
+    for level, expected in resolved.items():
+        assert resolve_openai_thinking_effort(level, model.profile, supports_max=False) == expected

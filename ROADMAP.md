@@ -2011,3 +2011,10 @@ The only "background" seam today is the worker's post-run tail, and it is draine
 - ADR #205 — retrieval on demand, never an injected index.
 - ADR #206 — archival, never lossy: the original is retained.
 - ADR #207 — the compactor is a server loop, not the worker.
+
+## R108 — Per-model thinking depth: forward the thinking level and clamp it to each model's accepted reasoning efforts
+**Status:** in_progress
+
+The configured `thinking` level is only forwarded to models that `supports_thinking` recognizes (ZAI GLM / DeepSeek). Local OpenAI-compatible models (e.g. Bonsai) get the setting silently dropped, so `thinking = "medium"` is inert.
+
+Bonsai accepts only `low`/`medium`/`xhigh` for reasoning_effort; the generic OpenAI profile maps the level 1:1, so `high`/`minimal`/`off` would 400. Fix: declare each known local model's accepted reasoning efforts, forward the `thinking` setting for those models, and pin the OpenAI profile so pydantic-ai clamps the level to the closest accepted one (high→xhigh, minimal→low, off→low).

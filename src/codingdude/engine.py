@@ -119,17 +119,35 @@ def _custom_provider_model(
     model_name: str, name: str, d,
 ) -> Model:
     """Any OpenAI-compatible endpoint: model on the provider's base_url."""
+    from typing import cast
+
     from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .config import provider_effective_key
+    from .config import local_reasoning_efforts, provider_effective_key
 
     client = AsyncOpenAI(
         api_key=provider_effective_key(name, d) or 'not-set',
         base_url=d.base_url,
     )
-    return OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=client))
+    # Pin the accepted reasoning efforts so the configured `thinking` level is
+    # clamped to what the model actually accepts instead of 400ing (R108 #472).
+    # `supports_thinking` must be set too: without it the unified `thinking`
+    # setting never reaches the request, so no reasoning_effort would be sent
+    # at all.
+    efforts = local_reasoning_efforts(model_name)
+    profile = (
+        cast(
+            OpenAIModelProfile,
+            {'openai_reasoning_efforts': efforts, 'supports_thinking': True},
+        )
+        if efforts is not None else None
+    )
+    return OpenAIChatModel(
+        model_name, provider=OpenAIProvider(openai_client=client), profile=profile,
+    )
 
 
 def _model_from_name(
