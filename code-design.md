@@ -2857,3 +2857,44 @@ ThinkingPart, 167 output tokens; `thinking = False` -> `"reasoning_effort":
 client: `max_completion_tokens`, `messages`, `model`, `reasoning_effort`,
 `stream` - nothing the endpoint rejects. Measurements of the model itself are in
 the local-model-capabilities reference document.
+
+## #474 - the guard counted thinking and could never reclaim it
+
+**Problem (measured).** The run that died at 2026-12-21T04:41:12Z with
+`Model token limit (65536) exceeded before any response was generated` never
+overflowed a window - it ran out of completion budget on a near-full context.
+Its own trace shows the cause: `CONTEXT_COMPACTED cleared=59 before 122,245
+after 122,248`. Fifty-nine parts cleared, three tokens reclaimed, a request
+that still sat 12k over the 110,160 history budget.
+
+Composition of that session's history, through the harness's own estimator:
+thinking 56,992 / user-prompt 24,524 / tool-return 17,970 / tool-call 4,281
+(103,767 total). Older than the keep window: thinking 49,170, user-prompt
+24,462, tool-return 312, tool-call 1,036 - and `mechanical_compact` had
+branches for `text` and `tool-return` only. `ContextManager.message_tokens`
+counts a thinking part in the budget but nothing could ever take it back out,
+so the budget was unreachable: 66% of the eligible pool was the one part kind
+the walk skipped.
+
+**Design.** Two narrow changes, no new seam.
+- `context.mechanical_compact`: a `thinking` branch, same rule as assistant
+  text - only parts older than the keep window, and only unsigned ones
+  (Anthropic, Bedrock and Google validate a signature against the text, so
+  rewriting signed thinking invalidates the replay). Content becomes
+  `THINKING_STUB`; the part itself survives, so message shape is unchanged.
+- `run_pipeline.BoundMaxTokens`: a capability whose `prepare_model_request`
+  clamps `max_tokens` to `model_limit - reserved - estimated_history`. The
+  default 65,536 asked for as much completion as the whole window held; when
+  the room is smaller than that, the model spends it thinking, stops on
+  `length` with nothing to say, and pydantic-ai raises
+  `OutputTokenLimitExceeded` naming a number the operator never set. Floor of
+  1,024 so a clamped budget never becomes zero, and fail-open like the other
+  context guards. `prepare_model_request` is the documented seam for it: once
+  per attempt, after the serving model is known, request-scoped and not
+  persisted.
+
+**Evidence.** The failing session's own history through `mechanical_compact`,
+before 113,740 tokens against a 110,160 budget, after 64,867 - 54 parts
+cleared, 48,873 reclaimed, fits the budget. tests/test_context.py: 31 passed
+(two new). tests/test_context_capabilities.py: 10 passed (three new).
+Context/caps set: 97 passed.

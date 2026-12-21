@@ -199,3 +199,53 @@ def _pyai_user(text: str):
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     return ModelRequest(parts=[UserPromptPart(content=text)])
+
+
+# R109 #474: the completion budget has to fit what the window has left.
+# Measured failure (2026-12-21T04:41:12Z, session 2bec7ce1): history 122,248
+# plus overhead 17,840 against a 128,000 window, `max_tokens` a flat 65,536.
+# The model spent the room thinking, stopped on `length` with nothing to say,
+# and the run died naming a number the operator never set.
+
+from dataclasses import dataclass  # noqa: E402
+
+
+@dataclass
+class FakeRequestContext:  # noqa: D101 - minimal stand-in for the wire seam
+    model_settings: dict | None
+    messages: list
+
+
+def _bound_cap(cm):
+    from codingdude.run_pipeline import BoundMaxTokens
+
+    return BoundMaxTokens(cm)
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_clamps_to_the_room_left():
+    cm = ContextManager(model_limit=128_000, reserved=17_840)
+    history = [FakeMsg(FakePart("x" * 400_000))]  # 100,000 tokens
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    out = await _bound_cap(cm).prepare_model_request(None, rctx)
+    assert out.model_settings["max_tokens"] == 128_000 - 17_840 - 100_000
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_leaves_a_roomy_request_alone():
+    cm = ContextManager(model_limit=128_000, reserved=17_840)
+    history = [FakeMsg(FakePart("x" * 40_000))]  # 10,000 tokens
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    out = await _bound_cap(cm).prepare_model_request(None, rctx)
+    assert out is rctx
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_fails_open_on_a_guard_error():
+    class BrokenCM:
+        def total_tokens(self, messages):
+            raise RuntimeError("estimator exploded")
+
+    rctx = FakeRequestContext({"max_tokens": 65_536}, [])
+    out = await _bound_cap(BrokenCM()).prepare_model_request(None, rctx)
+    assert out is rctx

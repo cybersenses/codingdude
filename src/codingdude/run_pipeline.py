@@ -31,10 +31,12 @@ ownership moves, not behavior changes.
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
@@ -501,6 +503,68 @@ def _bounded_output_capabilities() -> list:
     ]
 
 
+#: Floor for a clamped completion budget (#474). Below this a request cannot
+#: produce an answer worth sending, but a zero/negative `max_tokens` would be
+#: rejected by the provider for a visibly different reason than the real one.
+_MIN_COMPLETION_TOKENS = 1024
+
+
+class BoundMaxTokens(AbstractCapability[Any]):
+    """Clamp `max_tokens` to the room the window has left (#474).
+
+    `PromptAssembler.model_settings` asks for a flat 65,536 completion tokens
+    whatever the prompt weighs. In the measured failure (2026-12-21T04:41:12Z,
+    session 2bec7ce1) history 122,248 plus overhead 17,840 went out against a
+    128,000 window, so the room left for an answer was a fraction of what was
+    requested: the model spent it thinking, stopped on `length` with nothing
+    to say, and pydantic-ai raised `OutputTokenLimitExceeded` naming 65,536 -
+    a number the operator never chose and cannot find in their config.
+
+    `prepare_model_request` is the documented seam: it runs once per attempt,
+    after the serving model is known, and its changes shape the wire request
+    without persisting to history. Fail-open like the other context guards -
+    a guard error must not kill a run.
+    """
+
+    id: str | None = 'bound_max_tokens'
+
+    def __init__(self, cm: ContextManager, traced=None):
+        self._cm = cm
+        self._traced = traced
+
+    def _bound(self, request_context):
+        settings = request_context.model_settings or {}
+        requested = settings.get('max_tokens')
+        if not requested:
+            return request_context
+        used = self._cm.total_tokens(request_context.messages)
+        room = self._cm.model_limit - self._cm.reserved - used
+        allowed = min(requested, max(_MIN_COMPLETION_TOKENS, room))
+        if allowed >= requested:
+            return request_context
+        if self._traced:
+            self._traced({
+                'type': 'CONTEXT_MAX_TOKENS',
+                'requested': requested,
+                'allowed': allowed,
+                'room': room,
+                'history_tokens': used,
+                'reserved_tokens': self._cm.reserved,
+                'model_limit': self._cm.model_limit,
+            })
+        return replace(
+            request_context,
+            model_settings={**settings, 'max_tokens': allowed},
+        )
+
+    async def prepare_model_request(self, ctx, request_context):
+        try:
+            return self._bound(request_context)
+        except Exception as exc:  # noqa: BLE001 - guard must not kill runs
+            logger.warning('max_tokens bound skipped (guard error): %s', exc)
+            return request_context
+
+
 def context_capabilities(
     cm: ContextManager, traced: Callable[[dict], None] | None = None, *,
     per_request: bool = True, models=None,
@@ -560,6 +624,7 @@ def context_capabilities(
                 return messages
 
         caps.append(ProcessHistory(_guard))
+    caps.append(BoundMaxTokens(cm, traced))
     caps.extend(cache_capabilities(models))
     caps.extend(_bounded_output_capabilities())
     return caps

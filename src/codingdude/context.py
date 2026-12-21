@@ -542,6 +542,11 @@ DEFAULT_PART_CHARS = 8000
 _MIDDLE_MARK = "\n...[middle dropped]...\n"
 #: What an old assistant text part is replaced with (#463).
 ASSISTANT_STUB = "[earlier assistant text cleared to reclaim context]"
+#: What an old thinking part is replaced with (#474). Measured on a live
+#: session: thinking was 56,992 of a 103,767-token history and 49,170 of the
+#: 74,980 tokens older than the keep window, so it is the only pool large
+#: enough to make the guard's budget reachable.
+THINKING_STUB = "[earlier thinking cleared to reclaim context]"
 #: Share of the window a post-overflow trim aims to leave occupied (#466).
 #: The provider refuses a request that leaves nothing to answer in, so a trim
 #: that lands exactly at the window would be refused for the next reason.
@@ -617,7 +622,8 @@ def mechanical_compact(
     tool-return part is truncated to `max_part_chars` — the caller's cap when
     given, else `_part_cap`'s budget-derived one — with a marker
     regardless of age; assistant text older than the budget becomes
-    `ASSISTANT_STUB`. Parts are never dropped — tool-call/result pairing
+    `ASSISTANT_STUB`, and unsigned thinking older than it becomes
+    `THINKING_STUB` (#474). Parts are never dropped — tool-call/result pairing
     must survive pydantic-ai's history validation — and user-prompt parts
     stay verbatim wherever they sit. The input list and its messages are
     not mutated.
@@ -663,6 +669,24 @@ def mechanical_compact(
                 # live turn and keep their text verbatim.
                 if i < budget_start:
                     new_parts.append(_replaced_part(part, ASSISTANT_STUB))
+                    changed = True
+                else:
+                    new_parts.append(part)
+                continue
+            if kind == "thinking":
+                # #474: the guard counted thinking in the budget but had no
+                # branch to reclaim it, so on a measured session it cleared 59
+                # parts and reclaimed ~3 tokens a request while 49,170 tokens
+                # of old thinking sat untouched. Signed thinking is left
+                # alone: Anthropic, Bedrock and Google validate the signature
+                # against the text, so rewriting it invalidates the replay.
+                if (
+                    i < budget_start
+                    and isinstance(content, str)
+                    and content
+                    and not getattr(part, "signature", None)
+                ):
+                    new_parts.append(_replaced_part(part, THINKING_STUB))
                     changed = True
                 else:
                     new_parts.append(part)

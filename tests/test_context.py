@@ -21,6 +21,7 @@ from codingdude.context import (
     CHARS_PER_TOKEN,
     CLEARED_STUB,
     DEFAULT_PART_CHARS,
+    THINKING_STUB,
     ContextManager,
     head_tail,
     mechanical_compact,
@@ -29,9 +30,11 @@ from codingdude.context import (
 
 
 class FakePart:
-    def __init__(self, content: str, part_kind: str = "text"):
+    def __init__(self, content: str, part_kind: str = "text",
+                 signature: str | None = None):
         self.content = content
         self.part_kind = part_kind
+        self.signature = signature
 
 
 class FakeMessage:
@@ -322,6 +325,34 @@ def test_mechanical_compact_reclaims_old_assistant_text():
     assert cleared == len(history) - 1
     assert compacted[0].parts[0].content == ASSISTANT_STUB
     assert compacted[-1].parts[0].content == "live turn"
+
+
+def test_mechanical_compact_reclaims_old_thinking():
+    """#474: thinking was counted in the budget but never reclaimed.
+
+    Measured on a live session: 56,992 of a 103,767-token history was
+    thinking and 49,170 of it sat older than the keep window, while the guard
+    cleared 59 parts and reclaimed ~3 tokens a request.
+    """
+    cm = ContextManager(model_limit=6_000)
+    history = [FakeMessage(FakePart("thinking " * 3000, "thinking"))
+               for _ in range(4)]
+    history += [FakeMessage(FakePart("live turn", "user-prompt"))]
+    assert cm.usage(history).needs_compaction
+    compacted, cleared = mechanical_compact(history, cm)
+    assert cleared == len(history) - 1
+    assert compacted[0].parts[0].content == THINKING_STUB
+    assert compacted[-1].parts[0].content == "live turn"
+
+
+def test_mechanical_compact_leaves_signed_thinking_alone():
+    """A signature is validated against the text, so stubbing breaks replay."""
+    cm = ContextManager(model_limit=6_000)
+    signed = FakePart("thought " * 3000, "thinking", signature="sig-1")
+    history = [FakeMessage(signed) for _ in range(4)]
+    history += [FakeMessage(FakePart("live turn", "user-prompt"))]
+    compacted, _ = mechanical_compact(history, cm)
+    assert compacted[0].parts[0].content == signed.content
 
 
 # R106 #460: instructions ride every request but no message accounts for

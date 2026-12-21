@@ -5,6 +5,36 @@ Owner: CodingDude. Last updated: R100 review — §1 `App.jsx` count moved 759 �
 
 ---
 
+## 0a. Handback note: worker crash "name 'ContextManager' is not defined" (2026-12-21)
+
+**Symptom.** Every run failed at once with `worker exited unexpectedly (code 1)` and
+stderr `worker error: name 'ContextManager' is not defined` (seen on run `Sr7la8X_b2Y`).
+
+**Cause.** An unfinished, uncommitted edit to `src/codingdude/run_pipeline.py` (the R109
+memory-archive work, see `ROADMAP.md` R109 and its untracked store module, since
+parked as `.scratch/archive_r109_prototype.py`)
+had (a) replaced the import `from .context import DEFAULT_PART_CHARS, ContextManager,
+mechanical_compact` with `from .archive import MemoryArchiveStore, ArchiveEntry`, while
+type hints such as `-> ContextManager` still needed it, and (b) un-indented the body of
+`class HistoryManager` into bare module-level functions, deleting the class. The worker
+imports the repo source live (editable install), so a broken file in the working tree
+breaks every run, even though the already-running server looked healthy.
+
+**Fix applied.** `run_pipeline.py` restored to HEAD (`git checkout -- src/codingdude/run_pipeline.py`).
+Nothing was lost: the broken edit is kept as `.scratch/run_pipeline-broken-20261221.patch`
+(diff) and `.scratch/run_pipeline-broken-20261221.py` (full file). The half-built store
+module was parked as `.scratch/archive_r109_prototype.py`; the ROADMAP R109 section stays.
+Verified: `import codingdude.run_pipeline,
+codingdude.worker, codingdude.engine` ok, a headless `codingdude.cli run` got through the
+worker and made tool calls, and 144 tests touching run_pipeline pass. No server restart needed.
+
+**If it happens again.** Run `git status` and `git diff` in the repo first: a worker crash
+with a `NameError`/`ImportError` right at start almost always means an uncommitted
+self-edit broke the source. Probe: `.venv\Scripts\python.exe -c "import codingdude.worker"`.
+To recover: save the diff (`git diff > .scratch\x.patch`), then `git checkout -- <file>`.
+To resume the R109 work: `git apply .scratch/run_pipeline-broken-20261221.patch`, then put
+`ContextManager` (and `DEFAULT_PART_CHARS`, `mechanical_compact`) back in the imports and
+re-indent the `HistoryManager` methods under the class before running anything.
 ## 0. Handback note — R66 security overhaul (2026-10-26)
 
 Read this before the R59 sections below; the backend moved on while the UI did not.
