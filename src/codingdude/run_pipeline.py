@@ -569,7 +569,11 @@ def context_capabilities(
 
 def supports_thinking(model: Model) -> bool:
     """True when the model (or any failover target) accepts the unified
-    `thinking` setting: ZAI GLM and DeepSeek (V4/flash) profiles."""
+    `thinking` setting: ZAI GLM and DeepSeek (V4/flash) profiles, or a local
+    model whose accepted reasoning efforts are declared (R108 #472) — the
+    level is then clamped to what the model accepts."""
+    from .config import local_reasoning_efforts
+
     candidates: list[Model] = [model]
     candidates.extend(getattr(model, 'models', ()) or ())  # FallbackModel
     for m in candidates:
@@ -577,6 +581,8 @@ def supports_thinking(model: Model) -> bool:
             return True
         name = str(getattr(m, 'model_name', '')).lower()
         if any(p in name for p in _THINKING_PROVIDERS):
+            return True
+        if local_reasoning_efforts(name) is not None:
             return True
     return False
 
