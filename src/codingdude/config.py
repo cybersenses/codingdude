@@ -1129,6 +1129,11 @@ def provider_effective_key(name: str, d: ProviderDef) -> str | None:
 #: low/medium/xhigh) would otherwise 400 on high/minimal/off.
 _LOCAL_REASONING_EFFORTS: dict[str, frozenset[str]] = {
     'bonsai': frozenset({'low', 'medium', 'xhigh'}),
+    # gemma 4 12B served by the magnitude framework on :10100. Its /models
+    # advertises none|high only (default high, not mandatory). "medium" is
+    # accepted by the server but behaves like high, so the advertised pair is
+    # the honest pin. Measured: reference/research/local-model-capabilities.md
+    'gemma-4-12b': frozenset({'none', 'high'}),
 }
 
 

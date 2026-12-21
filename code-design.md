@@ -2008,12 +2008,14 @@ of the sources against the assets - what R104 measured by hand, and exactly the
 `frontend/src` with pathspec magic - a regex-shaped maintenance burden for a
 rarer misfire than the one being fixed.
 
-**Verification (2026-12-21).** Measured on `9e8f1ab` with three real builds:
-clean tree -> `9e8f1ab`; a ROADMAP.md-only edit -> `9e8f1ab` (the defect: it
-stamped `-dirty`); a `frontend/src` edit -> `9e8f1ab-dirty`. `/health` answers
-`ui` as `{"sha": "9e8f1ab", "built_at": "...", "stale": false}`, `stale: true`
-for a sidecar naming another commit, and `false` for the same commit stamped
-`-dirty`. 8 vitest tests in the stamp suite (351 across the frontend), 6 in
+**Verification (2026-12-21).** Measured with three real builds against the
+commit that became #382. The values below are build-stamp output, so the sha is
+written `<head>` rather than as a commit to check out: clean tree -> stamp
+`<head>`; a ROADMAP.md-only edit -> stamp `<head>` (the defect: it stamped
+`-dirty`); a `frontend/src` edit -> stamp `<head>-dirty`. `/health` answers `ui`
+as `{"sha": "<head>", "built_at": "...", "stale": false}`, `stale: true` for a
+sidecar naming another commit, and `false` for the same commit stamped `-dirty`.
+8 vitest tests in the stamp suite (351 across the frontend), 6 in
 `tests/test_ui_stamp.py`.
 
 ## #361 - tracing at the engine entry points, not the worker
@@ -2488,6 +2490,8 @@ Consequence, stated plainly: a successful probe now beats a stale override, so r
 
 **Name shape, the defect the review caught (and my own proof hid).** Everything above compares a model NAME, and there are two shapes of it: config and the probe cache speak `provider:model` (`local:inkling-2-mini-sq-10`) while `context_manager_for` is handed the resolved model's `model_name`, which is bare (`inkling-2-mini-sq-10`) - the same asymmetry `override_applies` normalises for. The first cut compared the full key against the bare name and read the probe cache with an exact dict get, so both the operator map and the probe were inert at the one seam that matters: a stale `context_limit` stayed in charge of a 131,072 server, which is the failure this ticket exists to prevent. My live proof passed anyway because it called `model_limit_for` with the *configured* name - the test exercised the value, not the seam. Fixed with one matcher (`context._match_window`) that compares BOTH sides on their bare form: exact bare match first, then the longest key that is a substring of the bare name (`qwen3-8b` matches `local:qwen3-8b`, and `qwen3-8b` inside `fallback:qwen3-8b,deepseek-flash`), longest key still winning. `test_the_run_seam_passes_a_bare_name_and_still_resolves_the_window` is the regression test, and the live probe now asserts both shapes.
 
+**A colon INSIDE the model id defeats the bare-name rule (found configuring gemma 4 12B on the magnitude framework).** `bare_model_name` strips the first `provider:` segment, which assumes the remainder has none. The magnitude framework's ids carry one (`magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`), so the resolved bare `hf:unsloth/...` lost its `hf:` segment and matched no key: the boot probe measured 262,144 but `model_limit_for` answered 128,000 - the probe inert, exactly the failure #463 exists to prevent, this time from the id's shape rather than the prefixes. Fixed with `context.same_model(a, b)`: equal when, lowercased, they are identical or one is the other behind a single `provider:` segment - the substring rule is untouched. `override_applies` compares names too and now calls the same predicate instead of comparing two bare forms, so both seams answer "is this the same model?" one way. Regression tests: `test_a_colon_bearing_model_id_still_resolves_its_probed_window`, `test_override_applies_to_a_colon_bearing_main_model`, `test_same_model_matches_behind_one_provider_segment_only`.
+
 **Not adopted, with the measurement that decided it.** LLMLingua-2 (extractive token classification) was evaluated as a compression rung. It fits prose, but ~81% of this workdir's measured per-run tax is tool schemas plus structured instruction blocks - paths, ids, rules - where dropping tokens breaks the artifact, and its headline ratios come from long natural-language documents, not stateful agent history. Recorded as a candidate policy for a replay benchmark over stored sessions, not a dependency.
 
 **Verification (this session, Windows).** `uv run pytest -q tests/test_context.py tests/test_context_limits.py tests/test_switchover_trim.py tests/test_context_capabilities.py tests/test_context_override_scope.py tests/test_context_reserve.py tests/test_engine_context_guard.py tests/test_failover.py` -> 83 passed (before the review fix added three more to the limits file). Full suite `uv run pytest -q` -> 1751 passed, 1 skipped, exit 0. `uv run ruff check src tests` -> All checks passed! `uv run mypy` -> Success: no issues found in 87 source files. Live: the probe measured 131,072 from the loopback strata server on port 8080 and the resolved window was 131,072 *with the stale 40,960 override still present in the file*, for both the configured and the resolved bare name, and the local model served a real turn (4,647 prompt + 600 completion tokens) - the assertion lives in the run, not in this prose. The operator's live config was not edited: the proof ran under a scratch `CODEDUDE_HOME`.
@@ -2818,3 +2822,38 @@ not:
   `MEMORY_COMPACTED` is the loop's per-sweep log line.
 - The recall skill ships in `.codingdude-seed/skills/memory-recall/SKILL.md`,
   so `seed.py` backfills it into existing homes on the next seed run.
+## R108 #472 - per-model thinking depth: clamp `thinking` to what the model accepts
+
+**Problem.** The unified `thinking` setting reached only the models
+`supports_thinking` recognised (ZAI GLM, DeepSeek). A local OpenAI-compatible
+model silently got nothing, so `thinking = "medium"` in config was inert and the
+server's own default decided depth - for gemma 4 12B on the magnitude framework
+that default is high.
+
+**Design.** Two halves, both in existing seams.
+- `config._LOCAL_REASONING_EFFORTS`: a name-substring table of accepted
+  `reasoning_effort` levels (longest key wins). `local_reasoning_efforts(name)`
+  answers the set or None; the entry IS the declaration that the model takes a
+  reasoning effort at all.
+- `engine._model_from_name`: when the model has a declared set, its OpenAI
+  profile pins `openai_reasoning_efforts` and `supports_thinking: True`. Pinning
+  is what makes pydantic-ai clamp (`resolve_openai_thinking_effort`) instead of
+  sending a level the model would 400 on; `supports_thinking: True` is what lets
+  the setting reach the request at all.
+- `run_pipeline.supports_thinking` also consults `local_reasoning_efforts`, so a
+  declared local model is recognised without being named in `_THINKING_PROVIDERS`.
+
+**Entries.** `bonsai` -> {low, medium, xhigh} (Bonsai rejects high/minimal/off).
+`gemma-4-12b` -> {none, high}: the magnitude framework advertises exactly that
+pair for both gemma 4 12B variants (`reasoning.supported_efforts`), default
+high, not mandatory. `medium` is accepted by the server but behaves like high,
+so the advertised pair is the honest pin: every level above `off` clamps to
+high, and `thinking = "off"` reaches the wire as `reasoning_effort = "none"`.
+
+**Verified on the wire (this session, magnitude :10100).** `thinking = "medium"`
+-> request body carries `"reasoning_effort": "high"`, response has a
+ThinkingPart, 167 output tokens; `thinking = False` -> `"reasoning_effort":
+"none"`, no ThinkingPart, 10 output tokens. Request keys captured from the
+client: `max_completion_tokens`, `messages`, `model`, `reasoning_effort`,
+`stream` - nothing the endpoint rejects. Measurements of the model itself are in
+the local-model-capabilities reference document.

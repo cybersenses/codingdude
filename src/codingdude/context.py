@@ -115,15 +115,35 @@ def bare_model_name(name: str) -> str:
     return str(name).split(':', 1)[-1].strip().lower()
 
 
+def same_model(a: str, b: str) -> bool:
+    """Do two model names denote the same model?
+
+    Config and the probe cache speak `provider:model` (`magnitude:hf:unsloth/x`)
+    while a resolved model reports its bare id — which may itself contain a
+    colon (`hf:unsloth/x`), so stripping the first segment from both sides is
+    not enough: `bare_model_name('hf:unsloth/x')` is `unsloth/x`, which no
+    longer equals the key's bare form `hf:unsloth/x` and made the probed window
+    inert for such a model. A name equals another when, lowercased, they are
+    identical or one is the other behind a single `provider:` segment.
+    """
+    left, right = str(a).strip().lower(), str(b).strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return left.endswith(':' + right) or right.endswith(':' + left)
+
+
 def _match_window(name: str, mapping: dict | None) -> int | None:
     """The window for `name` from a name-keyed map, matched on bare names.
 
-    Exact bare match first (a definitive answer, so it returns immediately),
-    then the longest key that is a substring of the bare name — the
-    "any unique substring" rule, most specific first. Both sides are compared
-    bare because config and the probe cache speak `provider:model` while the
-    resolved model reports only the model id (`override_applies` relies on the
-    same normalisation).
+    Exact match first (`same_model`, so a colon inside the model id survives) —
+    a definitive answer, so it returns immediately — then the longest key that
+    is a substring of the bare name: the "any unique substring" rule, most
+    specific first (`qwen3-8b` inside `fallback:qwen3-8b,deepseek-flash`). Both
+    sides are compared bare because config and the probe cache speak
+    `provider:model` while the resolved model reports only the model id
+    (`override_applies` relies on the same normalisation).
     """
     if not mapping:
         return None
@@ -133,7 +153,7 @@ def _match_window(name: str, mapping: dict | None) -> int | None:
         key_bare = bare_model_name(key)
         if not key_bare:
             continue
-        if key_bare == bare:
+        if same_model(key, name):
             return window
         if key_bare in bare and (best is None or len(key_bare) > best[0]):
             best = (len(key_bare), window)
