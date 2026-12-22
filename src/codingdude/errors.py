@@ -110,7 +110,7 @@ class ContextBudgetExhausted(CodingDudeError):
         self.room = room
         self.floor = floor
         self.windows = windows
-        budgeted_on = _budget_line(model_limit, windows)
+        budgeted_on = _budget_line(windows)
         super().__init__(
             f'context budget exhausted: history {history_tokens:,} + per-request '
             f'overhead {reserved_tokens:,} = {history_tokens + reserved_tokens:,} '
@@ -123,9 +123,7 @@ class ContextBudgetExhausted(CodingDudeError):
         )
 
 
-def _budget_line(
-    model_limit: int, windows: tuple[tuple[str, int], ...],
-) -> str:
+def _budget_line(windows: tuple[tuple[str, int], ...]) -> str:
     """` (smallest of the failover chain: a 262,144, b 128,000)`, or ''.
 
     #467 sizes the budget to the smallest window in the failover chain, so a
