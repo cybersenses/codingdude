@@ -1911,7 +1911,7 @@ Known boundary, recorded rather than claimed: the walk that proved #380 opened t
 - The built map document is 2.6 MB. It is served from disk rather than stored as an artifact, so the size hits neither the artifacts table nor a poll; the panel's state route reports the byte count so the cost is visible rather than assumed.
 
 ## R104 — Build stamp truthfulness: scope the dirty flag to the UI, and stop shipping a bundle that cannot match HEAD
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -1931,7 +1931,7 @@ Together they make the stamp unreliable in both directions: it can cry dirty on 
 - `frontend/buildStamp.test.js:51-56` pins the wiring (that `status` is called at all), not its scope.
 - 2026-11-22 rebuild on a clean tree at `5105c14`: stamp `5105c14`, `-dirty` absent, `GET /assets/Workspace-DU4QKQS5.js` 200 carrying `5105c14`, old asset 404. The previous bundle stamped the rewritten-away R103 branch commit as `-dirty`; that commit is reachable from no ref, so its sha is recorded in #382 rather than in this living document.
 
-## Direction (not started)
+## Direction
 
 - Scope defect 1: run `status --porcelain` restricted to the paths that actually feed the bundle (`frontend/src`, `frontend/*.js`, `frontend/*.json`), or derive dirty from a content hash of those inputs. Either way the flag must mean "this bundle's inputs differ from `<sha>`".
 - Scope defect 2: either build as part of whatever lands a merge, or make the footer state its own staleness (compare embedded build time against the serving process's start/HEAD) rather than silently presenting an old stamp as current.
@@ -1941,6 +1941,17 @@ Out of scope: any change to what the stamp displays or where it renders.
 ## Precedent
 
 #364 (closed, `6f74425`) — added the dirty check this item now has to scope. Reuse that seam; do not add a second stamp builder.
+
+## Outcome
+
+Both defects shipped with #382, merged in `9a2b195`.
+
+- **Defect 1** — `BUNDLE_INPUT_PATHS` (frontend/buildStamp.js:46) lists what actually feeds the bundle: `src`, `public`, `index.html`, `vite.config.js`, `buildStamp.js`, `package.json`, `package-lock.json`, `tsconfig.json`. `gitStatus` pathspecs `status --porcelain` to that list with `cwd` pinned to the frontend directory (frontend/buildStamp.js:61-63), so `-dirty` means "this bundle's inputs differ from `<sha>`" and a bookkeeping edit elsewhere in the repo no longer stamps a byte-identical build dirty.
+- **Defect 2** — the build writes a build-stamp.json sidecar beside `index.html` and `/health` reports `ui{sha, built_at, stale}` (src/codingdude/server.py:112), with `stale` from `_bundle_predates` (src/codingdude/server.py:100). A `None` answer when either side is the literal `unknown` keeps the field honest rather than guessing. The staleness is now a stated field instead of an aging sha presented as current.
+
+Evidence, read from the running server this session: before a rebuild `/health` reported the previous merge's sha as `ui.sha` with `stale: true` against the newer running commit; after `npm run build` it reported the running commit with `stale: false`. At close-out it reports `sha 378f3da`, `built_at 2026-12-22T12:07:30.041Z`, `stale: false` against `git_sha 378f3da`.
+
+Known limit, kept deliberately: `stale` compares the bundle's sha to HEAD, so a docs-only commit flips it even though the UI is unchanged — the merge of #344 did exactly that. If that noise matters, the fix is to compare against the newest commit touching `BUNDLE_INPUT_PATHS` rather than HEAD; no ticket is open for it.
 
 ## R105 — MCP servers spawn in the wrong project — every run is navigated against the harness
 **Status:** done
