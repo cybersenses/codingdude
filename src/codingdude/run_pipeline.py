@@ -350,18 +350,22 @@ def context_manager_for(
     from .context import model_limit_for
 
     models = services.config.models
-    windows = tuple(
-        (
+    # `chain` may repeat the primary (a configuration where the fallback is the
+    # same model as `main`): a repeated name resolves to the same window, so
+    # one entry is the fact. Observed live as
+    # `windows: [['deepseek-flash', 128000], ['deepseek-flash', 128000]]` in
+    # CONTEXT_MAX_TOKENS — a chain that changes nothing, reported as a chain.
+    seen: dict[str, int] = {}
+    for name in (model_name, *chain):
+        if name in seen:
+            continue
+        seen[name] = model_limit_for(
             name,
-            model_limit_for(
-                name,
-                models.context_limit
-                if override_applies(models.main, name) else None,
-                models.context_limits,
-            ),
+            models.context_limit
+            if override_applies(models.main, name) else None,
+            models.context_limits,
         )
-        for name in (model_name, *chain)
-    )
+    windows = tuple(seen.items())
     return ContextManager(
         model_limit=min(window for _, window in windows),
         windows=windows,

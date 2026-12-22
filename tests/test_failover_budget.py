@@ -88,6 +88,18 @@ def test_a_larger_fallback_does_not_enlarge_the_budget(home):
     assert cm.model_limit == 8_192
 
 
+def test_a_fallback_on_the_same_model_is_not_a_chain(home):
+    """Live: `windows: [['deepseek-flash', 128000], ['deepseek-flash', 128000]]`
+    in CONTEXT_MAX_TOKENS — a chain that changes nothing, reported as a chain.
+    The same name resolves to the same window, so one entry is the fact."""
+    services = _services(home, context_limits={'deepseek:deepseek-flash': 128_000})
+    cm = context_manager_for(
+        services, 'deepseek-flash', chain=['deepseek-flash'],
+    )
+    assert cm.model_limit == 128_000
+    assert cm.windows == (('deepseek-flash', 128_000),)
+
+
 def test_failover_names_reads_the_wrapper(home):
     wrapper = FallbackModel(_model('primary'), _model('backup'))
     assert failover_names(wrapper) == ['backup']
