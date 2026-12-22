@@ -437,3 +437,98 @@ def test_mechanical_compact_keep_window_shrinks_with_the_reserve():
     _, cleared_reserved = mechanical_compact(history, reserved)
     # keep_budget is half the *budget*: 5,000 unreserved, 2,000 reserved.
     assert (cleared_unreserved, cleared_reserved) == (3, 6)
+
+
+# --- R109 #477: the valve's last rungs -----------------------------------
+# Measured (session 2bec7ce1, run DvHGOGTdiZo, trace 08:15:43Z-08:16:36Z):
+#   CONTEXT_COMPACTED cleared=384 before_tokens=107354 after_tokens=107356
+#   CONTEXT_MAX_TOKENS requested=65536 allowed=1024 room=-386 history=108554
+# The pass fired every request, reclaimed ~2 tokens, and the request went out
+# over the window with a 1024-token answer budget.
+
+
+def _prompts(history):
+    return [
+        p.content for m in history for p in m.parts
+        if p.part_kind == "user-prompt"
+    ]
+
+
+def test_a_second_pass_reports_no_work():
+    """The trace's `cleared: 384` on a 2-token change was a no-op counted as
+    work: `_replaced_part` was applied unconditionally, so an already-stubbed
+    part counted as changed every single request."""
+    cm = ContextManager(model_limit=6_000)
+    history = [FakeMessage(FakePart("narrated " + "y" * 4_000)) for _ in range(6)]
+    history.append(FakeMessage(FakePart("now")))
+    first, cleared_first = mechanical_compact(history, cm)
+    assert cleared_first > 0
+    second, cleared_second = mechanical_compact(first, cm, force=True)
+    assert cleared_second == 0
+    assert cm.total_tokens(second) == cm.total_tokens(first)
+
+
+def test_an_oversized_old_user_prompt_is_truncated_not_stubbed():
+    # 86% of the measured session's history was user prompts, and after #474
+    # reclaimed thinking they were the only pool left -- with no branch for
+    # them the ladder had nothing to do while the history kept growing.
+    cm = ContextManager(model_limit=6_000)
+    prompt = "START " + "p" * 20_000 + " END-OF-THE-BRIEF"
+    history = [FakeMessage(FakePart(prompt, "user-prompt"))]
+    history += [FakeMessage(FakePart("recent")) for _ in range(3)]
+    assert cm.usage(history).needs_compaction
+    compacted, cleared = mechanical_compact(history, cm)
+    kept = _prompts(compacted)[0]
+    assert cleared == 1
+    assert len(kept) <= DEFAULT_PART_CHARS + 100
+    assert kept.startswith("START") and "END-OF-THE-BRIEF" in kept
+    assert "[middle dropped]" in kept
+
+
+def test_the_live_turn_prompt_is_never_truncated():
+    # The newest message carries the turn being served: its prompt is not a
+    # candidate, however oversized (that is a refusal, not a trim). Even at a
+    # keep window it alone exhausts, it stays verbatim.
+    cm = ContextManager(model_limit=8_000)
+    recent = [FakeMessage(FakePart("turn " + "t" * 4_000)) for _ in range(3)]
+    live = "NOW: " + "q" * 40_000
+    history = [FakeMessage(FakePart("ancient " + "a" * 40_000, "user-prompt"))]
+    history += recent
+    history.append(FakeMessage(FakePart(live, "user-prompt")))
+    compacted, cleared = mechanical_compact(history, cm)
+    assert cleared  # the old prompt was trimmed
+    assert _prompts(compacted)[-1] == live
+    assert len(_prompts(compacted)[0]) < 40_000
+
+
+def test_the_keep_window_escalates_until_the_history_fits():
+    """A protected tail that alone exceeds the budget is the other way the
+    ladder stalled: the oldest messages are already stubs, so nothing can be
+    cleared without reaching further into the window."""
+    history = []
+    for i in range(10):
+        history.append(FakeMessage(FakePart(f"turn {i}", "user-prompt")))
+        history.append(FakeMessage(FakePart(f"narration {i} " + "y" * 4_000)))
+    # Budget 6,000: half the keep window is 3,000, so the newest narration
+    # alone fills it and the walk protects the tail verbatim.
+    cm = ContextManager(model_limit=6_000)
+    assert cm.usage(history).needs_compaction
+    compacted, cleared = mechanical_compact(history, cm)
+    assert cleared > 0
+    assert cm.total_tokens(compacted) <= cm.available
+
+
+def test_a_truncated_part_is_not_truncated_again():
+    # The guard runs on every request: re-truncating an already-truncated part
+    # would erode it a little more each turn and report work that is not done.
+    cm = ContextManager(model_limit=6_000)
+    history = [FakeMessage(FakeToolReturn("z" * 40_000))]
+    history += [FakeMessage(FakePart("recent"))]
+    once, _ = mechanical_compact(history, cm, max_part_chars=DEFAULT_PART_CHARS)
+    kept_once = once[0].parts[0].content
+    twice, cleared_twice = mechanical_compact(
+        once, cm, max_part_chars=DEFAULT_PART_CHARS, force=True,
+    )
+    assert cleared_twice == 0
+    assert twice[0].parts[0].content == kept_once
+

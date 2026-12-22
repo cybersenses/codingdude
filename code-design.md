@@ -2926,3 +2926,60 @@ before 113,740 tokens against a 110,160 budget, after 64,867 - 54 parts
 cleared, 48,873 reclaimed, fits the budget. tests/test_context.py: 31 passed
 (two new). tests/test_context_capabilities.py: 10 passed (three new).
 Context/caps set: 97 passed.
+
+## #477 - the valve never reached user prompts, so `max_tokens` clamped to 1024
+
+**Problem (measured).** The reported failure is `Model token limit (1024)
+exceeded before any response was generated` - one rung below #474. Session
+2bec7ce1, run DvHGOGTdiZo, trace 08:15:43Z-08:16:36Z:
+
+    CONTEXT_COMPACTED    cleared=384 before_tokens=107354 after_tokens=107356
+    CONTEXT_MAX_TOKENS   requested=65536 allowed=1024 room=-386 history=108554
+
+Room then went -1196, -2706, -2905, -2979 while history kept growing. Three
+defects behind it:
+
+1. The ladder bottomed out on `user-prompt`. After #474 took the thinking,
+   user prompts were the only pool left: 86% of that session's persisted
+   history (25,425 of 29,454 tokens, largest part 44,648 chars) and 100% of
+   what a forced pass could still reach. `mechanical_compact` had no branch
+   for them, so it reclaimed nothing every request while the history grew past
+   the budget.
+2. The guard counted a no-op as work. `_replaced_part` was applied
+   unconditionally, so a second pass over an already-stubbed history reported
+   `cleared=18` and reclaimed 0 - the trace above is that shape (`cleared=384`
+   on a 2-token change). A truncated part was also re-truncated every request,
+   eroding it a little further each turn.
+3. `BoundMaxTokens` sent the doomed request anyway: `min(requested,
+   max(1024, room))` clamps to the floor when the room is negative, so a
+   request already over the window went out asking for 1024 tokens of answer,
+   the model spent them thinking, stopped on `length`, and pydantic-ai named
+   1024 - a number the operator never set and cannot find in config.
+
+**Design.** Two narrow changes, no new seam.
+
+- `context.mechanical_compact` gains the last two rungs and an honest count:
+  an OLD `user-prompt` that is itself oversized is truncated to the same cap
+  (head+tail, never stubbed); the keep window is then escalated (halved down
+  to 1/16) while the history is still over the budget, so a protected tail
+  that alone exceeds it can also be reached; `_reclaim_part` returns the SAME
+  part object when nothing changes and `_truncate_to_cap` leaves an
+  already-marked part alone, so `cleared` counts real work. The newest message
+  - the turn being served - is never truncated: mangling the live request is
+  a silent misread, not a trim, and that case is a refusal instead.
+- `run_pipeline.BoundMaxTokens`: `max_tokens` is never set above the room that
+  is left (the floor no longer inflates it), and a request with NO room is
+  refused with the numbers: `CONTEXT_OVER_BUDGET` on the trace plus
+  `errors.ContextBudgetExhausted`. The refusal rides the compaction flag - with
+  `models.compact_per_request = off` the operator opted out of trimming, so the
+  provider arbitrates exactly as before. It is the one exception to the
+  fail-open contract: a deliberate refusal, not a guard error. Both trace
+  events now carry `windows`, so #467's chain-minimum budget (128,000 from
+  deepseek-flash, not gemma's 262,144) is visible where the number is decided.
+
+**Evidence.** Rebuilt the failing session's shape from its own persisted
+messages (445 messages, 128,655 tokens against a 108,168 budget, room
+-20,487): after the guard 100,503 tokens, 6 parts cleared, 7,665 room, fits;
+a second pass reports `cleared=0`. Full suite: 1852 passed, 1 skipped, exit 0.
+ruff clean, mypy clean (89 files), arch_lint unchanged at 98 findings
+(measured against the same tree with the change stashed - same fingerprints).

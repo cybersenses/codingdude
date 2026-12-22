@@ -216,10 +216,10 @@ class FakeRequestContext:  # noqa: D101 - minimal stand-in for the wire seam
     messages: list
 
 
-def _bound_cap(cm):
+def _bound_cap(cm, traced=None, **kwargs):
     from codingdude.run_pipeline import BoundMaxTokens
 
-    return BoundMaxTokens(cm)
+    return BoundMaxTokens(cm, traced, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -249,3 +249,69 @@ async def test_bound_max_tokens_fails_open_on_a_guard_error():
     rctx = FakeRequestContext({"max_tokens": 65_536}, [])
     out = await _bound_cap(BrokenCM()).prepare_model_request(None, rctx)
     assert out is rctx
+
+
+# R109 #477: the floor turned an over-window request into a 1024-token answer
+# budget. Trace 2026-12-22T08:16:36Z: room -386, history 108,554 against a
+# 128,000 window -> `Model token limit (1024) exceeded`.
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_refuses_a_request_that_cannot_be_answered():
+    from codingdude.errors import ContextBudgetExhausted
+
+    cm = ContextManager(model_limit=128_000, reserved=19_832,
+                        windows=(("gemma-4-12b-it", 262_144),
+                                 ("deepseek-flash", 128_000)))
+    history = [FakeMsg(FakePart("x" * 500_000))]  # 125,000 tokens
+    traced: list = []
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    with pytest.raises(ContextBudgetExhausted) as excinfo:
+        await _bound_cap(cm, traced.append).prepare_model_request(None, rctx)
+    message = str(excinfo.value)
+    assert "context budget exhausted" in message
+    assert "108,168" in message  # the history budget, not just the window
+    # The chain is named, so "refused at 128,000 on a 262,144 model" is a
+    # fact the operator can act on rather than a number to hunt for.
+    assert "deepseek-flash 128,000" in message
+    assert "gemma-4-12b-it 262,144" in message
+    over = [e for e in traced if e.get("type") == "CONTEXT_OVER_BUDGET"]
+    assert len(over) == 1
+    assert over[0]["room"] < 0
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_clamps_instead_of_refusing_when_compaction_is_off():
+    # `models.compact_per_request = off` is the operator opting out of
+    # trimming; the provider then arbitrates the over-window request, exactly
+    # as before #477. Refusing there would break an explicit configuration.
+    cm = ContextManager(model_limit=12_691, reserved=6_691)
+    history = [FakeMsg(FakePart("x" * 49_268))]  # 12,317 tokens
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    cap = _bound_cap(cm, refuse_over_budget=False)
+    out = await cap.prepare_model_request(None, rctx)
+    assert out.model_settings["max_tokens"] == 1024  # the floor, as before
+
+
+def test_the_refusal_rides_the_compaction_flag():
+    # The refusal is only safe where the ladder ran: same flag, one home.
+    cm = ContextManager(model_limit=12_691, reserved=6_691)
+    on = context_capabilities(cm, per_request=True)
+    off = context_capabilities(cm, per_request=False)
+    bound_on = [c for c in on if type(c).__name__ == "BoundMaxTokens"][0]
+    bound_off = [c for c in off if type(c).__name__ == "BoundMaxTokens"][0]
+    assert bound_on._refuse_over_budget is True
+    assert bound_off._refuse_over_budget is False
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_never_asks_for_more_than_the_room_left():
+    # 0 < room < floor: the request is still legal, so it goes out — clamped
+    # to the real room, never inflated to the 1,024 floor (which on its own
+    # put the request back over the window).
+    cm = ContextManager(model_limit=12_691, reserved=6_691)  # budget 6,000
+    history = [FakeMsg(FakePart("x" * 23_000))]  # 5,750 -> 250 room left
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    out = await _bound_cap(cm).prepare_model_request(None, rctx)
+    assert out.model_settings["max_tokens"] == 250
+

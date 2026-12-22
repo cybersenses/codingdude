@@ -155,15 +155,15 @@ class MemoryArchiveStore:
     def _candidates(self, terms: list[str]) -> list:
         """The rows the FTS index matches for `terms`, newest first.
 
-        A term keeps only its word characters before it enters the query: the
-        MATCH expression is FTS5 syntax, and a query is free text, so its
-        punctuation (`"`, `-`, `*`) must not reach it as syntax.
+        A term is split into its words before it enters the query: the MATCH
+        expression is FTS5 syntax and a query is free text, so its punctuation
+        (`"`, `-`, `*`, `/`, `.`) must not reach it as syntax - and deleting
+        those characters instead of splitting on them would glue `pre-push`
+        into `prepush`, which no token begins with.
         """
-        match = ' OR '.join(
-            f'"{word}"*'
-            for word in (re.sub(r'\W+', '', term) for term in terms)
-            if word
-        )
+        words = [word for term in terms for word in re.split(r'\W+', term)
+                 if word]
+        match = ' OR '.join(f'"{word}"*' for word in words)
         if not match:
             return []
         return self._db._conn.execute(
