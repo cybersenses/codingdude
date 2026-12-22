@@ -2023,6 +2023,10 @@ The only "background" seam today is the worker's post-run tail, and it is draine
 - ADR #206 — archival, never lossy: the original is retained.
 - ADR #207 — the compactor is a server loop, not the worker.
 
+## Note on #475
+
+Ticket #475 (multi-subject indexing) was filed under this item while it ran but is not part of the Direction above, and it is still open — leaving it here would make this item's done status false. It therefore lives under R110, which is where the archive's recall quality is now tracked.
+
 ## R108 — Per-model thinking depth: forward the thinking level and clamp it to each model's accepted reasoning efforts
 **Status:** done
 
@@ -2067,3 +2071,20 @@ dropped, because tool-call/result pairing must survive history validation.
 2. **Traceability:** Every archived entry maintains a reference to its original 'Hot' turn ID.
 3. **Lazy Retrieval:** Retrieval from the archive is agent-initiated; it does not auto-inject every turn, preserving the context budget.
 4. **Audit Trail:** The `MemoryArchiveStore` must track the "Compaction Ratio" and "Lossy/Lossless" flags for each entry.
+
+## R110 — Archive recall quality: multi-subject indexing (R107 follow-on)
+**Status:** open
+
+R107 shipped and is done: the archive, the background compactor, and the `memory-recall` skill with the `recall` / `open_archive` tools all exist. Ticket #475 was filed under it while that work ran, but R107's own Direction never covered it — this is recall *quality*, not the archive itself — so the ticket is re-parented here and R107's done status stays true.
+
+## Problem
+
+An archive row carries one `subject`, derived from the compacted text by `subject_of` (src/codingdude/memory_compactor.py:89). A turn about "deepseek 400 on a 128k window" is filed under one headline, and #476's FTS index searches exactly two columns — that subject and the digest (src/codingdude/db.py:269) — so the memory is only reachable by words that survived into those two fields.
+
+## Direction
+
+Per tech design #11 (still draft): a `memory_subjects` join table keyed on (archive_id, subject), `subject_of` returning several deterministic LLM-free subjects with a cap, the store's search accepting a list, and the `memory-recall` skill taking `subjects`.
+
+## Open question, not a defect
+
+Recall already works — #476 turned it into an indexed lookup rather than a table scan. The gap this item addresses is finding a memory whose headline words differ from the words the agent will search with. Whether that miss rate justifies a second table and a wider extraction is unmeasured: no miss count exists yet, so the first step is a probe over the live archive, not the schema change.
