@@ -359,6 +359,10 @@ def test_local_reasoning_efforts_known_and_unknown():
     from codingdude.config import local_reasoning_efforts
 
     assert local_reasoning_efforts('Ternary-Bonsai-2.5-27B-PTQ1_0-mtp') == frozenset({'low', 'medium', 'xhigh'})
+    # gemma 4 12B on the magnitude framework advertises none|high only.
+    assert local_reasoning_efforts(
+        'hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf'
+    ) == frozenset({'none', 'high'})
     assert local_reasoning_efforts('some-other-model') is None
     assert local_reasoning_efforts('') is None
 
@@ -450,3 +454,42 @@ def test_bonsai_profile_clamps_thinking_to_accepted_efforts(monkeypatch):
     }
     for level, expected in resolved.items():
         assert resolve_openai_thinking_effort(level, model.profile, supports_max=False) == expected
+
+
+#: The magnitude framework serving gemma 4 12B (12B Q4, 262144-token window).
+MAGNITUDE_URL = 'http://127.0.0.1:10100/inference/v1'
+GEMMA_MODEL = 'hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf'
+
+
+def _gemma_model():
+    from codingdude.engine import _model_from_name
+
+    return _model_from_name(
+        'magnitude:' + GEMMA_MODEL, None,
+        providers={'magnitude': ProviderDef(base_url=MAGNITUDE_URL)},
+    )
+
+
+def test_gemma_profile_pins_magnitude_local_model():
+    """The magnitude-served gemma 4 12B is a declared local model: its accepted
+    efforts are pinned and the unified `thinking` setting reaches the request
+    (R108 #472). The model id carries its own colon, so the provider prefix
+    split must not eat it."""
+    from codingdude.run_pipeline import supports_thinking
+
+    model = _gemma_model()
+    assert model.model_name == GEMMA_MODEL
+    assert model.profile['openai_reasoning_efforts'] == frozenset({'none', 'high'})
+    assert model.profile['supports_thinking'] is True
+    assert supports_thinking(model) is True
+
+
+def test_gemma_profile_clamps_thinking_to_advertised_efforts():
+    """gemma advertises none|high only: every level above off clamps to high
+    (its own default) and off reaches the wire as none (R108 #472)."""
+    from pydantic_ai.models.openai._reasoning import resolve_openai_thinking_effort
+
+    model = _gemma_model()
+    for level in (True, 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+        assert resolve_openai_thinking_effort(level, model.profile, supports_max=False) == 'high'
+    assert resolve_openai_thinking_effort(False, model.profile, supports_max=False) == 'none'

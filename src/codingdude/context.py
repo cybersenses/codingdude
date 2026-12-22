@@ -115,15 +115,35 @@ def bare_model_name(name: str) -> str:
     return str(name).split(':', 1)[-1].strip().lower()
 
 
+def same_model(a: str, b: str) -> bool:
+    """Do two model names denote the same model?
+
+    Config and the probe cache speak `provider:model` (`magnitude:hf:unsloth/x`)
+    while a resolved model reports its bare id — which may itself contain a
+    colon (`hf:unsloth/x`), so stripping the first segment from both sides is
+    not enough: `bare_model_name('hf:unsloth/x')` is `unsloth/x`, which no
+    longer equals the key's bare form `hf:unsloth/x` and made the probed window
+    inert for such a model. A name equals another when, lowercased, they are
+    identical or one is the other behind a single `provider:` segment.
+    """
+    left, right = str(a).strip().lower(), str(b).strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return left.endswith(':' + right) or right.endswith(':' + left)
+
+
 def _match_window(name: str, mapping: dict | None) -> int | None:
     """The window for `name` from a name-keyed map, matched on bare names.
 
-    Exact bare match first (a definitive answer, so it returns immediately),
-    then the longest key that is a substring of the bare name — the
-    "any unique substring" rule, most specific first. Both sides are compared
-    bare because config and the probe cache speak `provider:model` while the
-    resolved model reports only the model id (`override_applies` relies on the
-    same normalisation).
+    Exact match first (`same_model`, so a colon inside the model id survives) —
+    a definitive answer, so it returns immediately — then the longest key that
+    is a substring of the bare name: the "any unique substring" rule, most
+    specific first (`qwen3-8b` inside `fallback:qwen3-8b,deepseek-flash`). Both
+    sides are compared bare because config and the probe cache speak
+    `provider:model` while the resolved model reports only the model id
+    (`override_applies` relies on the same normalisation).
     """
     if not mapping:
         return None
@@ -133,7 +153,7 @@ def _match_window(name: str, mapping: dict | None) -> int | None:
         key_bare = bare_model_name(key)
         if not key_bare:
             continue
-        if key_bare == bare:
+        if same_model(key, name):
             return window
         if key_bare in bare and (best is None or len(key_bare) > best[0]):
             best = (len(key_bare), window)
@@ -522,6 +542,11 @@ DEFAULT_PART_CHARS = 8000
 _MIDDLE_MARK = "\n...[middle dropped]...\n"
 #: What an old assistant text part is replaced with (#463).
 ASSISTANT_STUB = "[earlier assistant text cleared to reclaim context]"
+#: What an old thinking part is replaced with (#474). Measured on a live
+#: session: thinking was 56,992 of a 103,767-token history and 49,170 of the
+#: 74,980 tokens older than the keep window, so it is the only pool large
+#: enough to make the guard's budget reachable.
+THINKING_STUB = "[earlier thinking cleared to reclaim context]"
 #: Share of the window a post-overflow trim aims to leave occupied (#466).
 #: The provider refuses a request that leaves nothing to answer in, so a trim
 #: that lands exactly at the window would be refused for the next reason.
@@ -584,7 +609,7 @@ def mechanical_compact(
     max_part_chars: int | None = None,
     force: bool = False,
 ) -> tuple[list, int]:
-    """LLM-free per-request compaction: stub/truncate oversized tool returns.
+    """LLM-free per-request compaction: stub/truncate what the window cannot hold.
 
     Called when `cm.usage(messages).needs_compaction` before a model
     request (R91 #337). A token-budget walk from the newest message
@@ -597,20 +622,61 @@ def mechanical_compact(
     tool-return part is truncated to `max_part_chars` — the caller's cap when
     given, else `_part_cap`'s budget-derived one — with a marker
     regardless of age; assistant text older than the budget becomes
-    `ASSISTANT_STUB`. Parts are never dropped — tool-call/result pairing
-    must survive pydantic-ai's history validation — and user-prompt parts
-    stay verbatim wherever they sit. The input list and its messages are
-    not mutated.
+    `ASSISTANT_STUB`, and unsigned thinking older than it becomes
+    `THINKING_STUB` (#474). Parts are never dropped — tool-call/result pairing
+    must survive pydantic-ai's history validation.
+
+    R109 #477 adds the last two rungs of that ladder, because #474's left the
+    guard with nothing to reclaim while the history kept growing:
+
+    - An old `user-prompt` that is *itself* oversized is truncated to the same
+      cap (head+tail, never stubbed). On the measured session user prompts
+      were 86% of the history and the only pool left after thinking was
+      reclaimed, so the pass reported a firing every request and reclaimed
+      nothing while the request went out over the window. The newest message
+      — the turn being served — is never truncated.
+    - The keep window is then *escalated* (halved, down to
+      `_KEEP_SCALE_FLOOR`) while the history is still over the budget, so a
+      protected tail that alone exceeds the budget can still be reached.
+      Escalation stops as soon as the history fits — the trigger is a
+      tidiness threshold, the budget is the wall.
+
+    The input list and its messages are not mutated.
 
     `force` skips the `needs_compaction` gate (#466): after a provider has
     rejected a request the estimate is known to be low, so "it fits" is
     precisely the answer that cannot be trusted.
 
-    Returns (new_messages, cleared_count).
+    Returns (new_messages, cleared_count) — `cleared_count` counts messages
+    the pass actually changed, so a firing that reclaimed nothing reports 0.
     """
     if not force and not cm.usage(messages).needs_compaction:
         return messages, 0
-    keep_budget = cm.available * keep_budget_fraction
+    out = messages
+    cleared_total = 0
+    for scale in _KEEP_SCALE_LADDER:
+        keep_budget = cm.available * keep_budget_fraction * scale
+        out, cleared = _compact_pass(out, cm, keep_budget, max_part_chars)
+        cleared_total += cleared
+        if cm.total_tokens(out) <= cm.available:
+            break
+    return out, cleared_total
+
+
+#: Keep-window escalation steps (#477): the pass runs at the caller's fraction
+#: first and is retried smaller only while the history is still over the
+#: budget. Halving reaches a 3% keep window in four extra passes — bounded, and
+#: every extra pass only happens on a history the provider would have rejected.
+_KEEP_SCALE_LADDER: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125, 0.0625)
+
+
+def _compact_pass(
+    messages,
+    cm: ContextManager,
+    keep_budget: float,
+    max_part_chars: int | None,
+) -> tuple[list, int]:
+    """One walk of the history: reclaim what `keep_budget` leaves outside."""
     cap_chars = (
         max_part_chars if max_part_chars is not None
         else _part_cap(messages, cm, keep_budget)
@@ -628,40 +694,17 @@ def mechanical_compact(
         budget_start = 0
     out: list = []
     cleared = 0
+    last = len(messages) - 1
     for i, msg in enumerate(messages):
-        parts = list(getattr(msg, "parts", []))
         new_parts = []
         changed = False
-        for part in parts:
-            kind = getattr(part, "part_kind", "")
-            content = getattr(part, "content", None)
-            if kind == "text" and isinstance(content, str) and content:
-                # #463: assistant narration is the other unbounded region — the
-                # walk above only ever reclaimed tool returns, so a history
-                # whose bulk was model prose overflowed with the guard silent.
-                # Older-than-the-window only: the recent messages carry the
-                # live turn and keep their text verbatim.
-                if i < budget_start:
-                    new_parts.append(_replaced_part(part, ASSISTANT_STUB))
-                    changed = True
-                else:
-                    new_parts.append(part)
-                continue
-            if kind != "tool-return" or not isinstance(content, str):
-                new_parts.append(part)
-                continue
-            if len(content) > cap_chars:
-                new_parts.append(
-                    _replaced_part(
-                        part, head_tail(content, cap_chars) + _TRUNCATED_MARK
-                    )
-                )
+        for part in getattr(msg, "parts", []):
+            new_part = _reclaim_part(
+                part, i < budget_start, cap_chars, live=(i == last),
+            )
+            if new_part is not part:
                 changed = True
-            elif i < budget_start:
-                new_parts.append(_replaced_part(part, CLEARED_STUB))
-                changed = True
-            else:
-                new_parts.append(part)
+            new_parts.append(new_part)
         if changed:
             cleared += 1
             out.append(_cloned_message(msg, new_parts))
@@ -670,8 +713,83 @@ def mechanical_compact(
     return out, cleared
 
 
+def _reclaim_part(part, outside_window: bool, cap_chars: int,
+                  live: bool = False):
+    """The part to send instead of `part`, or `part` itself when it stays.
+
+    Returning the SAME object is what makes `cleared` honest (#477): the pass
+    runs on every request, and a part that is already its stub is not work.
+    `live` marks the newest message — the turn being served.
+    """
+    kind = getattr(part, "part_kind", "")
+    content = getattr(part, "content", None)
+    if kind == "text" and isinstance(content, str) and content:
+        # #463: assistant narration is the other unbounded region — the walk
+        # only ever reclaimed tool returns, so a history whose bulk was model
+        # prose overflowed with the guard silent. Older-than-the-window only:
+        # the recent messages carry the live turn and keep their text verbatim.
+        if outside_window:
+            return _replaced_part(part, ASSISTANT_STUB)
+        return part
+    if kind == "thinking":
+        # #474: the guard counted thinking in the budget but had no branch to
+        # reclaim it, so on a measured session it cleared 59 parts and
+        # reclaimed ~3 tokens a request while 49,170 tokens of old thinking sat
+        # untouched. Signed thinking is left alone: Anthropic, Bedrock and
+        # Google validate the signature against the text, so rewriting it
+        # invalidates the replay.
+        if (
+            outside_window
+            and isinstance(content, str)
+            and content
+            and not getattr(part, "signature", None)
+        ):
+            return _replaced_part(part, THINKING_STUB)
+        return part
+    if kind == "user-prompt":
+        # #477: user intent is never stubbed, but an old prompt that is itself
+        # oversized is the pool the ladder had no rung for — on the measured
+        # session it was everything left after thinking was reclaimed. The
+        # live turn is the exception: mangling the request being answered is
+        # not a trim, it is a silent misread — that prompt is a refusal
+        # (ContextBudgetExhausted), not a truncation.
+        if outside_window and not live and isinstance(content, str):
+            truncated = _truncate_to_cap(content, cap_chars)
+            if truncated is not None:
+                return _replaced_part(part, truncated)
+        return part
+    if kind != "tool-return" or not isinstance(content, str):
+        return part
+    truncated = _truncate_to_cap(content, cap_chars)
+    if truncated is not None:
+        return _replaced_part(part, truncated)
+    if outside_window:
+        return _replaced_part(part, CLEARED_STUB)
+    return part
+
+
+def _truncate_to_cap(content: str, cap_chars: int) -> str | None:
+    """`content` head+tail'd to `cap_chars`, or None when it already fits.
+
+    A part that already carries `_TRUNCATED_MARK` is left alone (#477): the
+    guard runs on every request, and re-truncating a truncated part erodes it
+    a little further each time while reporting work that was never done.
+    """
+    if len(content) <= cap_chars or content.endswith(_TRUNCATED_MARK):
+        return None
+    return head_tail(content, cap_chars) + _TRUNCATED_MARK
+
+
 def _replaced_part(part, text: str):
-    """A copy of `part` carrying `text` as its content (type preserved)."""
+    """A copy of `part` carrying `text` as its content (type preserved).
+
+    Returns `part` unchanged when it already carries that text (#477): the
+    guard runs on every request, and re-stubbing a part that is already its
+    stub is what made a no-op pass look like work (`cleared: 384` on a trace
+    whose before and after token counts differed by 2).
+    """
+    if getattr(part, "content", None) == text:
+        return part
     clone = copy.copy(part)
     clone.content = text
     return clone

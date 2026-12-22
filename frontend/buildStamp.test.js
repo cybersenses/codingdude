@@ -15,9 +15,13 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 // #364: a stamp that cannot distinguish a clean build from a dirty one lies
 // about provenance. These pin the four states the build can be in.
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { gitSha } from './buildStamp'
+import { BUNDLE_INPUT_PATHS, gitSha, writeBuildStamp } from './buildStamp'
 
 const SHA = 'abc1234'
 
@@ -56,6 +60,20 @@ describe('gitSha', () => {
     expect(calls[1]).toContain('status --porcelain')
   })
 
+  it('scopes the dirty probe to the bundle inputs (#382)', () => {
+    // Unscoped, the flag answered "is the repo clean?", so a ROADMAP.md edit
+    // stamped a byte-identical UI build `<sha>-dirty`.
+    const { exec, calls } = fakeGit()
+    gitSha(exec)
+    expect(calls[1]).toBe(`git status --porcelain -- ${BUNDLE_INPUT_PATHS.join(' ')}`)
+  })
+
+  it('probes the sources Vite compiles rather than the whole tree', () => {
+    expect(BUNDLE_INPUT_PATHS).toContain('src')
+    expect(BUNDLE_INPUT_PATHS).toContain('index.html')
+    expect(BUNDLE_INPUT_PATHS).not.toContain('.')
+  })
+
   it('says "unknown" instead of blanking when git cannot be run', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     expect(gitSha(fakeGit({ failOn: 'rev-parse' }).exec)).toBe('unknown')
@@ -66,5 +84,18 @@ describe('gitSha', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     expect(gitSha(fakeGit({ sha: '' }).exec)).toBe('unknown')
     expect(warn).toHaveBeenCalled()
+  })
+})
+
+describe('writeBuildStamp', () => {
+  it('writes the same stamp where the server can read it (#382)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codingdude-stamp-'))
+    try {
+      writeBuildStamp(dir, { sha: 'abc1234-dirty', builtAt: '2026-12-21T07:00:00Z' })
+      const onDisk = JSON.parse(readFileSync(join(dir, 'build-stamp.json'), 'utf-8'))
+      expect(onDisk).toEqual({ sha: 'abc1234-dirty', built_at: '2026-12-21T07:00:00Z' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

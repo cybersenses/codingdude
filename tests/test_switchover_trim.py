@@ -136,13 +136,14 @@ async def test_it_falls_back_to_the_run_model_without_an_extraction_slot(home):
 
 
 async def test_an_unreclaimable_history_is_reported_not_silently_dropped(home):
-    """A prompt bigger than the window says so, instead of looking like a no-op.
+    """A history the ladder cannot land says so, instead of looking like a no-op.
 
     Two turns whose user prompts alone exceed the budget: the ladder has
-    nothing summarisable (a two-message history is below its floor), and
-    `mechanical_compact` may not touch user intent. Returning "unchanged" is
-    correct — but the trace must carry the verdict, otherwise the operator's
-    next signal is a provider 400.
+    nothing summarisable (a two-message history is below its floor), and the
+    only prompt it may trim is the OLD one — the live turn is never truncated
+    (#477), so what is left of the history still does not fit. That verdict
+    must reach the trace, otherwise the operator's next signal is a provider
+    400 naming a number they never chose.
     """
     calls: list = []
     services = _services(home, extraction_model=_reply(calls))
@@ -156,12 +157,13 @@ async def test_an_unreclaimable_history_is_reported_not_silently_dropped(home):
         history, _reply([]), None, 'session', cm=cm, traced=events.append,
     )
 
-    assert not changed
-    assert trimmed == history
-    assert not calls                     # nothing summarisable
+    assert changed                        # the old prompt was trimmed
+    assert trimmed[-1] == history[-1]     # the turn being served is intact
+    assert len(trimmed[0].parts[0].content) < 40_000
+    assert not calls                      # nothing summarisable
     report = _trimmed(events)[-1]
     assert report['fits'] is False
-    assert report['after_tokens'] == report['before_tokens']
+    assert report['after_tokens'] < report['before_tokens']
 
 
 async def test_a_history_that_fits_is_left_alone(home):

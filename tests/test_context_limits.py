@@ -247,6 +247,62 @@ def test_a_bare_key_matches_a_prefixed_name_and_vice_versa():
     ) == 24_576
 
 
+#: The magnitude framework's model id carries its own colon (`hf:unsloth/...`).
+GEMMA_ID = 'hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf'
+MAGNITUDE_MODELS = (
+    200,
+    json.dumps({'data': [{
+        'id': GEMMA_ID,
+        'context_length': 262_144,
+        'top_provider': {'max_completion_tokens': 32_768},
+    }]}),
+)
+
+
+def test_a_colon_bearing_model_id_still_resolves_its_probed_window():
+    """A model id carrying its own colon is not made unfindable by the
+    provider-prefix strip: `bare_model_name('hf:unsloth/x')` is `unsloth/x`,
+    which matched no key, so the probed window was inert and the model fell
+    back to DEFAULT_MODEL_LIMIT (measured on gemma 4 12B via magnitude:
+    probed 262144, lookup answered 128000).
+    """
+    lineup = ModelLineup(
+        main='magnitude:' + GEMMA_ID,
+        subagent='deepseek:deepseek-flash',
+        fallback='deepseek:deepseek-flash',
+    )
+    measured = prime_context_lengths(
+        lineup,
+        {'magnitude': FakeProvider('http://127.0.0.1:10100/inference/v1')},
+        transport=_transport({'/models': MAGNITUDE_MODELS}),
+    )
+    assert measured == {'magnitude:' + GEMMA_ID: 262_144}
+    # The run seam hands `model_limit_for` the resolved BARE model name.
+    assert model_limit_for(GEMMA_ID) == 262_144
+    # The operator map answers for either shape of the name.
+    assert explicit_model_limit(GEMMA_ID, {'magnitude:' + GEMMA_ID: 49_152}) == 49_152
+    assert explicit_model_limit('magnitude:' + GEMMA_ID, {'hf:unsloth': 49_152}) == 49_152
+
+
+def test_override_applies_to_a_colon_bearing_main_model():
+    """`models.context_limit` is scoped to the configured main model; that
+    scoping compares names, so it must survive a colon inside the model id."""
+    from codingdude.run_pipeline import override_applies
+
+    assert override_applies('magnitude:' + GEMMA_ID, GEMMA_ID) is True
+    assert override_applies('magnitude:' + GEMMA_ID, 'deepseek-flash') is False
+
+
+def test_same_model_matches_behind_one_provider_segment_only():
+    from codingdude.context import same_model
+
+    assert same_model('magnitude:' + GEMMA_ID, GEMMA_ID) is True
+    assert same_model(GEMMA_ID, 'magnitude:' + GEMMA_ID) is True
+    assert same_model('local:Qwen3-8B', 'qwen3-8b') is True
+    assert same_model(GEMMA_ID, 'gemma-4-12b') is False
+    assert same_model('', GEMMA_ID) is False
+
+
 def test_an_explicit_map_still_beats_a_measured_window():
     """Escape hatch: a server that advertises more than you want to budget."""
     lineup = ModelLineup(

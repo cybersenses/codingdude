@@ -31,15 +31,18 @@ ownership moves, not behavior changes.
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
 from .agent_caps import ONE_SHOT, cache_capabilities
 from .context import DEFAULT_PART_CHARS, ContextManager, mechanical_compact
+from .errors import ContextBudgetExhausted
 
 logger = logging.getLogger(__name__)
 
@@ -347,18 +350,22 @@ def context_manager_for(
     from .context import model_limit_for
 
     models = services.config.models
-    windows = tuple(
-        (
+    # `chain` may repeat the primary (a configuration where the fallback is the
+    # same model as `main`): a repeated name resolves to the same window, so
+    # one entry is the fact. Observed live as
+    # `windows: [['deepseek-flash', 128000], ['deepseek-flash', 128000]]` in
+    # CONTEXT_MAX_TOKENS — a chain that changes nothing, reported as a chain.
+    seen: dict[str, int] = {}
+    for name in (model_name, *chain):
+        if name in seen:
+            continue
+        seen[name] = model_limit_for(
             name,
-            model_limit_for(
-                name,
-                models.context_limit
-                if override_applies(models.main, name) else None,
-                models.context_limits,
-            ),
+            models.context_limit
+            if override_applies(models.main, name) else None,
+            models.context_limits,
         )
-        for name in (model_name, *chain)
-    )
+    windows = tuple(seen.items())
     return ContextManager(
         model_limit=min(window for _, window in windows),
         windows=windows,
@@ -380,11 +387,9 @@ def override_applies(configured_main: str | None, model_name: str) -> bool:
     reports a bare name (`qwen3-8b`) where config has `local:qwen3-8b`, so
     names are compared after the provider prefix.
     """
-    from .context import bare_model_name, known_model_limit
+    from .context import known_model_limit, same_model
 
-    if configured_main and bare_model_name(configured_main) == bare_model_name(
-        model_name
-    ):
+    if configured_main and same_model(configured_main, model_name):
         return True
     return known_model_limit(model_name) is None
 
@@ -503,6 +508,117 @@ def _bounded_output_capabilities() -> list:
     ]
 
 
+#: Floor for a clamped completion budget (#474). Below this a request cannot
+#: produce an answer worth sending, but a zero/negative `max_tokens` would be
+#: rejected by the provider for a visibly different reason than the real one.
+_MIN_COMPLETION_TOKENS = 1024
+
+
+class BoundMaxTokens(AbstractCapability[Any]):
+    """Clamp `max_tokens` to the room the window has left (#474).
+
+    `PromptAssembler.model_settings` asks for a flat 65,536 completion tokens
+    whatever the prompt weighs. In the measured failure (2026-12-21T04:41:12Z,
+    session 2bec7ce1) history 122,248 plus overhead 17,840 went out against a
+    128,000 window, so the room left for an answer was a fraction of what was
+    requested: the model spent it thinking, stopped on `length` with nothing
+    to say, and pydantic-ai raised `OutputTokenLimitExceeded` naming 65,536 -
+    a number the operator never chose and cannot find in their config.
+
+    R109 #477: `room` can also be NEGATIVE, and the floor then sent the doomed
+    request anyway with `max_tokens: 1024` — the model spent it thinking,
+    stopped on `length`, and the operator was told `Model token limit (1024)
+    exceeded` (trace 08:16:36Z: `room: -386, history_tokens: 108,554`). Two
+    changes: a `max_tokens` is never set above the room that is left, and a
+    request with no room at all is refused with the numbers.
+    `ContextBudgetExhausted` is the one exception to the fail-open contract -
+    it is a deliberate refusal, not a guard error.
+
+    `prepare_model_request` is the documented seam: it runs once per attempt,
+    after the serving model is known, and its changes shape the wire request
+    without persisting to history. Fail-open like the other context guards -
+    a guard error must not kill a run.
+    """
+
+    id: str | None = 'bound_max_tokens'
+
+    def __init__(self, cm: ContextManager, traced=None,
+                 refuse_over_budget: bool = True):
+        self._cm = cm
+        self._traced = traced
+        #: Only a compaction-enabled run may refuse (#477): with
+        #: `models.compact_per_request = off` the operator opted out of
+        #: trimming, so the provider arbitrates the over-window request.
+        self._refuse_over_budget = refuse_over_budget
+
+    def _bound(self, request_context):
+        settings = request_context.model_settings or {}
+        used = self._cm.total_tokens(request_context.messages)
+        room = self._cm.model_limit - self._cm.reserved - used
+        if room <= 0 and self._refuse_over_budget:
+            # #477: the request is already over the window and the mechanical
+            # ladder has nothing left to reclaim. Clamping to the floor and
+            # sending it produces `Model token limit (1024) exceeded` after
+            # burning a full prefill on an answer that cannot arrive; refuse
+            # here, where the numbers are still ours to name.
+            if self._traced:
+                self._traced({
+                    'type': 'CONTEXT_OVER_BUDGET',
+                    'history_tokens': used,
+                    'reserved_tokens': self._cm.reserved,
+                    'model_limit': self._cm.model_limit,
+                    'room': room,
+                    'windows': [[name, window] for name, window
+                                in self._cm.windows],
+                })
+            raise ContextBudgetExhausted(
+                history_tokens=used,
+                reserved_tokens=self._cm.reserved,
+                model_limit=self._cm.model_limit,
+                room=room,
+                floor=_MIN_COMPLETION_TOKENS,
+                windows=self._cm.windows,
+            )
+        requested = settings.get('max_tokens')
+        if not requested:
+            return request_context
+        # Never ask for more than the room that is left: a floor applied above
+        # `room` is what put a number in the provider's error that the operator
+        # never chose. The floor is only consulted when nothing is left at all
+        # (the guard-opt-out path, where the provider arbitrates).
+        allowed = min(requested, room if room > 0 else _MIN_COMPLETION_TOKENS)
+        if allowed >= requested:
+            return request_context
+        if self._traced:
+            self._traced({
+                'type': 'CONTEXT_MAX_TOKENS',
+                'requested': requested,
+                'allowed': allowed,
+                'room': room,
+                'history_tokens': used,
+                'reserved_tokens': self._cm.reserved,
+                'model_limit': self._cm.model_limit,
+                'windows': [[name, window] for name, window
+                            in self._cm.windows],
+            })
+        return replace(
+            request_context,
+            model_settings={**settings, 'max_tokens': allowed},
+        )
+
+    async def prepare_model_request(self, ctx, request_context):
+        try:
+            return self._bound(request_context)
+        except ContextBudgetExhausted:
+            # Not a guard error: a deliberate refusal to send a request that
+            # provably cannot be answered (#477). It must reach the operator
+            # with its numbers instead of being swallowed into a fail-open.
+            raise
+        except Exception as exc:  # noqa: BLE001 - guard must not kill runs
+            logger.warning('max_tokens bound skipped (guard error): %s', exc)
+            return request_context
+
+
 def context_capabilities(
     cm: ContextManager, traced: Callable[[dict], None] | None = None, *,
     per_request: bool = True, models=None,
@@ -515,9 +631,10 @@ def context_capabilities(
       processor is fail-open: a guard error degrades to sending the
       history unchanged, it never kills a run. Every firing emits a
       CONTEXT_COMPACTED trace event (plain dict, like CONTEXT_USAGE);
-      `cleared` counts stubbed/truncated messages, and a firing that
-      reclaimed nothing still reports — silence would hide a history
-      drifting toward the provider 400 this guard exists to stop.
+      `cleared` counts messages the pass actually changed (#477), and a
+      firing that reclaimed nothing still reports `cleared: 0` — silence
+      would hide a history drifting toward the provider 400 this guard
+      exists to stop.
       Thresholds come from `cm`, so a run that reserved its per-request
       overhead (R106) compacts against the remaining budget, not the window.
     - Caching: the `RUN` profile from `agent_caps` — unified `cache`
@@ -546,11 +663,14 @@ def context_capabilities(
                         'reserved_tokens': before.reserved_tokens,
                         'history_budget': cm.available,
                     })
-                    if after.needs_compaction:
+                    if after.total_tokens > cm.available:
+                        # Over the BUDGET, not merely over the trigger: a
+                        # history that fits is a success however tidily it
+                        # sits, and #477 made the pass escalate until it does.
                         logger.warning(
                             'per-request compaction insufficient: ~%s tokens '
-                            'vs budget %s of window %s (bulk outside tool '
-                            'returns is not reclaimed)',
+                            'vs budget %s of window %s (the remaining pool is '
+                            'the live turn or a signed part)',
                             after.total_tokens, cm.available,
                             before.model_limit,
                         )
@@ -562,6 +682,7 @@ def context_capabilities(
                 return messages
 
         caps.append(ProcessHistory(_guard))
+    caps.append(BoundMaxTokens(cm, traced, refuse_over_budget=per_request))
     caps.extend(cache_capabilities(models))
     caps.extend(_bounded_output_capabilities())
     return caps

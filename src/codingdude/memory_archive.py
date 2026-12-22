@@ -29,6 +29,8 @@ conversation history part. The history form goes stale when
 archive id the stub carries, `source_ref` is bookkeeping only.
 """
 
+import re
+
 from pydantic_ai.toolsets import FunctionToolset
 
 from .db import utc_now_iso as _now
@@ -107,6 +109,12 @@ class MemoryArchiveStore:
                workdir: str | None = None, limit: int = 10) -> list[dict]:
         """Entries whose subject or digest matches `query`, newest first.
 
+        Candidates come from the FTS index over (subject, digest) (#476), so a
+        query costs an index lookup instead of a scan of the whole archive.
+        A term matches as a word prefix there, while the ranking below still
+        counts the query terms literally present, so the order of results is
+        the one this method has always returned.
+
         Scope follows `MemoryStore.retrieve`: `workdir=None` searches every
         project, a workdir searches global entries (`workdir IS NULL`) plus
         its own, so one project's archive cannot leak into another.
@@ -114,20 +122,18 @@ class MemoryArchiveStore:
         Returns the machine-readable tier only; `original` is deliberately
         absent - `open` is the one way back to it.
         """
-        rows = self._db._conn.execute(
-            'SELECT id, source, kind, subject, digest, workdir, created_at'
-            ' FROM memory_archive ORDER BY created_at DESC, id DESC'
-        ).fetchall()
-        if kind is not None:
-            rows = [r for r in rows if r['kind'] == kind]
-        if workdir is not None:
-            rows = [r for r in rows if r['workdir'] in (None, workdir)]
         terms = [t.lower() for t in query.split() if len(t) > 2]
         if not terms and query.strip():
             # All tokens were short ('uv pip') - match the raw query so a
             # lookup does not falsely report no matches (same rule as
             # MemoryStore.retrieve).
             terms = [query.strip().lower()]
+
+        rows = self._candidates(terms) if terms else self._newest()
+        if kind is not None:
+            rows = [r for r in rows if r['kind'] == kind]
+        if workdir is not None:
+            rows = [r for r in rows if r['workdir'] in (None, workdir)]
 
         def score(row) -> tuple[int, str]:
             hay = f"{row['subject']} {row['digest']}".lower()
@@ -138,6 +144,36 @@ class MemoryArchiveStore:
         if terms:
             ranked = [r for r in ranked if score(r)[0] > 0]
         return [dict(r) for r in ranked[:limit]]
+
+    def _newest(self) -> list:
+        """The whole archive, newest first - what an empty query returns."""
+        return self._db._conn.execute(
+            'SELECT id, source, kind, subject, digest, workdir, created_at'
+            ' FROM memory_archive ORDER BY created_at DESC, id DESC'
+        ).fetchall()
+
+    def _candidates(self, terms: list[str]) -> list:
+        """The rows the FTS index matches for `terms`, newest first.
+
+        A term is split into its words before it enters the query: the MATCH
+        expression is FTS5 syntax and a query is free text, so its punctuation
+        (`"`, `-`, `*`, `/`, `.`) must not reach it as syntax - and deleting
+        those characters instead of splitting on them would glue `pre-push`
+        into `prepush`, which no token begins with.
+        """
+        words = [word for term in terms for word in re.split(r'\W+', term)
+                 if word]
+        match = ' OR '.join(f'"{word}"*' for word in words)
+        if not match:
+            return []
+        return self._db._conn.execute(
+            'SELECT id, source, kind, subject, digest, workdir, created_at'
+            ' FROM memory_archive'
+            ' WHERE id IN (SELECT rowid FROM memory_archive_fts'
+            '               WHERE memory_archive_fts MATCH ?)'
+            ' ORDER BY created_at DESC, id DESC',
+            (match,),
+        ).fetchall()
 
     def open(self, archive_id: int) -> dict | None:
         """The full entry, `original` included - the only path to the

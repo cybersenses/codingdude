@@ -1954,6 +1954,70 @@ reverted, `tests/test_otel.py` passes in full. `urlparse(...).port` raises
 `ValueError` for both `http://127.0.0.1:abc` and `:99999`, and
 `collector_reachable` now answers `False` for each.
 
+## #382 - the build stamp answers about the bundle, and the bundle is tied to HEAD
+
+**Problem.** Two ways the footer stamp misdescribed the running code (R104).
+(a) `gitSha` ran `git status --porcelain` with no pathspec, so it answered "is
+the repo clean?" rather than "does this bundle match the commit it names": a
+ROADMAP bookkeeping edit stamped a byte-identical UI build `-dirty`. (b)
+`frontend/dist` is gitignored and built on demand, so nothing tied the served
+bundle to HEAD - after a merge the stamp went on naming the old commit until
+somebody rebuilt by hand. The stamp could cry dirty on a clean UI and name a
+commit that was not the code being served.
+
+**Design - scope the probe, publish the stamp.**
+
+1. *Scope* (`frontend/buildStamp.js`): `BUNDLE_INPUT_PATHS` is the list of
+   things Vite compiles, copies or reads (the sources, the `public` tree, the
+   HTML entry, and the configs), and the probe is
+   `git status --porcelain -- <those>` run with `cwd` pinned to the frontend
+   root, because pathspecs are relative to git's cwd and the build may be
+   started from either the repo root or `frontend/`. `-dirty` therefore means
+   "this bundle's inputs differ from `<sha>`".
+2. *Publish* (same module): `writeBuildStamp(outDir, {sha, builtAt})` writes a
+   build-stamp.json sidecar next to the index.html the build produced. Vite
+   inlines `__GIT_SHA__` into hashed JS where the server cannot read it, so the
+   sidecar is where the same value becomes machine-readable; `vite.config.js`
+   computes the stamp once and feeds both readers (the `define` block and a
+   `writeBundle` plugin), so there is still one stamp builder.
+3. *Observe* (`server._ui_stamp`): `/health` gains a `ui` object - the bundle's
+   `sha`, its `built_at`, and `stale`, which is the comparison of the stamp's
+   base sha (a `-dirty` suffix stripped) against `_git_sha()`. `None` when
+   there is no sidecar, and `stale` is `None` when either side is unknown
+   (the build stamps the literal `unknown` when git could not be run).
+
+**Impact - checked upstream and downstream.**
+
+| touched | upstream (who calls it) | downstream (what it calls) |
+| --- | --- | --- |
+| `buildStamp.gitSha` | `vite.config.js` define block | `execSync` with an added pathspec and cwd; same return shape |
+| `buildStamp.writeBuildStamp` | the `writeBundle` plugin in `vite.config.js` | `node:fs`; writes one file into the build output |
+| `server._ui_stamp` | `/health` only | reads the sidecar; never raises, missing/unparseable is `None` |
+| `/health` payload | the UI, the CLI status probe, tests | additive `ui` key; existing keys unchanged |
+
+Seams reused rather than reinvented: `_frontend_dist()` and `_test_app` from
+`tests/test_static_cache.py`, the injected `exec` fake in the vitest suite, and
+the `gitSha` seam itself (#364) rather than a second stamp builder.
+
+**Alternatives rejected.** (a) A content hash of the inputs - a second source
+of truth about what the bundle contains, and it still cannot answer "which
+commit". (b) Building at landing time - the bundle is a local, gitignored
+artifact; a merge does not rebuild it and no daemon does. (c) Comparing mtimes
+of the sources against the assets - what R104 measured by hand, and exactly the
+"detective work" the ticket asks to remove. (d) Excluding the test files under
+`frontend/src` with pathspec magic - a regex-shaped maintenance burden for a
+rarer misfire than the one being fixed.
+
+**Verification (2026-12-21).** Measured with three real builds against the
+commit that became #382. The values below are build-stamp output, so the sha is
+written `<head>` rather than as a commit to check out: clean tree -> stamp
+`<head>`; a ROADMAP.md-only edit -> stamp `<head>` (the defect: it stamped
+`-dirty`); a `frontend/src` edit -> stamp `<head>-dirty`. `/health` answers `ui`
+as `{"sha": "<head>", "built_at": "...", "stale": false}`, `stale: true` for a
+sidecar naming another commit, and `false` for the same commit stamped `-dirty`.
+8 vitest tests in the stamp suite (351 across the frontend), 6 in
+`tests/test_ui_stamp.py`.
+
 ## #361 - tracing at the engine entry points, not the worker
 
 **Problem.** `configure_tracing` was one line in `worker.run()`: of the four
@@ -2426,6 +2490,8 @@ Consequence, stated plainly: a successful probe now beats a stale override, so r
 
 **Name shape, the defect the review caught (and my own proof hid).** Everything above compares a model NAME, and there are two shapes of it: config and the probe cache speak `provider:model` (`local:inkling-2-mini-sq-10`) while `context_manager_for` is handed the resolved model's `model_name`, which is bare (`inkling-2-mini-sq-10`) - the same asymmetry `override_applies` normalises for. The first cut compared the full key against the bare name and read the probe cache with an exact dict get, so both the operator map and the probe were inert at the one seam that matters: a stale `context_limit` stayed in charge of a 131,072 server, which is the failure this ticket exists to prevent. My live proof passed anyway because it called `model_limit_for` with the *configured* name - the test exercised the value, not the seam. Fixed with one matcher (`context._match_window`) that compares BOTH sides on their bare form: exact bare match first, then the longest key that is a substring of the bare name (`qwen3-8b` matches `local:qwen3-8b`, and `qwen3-8b` inside `fallback:qwen3-8b,deepseek-flash`), longest key still winning. `test_the_run_seam_passes_a_bare_name_and_still_resolves_the_window` is the regression test, and the live probe now asserts both shapes.
 
+**A colon INSIDE the model id defeats the bare-name rule (found configuring gemma 4 12B on the magnitude framework).** `bare_model_name` strips the first `provider:` segment, which assumes the remainder has none. The magnitude framework's ids carry one (`magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`), so the resolved bare `hf:unsloth/...` lost its `hf:` segment and matched no key: the boot probe measured 262,144 but `model_limit_for` answered 128,000 - the probe inert, exactly the failure #463 exists to prevent, this time from the id's shape rather than the prefixes. Fixed with `context.same_model(a, b)`: equal when, lowercased, they are identical or one is the other behind a single `provider:` segment - the substring rule is untouched. `override_applies` compares names too and now calls the same predicate instead of comparing two bare forms, so both seams answer "is this the same model?" one way. Regression tests: `test_a_colon_bearing_model_id_still_resolves_its_probed_window`, `test_override_applies_to_a_colon_bearing_main_model`, `test_same_model_matches_behind_one_provider_segment_only`.
+
 **Not adopted, with the measurement that decided it.** LLMLingua-2 (extractive token classification) was evaluated as a compression rung. It fits prose, but ~81% of this workdir's measured per-run tax is tool schemas plus structured instruction blocks - paths, ids, rules - where dropping tokens breaks the artifact, and its headline ratios come from long natural-language documents, not stateful agent history. Recorded as a candidate policy for a replay benchmark over stored sessions, not a dependency.
 
 **Verification (this session, Windows).** `uv run pytest -q tests/test_context.py tests/test_context_limits.py tests/test_switchover_trim.py tests/test_context_capabilities.py tests/test_context_override_scope.py tests/test_context_reserve.py tests/test_engine_context_guard.py tests/test_failover.py` -> 83 passed (before the review fix added three more to the limits file). Full suite `uv run pytest -q` -> 1751 passed, 1 skipped, exit 0. `uv run ruff check src tests` -> All checks passed! `uv run mypy` -> Success: no issues found in 87 source files. Live: the probe measured 131,072 from the loopback strata server on port 8080 and the resolved window was 131,072 *with the stale 40,960 override still present in the file*, for both the configured and the resolved bare name, and the local model served a real turn (4,647 prompt + 600 completion tokens) - the assertion lives in the run, not in this prose. The operator's live config was not edited: the proof ran under a scratch `CODEDUDE_HOME`.
@@ -2756,3 +2822,164 @@ not:
   `MEMORY_COMPACTED` is the loop's per-sweep log line.
 - The recall skill ships in `.codingdude-seed/skills/memory-recall/SKILL.md`,
   so `seed.py` backfills it into existing homes on the next seed run.
+
+### R109 #476 - archive recall reads an FTS5 index, not the whole table
+
+`memory_archive` already holds thousands of rows (4,281 on the live home) and
+`MemoryArchiveStore.search` loaded every one of them for each `recall`.
+Measured on a copy of that archive: 42-63 ms per query.
+
+`memory_archive_fts` is an external-content FTS5 table over `subject` and
+`digest` - `original` is not indexed - kept in step by insert/update/delete
+triggers, so every write through `stage` reaches it. Rows archived before it
+existed are indexed once on connect by `_index_memory_archive`. That guard
+counts the index's own `memory_archive_fts_docsize` shadow table, because an
+external-content FTS table answers a SELECT from the content table: counting
+the virtual table measured the archive, not the index (an unbuilt index
+counted 4,281 and matched nothing).
+
+Each query term enters the MATCH expression as a quoted word prefix
+(`"term"*`) after its punctuation is stripped, so a free-text query cannot be
+FTS5 syntax and a plural still matches. The ranking (hit count, then recency)
+and the kind/workdir scope rules are unchanged - the index replaces the
+candidate scan only. After the change: 1.5-10.5 ms per query on the same rows.
+
+[probe: python bench over a copy of the live archive -> 'compaction' 52.4 ms
+before, 1.9 ms after]
+[probe: 8-query comparison of the old scan vs the indexed search -> 7 of 8
+top-10 id lists identical; the eighth loses one word-middle match ('unindexed'
+for 'index')]
+
+## R108 #472 - per-model thinking depth: clamp `thinking` to what the model accepts
+
+**Problem.** The unified `thinking` setting reached only the models
+`supports_thinking` recognised (ZAI GLM, DeepSeek). A local OpenAI-compatible
+model silently got nothing, so `thinking = "medium"` in config was inert and the
+server's own default decided depth - for gemma 4 12B on the magnitude framework
+that default is high.
+
+**Design.** Two halves, both in existing seams.
+- `config._LOCAL_REASONING_EFFORTS`: a name-substring table of accepted
+  `reasoning_effort` levels (longest key wins). `local_reasoning_efforts(name)`
+  answers the set or None; the entry IS the declaration that the model takes a
+  reasoning effort at all.
+- `engine._model_from_name`: when the model has a declared set, its OpenAI
+  profile pins `openai_reasoning_efforts` and `supports_thinking: True`. Pinning
+  is what makes pydantic-ai clamp (`resolve_openai_thinking_effort`) instead of
+  sending a level the model would 400 on; `supports_thinking: True` is what lets
+  the setting reach the request at all.
+- `run_pipeline.supports_thinking` also consults `local_reasoning_efforts`, so a
+  declared local model is recognised without being named in `_THINKING_PROVIDERS`.
+
+**Entries.** `bonsai` -> {low, medium, xhigh} (Bonsai rejects high/minimal/off).
+`gemma-4-12b` -> {none, high}: the magnitude framework advertises exactly that
+pair for both gemma 4 12B variants (`reasoning.supported_efforts`), default
+high, not mandatory. `medium` is accepted by the server but behaves like high,
+so the advertised pair is the honest pin: every level above `off` clamps to
+high, and `thinking = "off"` reaches the wire as `reasoning_effort = "none"`.
+
+**Verified on the wire (this session, magnitude :10100).** `thinking = "medium"`
+-> request body carries `"reasoning_effort": "high"`, response has a
+ThinkingPart, 167 output tokens; `thinking = False` -> `"reasoning_effort":
+"none"`, no ThinkingPart, 10 output tokens. Request keys captured from the
+client: `max_completion_tokens`, `messages`, `model`, `reasoning_effort`,
+`stream` - nothing the endpoint rejects. Measurements of the model itself are in
+the local-model-capabilities reference document.
+
+## #474 - the guard counted thinking and could never reclaim it
+
+**Problem (measured).** The run that died at 2026-12-21T04:41:12Z with
+`Model token limit (65536) exceeded before any response was generated` never
+overflowed a window - it ran out of completion budget on a near-full context.
+Its own trace shows the cause: `CONTEXT_COMPACTED cleared=59 before 122,245
+after 122,248`. Fifty-nine parts cleared, three tokens reclaimed, a request
+that still sat 12k over the 110,160 history budget.
+
+Composition of that session's history, through the harness's own estimator:
+thinking 56,992 / user-prompt 24,524 / tool-return 17,970 / tool-call 4,281
+(103,767 total). Older than the keep window: thinking 49,170, user-prompt
+24,462, tool-return 312, tool-call 1,036 - and `mechanical_compact` had
+branches for `text` and `tool-return` only. `ContextManager.message_tokens`
+counts a thinking part in the budget but nothing could ever take it back out,
+so the budget was unreachable: 66% of the eligible pool was the one part kind
+the walk skipped.
+
+**Design.** Two narrow changes, no new seam.
+- `context.mechanical_compact`: a `thinking` branch, same rule as assistant
+  text - only parts older than the keep window, and only unsigned ones
+  (Anthropic, Bedrock and Google validate a signature against the text, so
+  rewriting signed thinking invalidates the replay). Content becomes
+  `THINKING_STUB`; the part itself survives, so message shape is unchanged.
+- `run_pipeline.BoundMaxTokens`: a capability whose `prepare_model_request`
+  clamps `max_tokens` to `model_limit - reserved - estimated_history`. The
+  default 65,536 asked for as much completion as the whole window held; when
+  the room is smaller than that, the model spends it thinking, stops on
+  `length` with nothing to say, and pydantic-ai raises
+  `OutputTokenLimitExceeded` naming a number the operator never set. Floor of
+  1,024 so a clamped budget never becomes zero, and fail-open like the other
+  context guards. `prepare_model_request` is the documented seam for it: once
+  per attempt, after the serving model is known, request-scoped and not
+  persisted.
+
+**Evidence.** The failing session's own history through `mechanical_compact`,
+before 113,740 tokens against a 110,160 budget, after 64,867 - 54 parts
+cleared, 48,873 reclaimed, fits the budget. tests/test_context.py: 31 passed
+(two new). tests/test_context_capabilities.py: 10 passed (three new).
+Context/caps set: 97 passed.
+
+## #477 - the valve never reached user prompts, so `max_tokens` clamped to 1024
+
+**Problem (measured).** The reported failure is `Model token limit (1024)
+exceeded before any response was generated` - one rung below #474. Session
+2bec7ce1, run DvHGOGTdiZo, trace 08:15:43Z-08:16:36Z:
+
+    CONTEXT_COMPACTED    cleared=384 before_tokens=107354 after_tokens=107356
+    CONTEXT_MAX_TOKENS   requested=65536 allowed=1024 room=-386 history=108554
+
+Room then went -1196, -2706, -2905, -2979 while history kept growing. Three
+defects behind it:
+
+1. The ladder bottomed out on `user-prompt`. After #474 took the thinking,
+   user prompts were the only pool left: 86% of that session's persisted
+   history (25,425 of 29,454 tokens, largest part 44,648 chars) and 100% of
+   what a forced pass could still reach. `mechanical_compact` had no branch
+   for them, so it reclaimed nothing every request while the history grew past
+   the budget.
+2. The guard counted a no-op as work. `_replaced_part` was applied
+   unconditionally, so a second pass over an already-stubbed history reported
+   `cleared=18` and reclaimed 0 - the trace above is that shape (`cleared=384`
+   on a 2-token change). A truncated part was also re-truncated every request,
+   eroding it a little further each turn.
+3. `BoundMaxTokens` sent the doomed request anyway: `min(requested,
+   max(1024, room))` clamps to the floor when the room is negative, so a
+   request already over the window went out asking for 1024 tokens of answer,
+   the model spent them thinking, stopped on `length`, and pydantic-ai named
+   1024 - a number the operator never set and cannot find in config.
+
+**Design.** Two narrow changes, no new seam.
+
+- `context.mechanical_compact` gains the last two rungs and an honest count:
+  an OLD `user-prompt` that is itself oversized is truncated to the same cap
+  (head+tail, never stubbed); the keep window is then escalated (halved down
+  to 1/16) while the history is still over the budget, so a protected tail
+  that alone exceeds it can also be reached; `_reclaim_part` returns the SAME
+  part object when nothing changes and `_truncate_to_cap` leaves an
+  already-marked part alone, so `cleared` counts real work. The newest message
+  - the turn being served - is never truncated: mangling the live request is
+  a silent misread, not a trim, and that case is a refusal instead.
+- `run_pipeline.BoundMaxTokens`: `max_tokens` is never set above the room that
+  is left (the floor no longer inflates it), and a request with NO room is
+  refused with the numbers: `CONTEXT_OVER_BUDGET` on the trace plus
+  `errors.ContextBudgetExhausted`. The refusal rides the compaction flag - with
+  `models.compact_per_request = off` the operator opted out of trimming, so the
+  provider arbitrates exactly as before. It is the one exception to the
+  fail-open contract: a deliberate refusal, not a guard error. Both trace
+  events now carry `windows`, so #467's chain-minimum budget (128,000 from
+  deepseek-flash, not gemma's 262,144) is visible where the number is decided.
+
+**Evidence.** Rebuilt the failing session's shape from its own persisted
+messages (445 messages, 128,655 tokens against a 108,168 budget, room
+-20,487): after the guard 100,503 tokens, 6 parts cleared, 7,665 room, fits;
+a second pass reports `cleared=0`. Full suite: 1852 passed, 1 skipped, exit 0.
+ruff clean, mypy clean (89 files), arch_lint unchanged at 98 findings
+(measured against the same tree with the change stashed - same fingerprints).

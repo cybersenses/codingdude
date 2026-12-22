@@ -74,6 +74,43 @@ def test_search_ranks_by_hit_count_then_recency(db):
     assert [hit['id'] for hit in hits] == [stronger, weaker]
 
 
+def test_search_matches_a_word_prefix_through_the_index(db):
+    """#476: the index matches a word from its start, the way substring
+    matching used to cover a plural ('budget' -> 'budgets')."""
+    store = MemoryArchiveStore(db)
+    hit = store.add(
+        source='history', kind='thinking', subject='compaction budgets',
+        digest='compaction notes', original=_ORIGINAL,
+        source_ref='history:s1#1:0', session_id='s1',
+    )
+    assert [h['id'] for h in store.search('budget')] == [hit]
+
+
+def test_search_survives_fts_syntax_in_the_query(db):
+    store = MemoryArchiveStore(db)
+    hit = store.add(
+        source='history', kind='thinking', subject='budget tight',
+        digest='budget notes', original=_ORIGINAL,
+        source_ref='history:s1#1:0', session_id='s1',
+    )
+    assert [h['id'] for h in store.search('budget tight')] == [hit]
+    assert store.search('" - ( )') == []
+
+
+def test_rows_archived_before_the_index_existed_are_indexed(home):
+    """#476: the migration derives the index from the rows already archived."""
+    db = Database.connect(home)
+    hit = MemoryArchiveStore(db).add(
+        source='history', kind='thinking', subject='compaction budget',
+        digest='compaction budget notes', original=_ORIGINAL,
+        source_ref='history:s1#1:0', session_id='s1',
+    )
+    db._conn.execute('DROP TABLE memory_archive_fts')
+    db._conn.commit()
+    fresh = Database.connect(home)
+    assert [h['id'] for h in MemoryArchiveStore(fresh).search('compaction')] == [hit]
+
+
 def test_the_schema_refuses_a_third_source(home):
     Database.connect(home)  # creates the file and applies _SCHEMA
     conn = sqlite3.connect(home / 'codingdude.db')

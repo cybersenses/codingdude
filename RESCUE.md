@@ -5,6 +5,67 @@ Owner: CodingDude. Last updated: R100 review — §1 `App.jsx` count moved 759 �
 
 ---
 
+## 0b. Handback note: worker crash "invalid syntax (db.py, line 263)" (2026-12-22)
+
+**Symptom.** Every run failed with `worker exited unexpectedly (code 1)` and stderr
+`worker error: invalid syntax (db.py, line 263)` (run `bIvHVVgzn7U`).
+
+**Cause.** A self-edit (an unfinished change that adds a `keywords` column to the memory
+archive) went wrong in `src/codingdude/db.py`. Instead of a small schema change, the edit
+pasted a second copy of the whole file header and schema, with `...` placeholders, into
+the middle of the `_SCHEMA` string. It ended with the model's raw tool-call tokens
+(`<tool_call|><|channel>thought ...`), which shows the local model's output leaked into the
+edit. Line 263 is where the pasted docstring closed the schema string. The matching edits
+in `memory_archive.py` and `memory_compactor.py` were syntactically fine but query a
+`keywords` column the schema doesn't have, so 27 memory tests failed with
+`table memory_archive has no column named keywords`.
+
+**Fix applied.** All three files restored to HEAD (`bddd15d`). Nothing was lost: copies of
+the three edited files and the whole diff (`uncommitted-all.patch`) are in
+`.scratch/rescue-20261222/`. Verified: the worker, engine, db and memory modules import, and
+the db and memory tests pass. No server restart is needed.
+
+**Resumed, differently (ticket #476).** The subject-indexing work landed as an FTS5 index
+(`memory_archive_fts`) over `subject` and `digest`, not as a stored `keywords` column: the
+rescued copies in `.scratch/rescue-20261222/` were a first pass that dropped the ranked
+search, so they were not reused. Nothing to resume; the rescued files stay as a record.
+Run `.venv\Scripts\python.exe -c "import codingdude.worker"` and the memory tests before
+any run.
+
+**Second time in two days (see 0a).** A local model editing CodingDude's own source can
+leave it unable to start, because workers import the working tree live. Before a
+self-edit run, commit or stash. After a crash at startup, run `git status` and `git diff`
+first.
+## 0a. Handback note: worker crash "name 'ContextManager' is not defined" (2026-12-21)
+
+**Symptom.** Every run failed at once with `worker exited unexpectedly (code 1)` and
+stderr `worker error: name 'ContextManager' is not defined` (seen on run `Sr7la8X_b2Y`).
+
+**Cause.** An unfinished, uncommitted edit to `src/codingdude/run_pipeline.py` (the R109
+memory-archive work, see `ROADMAP.md` R109 and its untracked store module, since
+parked as `.scratch/archive_r109_prototype.py`)
+had (a) replaced the import `from .context import DEFAULT_PART_CHARS, ContextManager,
+mechanical_compact` with `from .archive import MemoryArchiveStore, ArchiveEntry`, while
+type hints such as `-> ContextManager` still needed it, and (b) un-indented the body of
+`class HistoryManager` into bare module-level functions, deleting the class. The worker
+imports the repo source live (editable install), so a broken file in the working tree
+breaks every run, even though the already-running server looked healthy.
+
+**Fix applied.** `run_pipeline.py` restored to HEAD (`git checkout -- src/codingdude/run_pipeline.py`).
+Nothing was lost: the broken edit is kept as `.scratch/run_pipeline-broken-20261221.patch`
+(diff) and `.scratch/run_pipeline-broken-20261221.py` (full file). The half-built store
+module was parked as `.scratch/archive_r109_prototype.py`; the ROADMAP R109 section stays.
+Verified: `import codingdude.run_pipeline,
+codingdude.worker, codingdude.engine` ok, a headless `codingdude.cli run` got through the
+worker and made tool calls, and 144 tests touching run_pipeline pass. No server restart needed.
+
+**If it happens again.** Run `git status` and `git diff` in the repo first: a worker crash
+with a `NameError`/`ImportError` right at start almost always means an uncommitted
+self-edit broke the source. Probe: `.venv\Scripts\python.exe -c "import codingdude.worker"`.
+To recover: save the diff (`git diff > .scratch\x.patch`), then `git checkout -- <file>`.
+To resume the R109 work: `git apply .scratch/run_pipeline-broken-20261221.patch`, then put
+`ContextManager` (and `DEFAULT_PART_CHARS`, `mechanical_compact`) back in the imports and
+re-indent the `HistoryManager` methods under the class before running anything.
 ## 0. Handback note — R66 security overhaul (2026-10-26)
 
 Read this before the R59 sections below; the backend moved on while the UI did not.

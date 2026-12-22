@@ -81,6 +81,64 @@ class ContextWindowExceeded(CodingDudeError):
         )
 
 
+class ContextBudgetExhausted(CodingDudeError):
+    """History plus fixed overhead fills the window; no answer room is left.
+
+    R109 #477. The per-request guard compacts mechanically before every
+    request, so reaching this means the reclaimable pool is gone — the turn's
+    own prompt, or a single message inside the keep window — and the request
+    provably cannot be answered. Sending it anyway is what produced the
+    reported failure: `max_tokens` clamped to the 1024 floor, the model spent
+    it thinking, stopped on `length`, and pydantic-ai raised
+    `OutputTokenLimitExceeded` naming 1024 — a number the operator never set
+    and cannot find in their config.
+    """
+
+    def __init__(
+        self,
+        *,
+        history_tokens: int,
+        reserved_tokens: int,
+        model_limit: int,
+        room: int,
+        floor: int,
+        windows: tuple[tuple[str, int], ...] = (),
+    ):
+        self.history_tokens = history_tokens
+        self.reserved_tokens = reserved_tokens
+        self.model_limit = model_limit
+        self.room = room
+        self.floor = floor
+        self.windows = windows
+        budgeted_on = _budget_line(windows)
+        super().__init__(
+            f'context budget exhausted: history {history_tokens:,} + per-request '
+            f'overhead {reserved_tokens:,} = {history_tokens + reserved_tokens:,} '
+            f'tokens against a {model_limit:,}-token window{budgeted_on} (the '
+            f'history budget is {model_limit - reserved_tokens:,}), leaving '
+            f'{room:,} for the answer (the floor is {floor:,}). Mechanical '
+            f'compaction had nothing left to reclaim — what remains is the turn\'s '
+            f'own prompt or a single oversized message. Shorten the prompt, raise '
+            f'the window, or trim the failover chain.'
+        )
+
+
+def _budget_line(windows: tuple[tuple[str, int], ...]) -> str:
+    """` (smallest of the failover chain: a 262,144, b 128,000)`, or ''.
+
+    #467 sizes the budget to the smallest window in the failover chain, so a
+    local model's larger window is not what the guard enforces. Naming the
+    members turns "why am I refused at 128,000 on a 262,144 model" into a fact
+    the operator can act on instead of a number to hunt for.
+    """
+    if len(windows) < 2:
+        return ''
+    parts = ', '.join(f'{name} {window:,}' for name, window in windows)
+    if len(windows) == 2:
+        return f' (smallest of the failover chain: {parts})'
+    return f' (smallest of the failover chain of {len(windows)}: {parts})'
+
+
 #: How an exceeded context window is worded, per provider family. pydantic-ai
 #: raises `ModelContextWindowExceededError` only for the phrasings it knows
 #: (`maximum context length`, `reduce the length of the messages`); every other

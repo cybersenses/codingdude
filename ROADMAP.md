@@ -2018,3 +2018,41 @@ The only "background" seam today is the worker's post-run tail, and it is draine
 The configured `thinking` level is only forwarded to models that `supports_thinking` recognizes (ZAI GLM / DeepSeek). Local OpenAI-compatible models (e.g. Bonsai) get the setting silently dropped, so `thinking = "medium"` is inert.
 
 Bonsai accepts only `low`/`medium`/`xhigh` for reasoning_effort; the generic OpenAI profile maps the level 1:1, so `high`/`minimal`/`off` would 400. Fix: declare each known local model's accepted reasoning efforts, forward the `thinking` setting for those models, and pin the OpenAI profile so pydantic-ai clamps the level to the closest accepted one (high→xhigh, minimal→low, off→low).
+
+## R109 — Compaction and archive: the valve reaches the whole budget, recall is indexed
+**Status:** done
+
+Shipped: the archive half landed under R107 (`MemoryArchiveStore`, the
+background compactor, the `memory-recall` skill) and #474/#476 finished it —
+old unsigned thinking is reclaimed rather than left in the pool, and archive
+recall reads an FTS5 index over subject+digest instead of scanning every row.
+The valve half (#477) now reaches the whole budget: an oversized OLD user
+prompt is truncated (never the turn being served), the keep window escalates
+until the history fits, a pass that reclaims nothing reports `cleared: 0`,
+and a request with no room left is refused with its numbers
+(`CONTEXT_OVER_BUDGET` + `ContextBudgetExhausted`) instead of going out with
+`max_tokens` clamped to 1,024. Tier 2's "truncates from the tail" is the one
+place this goal text is wrong: parts are stubbed/truncated in place and never
+dropped, because tool-call/result pairing must survive history validation.
+
+## Compaction & Archive (R107-extension)
+
+**Goal:** Move from reactive, lossy trimming to a proactive, multi-tiered memory system.
+
+**Tier 1: The Archive (Proactive)**
+- **Mechanism:** A background process (the "Trim Agent") identifies turn boundaries outside the 'Hot Cache' and moves them to a `MemoryArchiveStore`.
+- **Compression:**
+  - **Narration:** LLM-led summarization of reasoning chains into "Key Insights."
+  - **Tools:** Collapse multi-step tool execution into a single "Success/Result" summary.
+  - **Thinking:** Retain the 'what' (result) but discard the 'how' (process) unless flagged.
+- **Retrieval:** A `memory-recall` skill allows the agent to search the Archive and inject relevant facts into the current prompt as needed, preserving the "context-free" nature of the history.
+
+**Tier 2: The Valve (Reactive)**
+- **Mechanism:** A real-time guard in `HistoryManager` that triggers a "Hard Trim" if the current request exceeds the `model_limit_for` (e.g., 128k).
+- **Behavior:** Truncates history from the tail (oldest) or head (least relevant) until the payload fits, logging a `CONTEXT_TRIMMED` event.
+
+**Key Design Rules:**
+1. **No Deletion:** Memories are never deleted; they only transition from 'Hot' to 'Archived'.
+2. **Traceability:** Every archived entry maintains a reference to its original 'Hot' turn ID.
+3. **Lazy Retrieval:** Retrieval from the archive is agent-initiated; it does not auto-inject every turn, preserving the context budget.
+4. **Audit Trail:** The `MemoryArchiveStore` must track the "Compaction Ratio" and "Lossy/Lossless" flags for each entry.
