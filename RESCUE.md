@@ -20,7 +20,7 @@ in `memory_archive.py` and `memory_compactor.py` were syntactically fine but que
 `keywords` column the schema doesn't have, so 27 memory tests failed with
 `table memory_archive has no column named keywords`.
 
-**Fix applied.** All three files restored to HEAD (`bddd15d`). Nothing was lost: copies of
+**Fix applied.** All three files restored to HEAD (the #474 commit, squash-merged as `9a2b195`). Nothing was lost: copies of
 the three edited files and the whole diff (`uncommitted-all.patch`) are in
 `.scratch/rescue-20261222/`. Verified: the worker, engine, db and memory modules import, and
 the db and memory tests pass. No server restart is needed.
