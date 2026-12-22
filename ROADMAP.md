@@ -2072,8 +2072,10 @@ dropped, because tool-call/result pairing must survive history validation.
 3. **Lazy Retrieval:** Retrieval from the archive is agent-initiated; it does not auto-inject every turn, preserving the context budget.
 4. **Audit Trail:** The `MemoryArchiveStore` must track the "Compaction Ratio" and "Lossy/Lossless" flags for each entry.
 
-## R110 — Archive recall quality: multi-subject indexing (R107 follow-on)
-**Status:** open
+## R110 — Archive recall covers the original text (R107 follow-on)
+**Status:** done
+
+Shipped (#475): the archive FTS5 index now covers `subject`, `digest` AND `original`, with an in-place upgrade in `Database._migrate` for an index created at the old two-column shape (`_upgrade_memory_archive_fts`), and `MemoryArchiveStore.search` ranks over the original while still returning subject+digest only. Measured on a copy of the live archive: rows findable by their own rare original word 1/133 (0.8%) -> 133/133 (100.0%); FTS storage 0.98 MB -> 2.69 MB. No `memory_subjects` join table: under REQ-3 a deterministic extractor can only emit words already in the text. Tech design #11 rewritten to this design; details in code-design.md under `R110 #475`.
 
 R107 shipped and is done: the archive, the background compactor, and the `memory-recall` skill with the `recall` / `open_archive` tools all exist. Ticket #475 was filed under it while that work ran, but R107's own Direction never covered it — this is recall *quality*, not the archive itself — so the ticket is re-parented here and R107's done status stays true.
 
@@ -2081,10 +2083,12 @@ R107 shipped and is done: the archive, the background compactor, and the `memory
 
 An archive row carries one `subject`, derived from the compacted text by `subject_of` (src/codingdude/memory_compactor.py:89). A turn about "deepseek 400 on a 128k window" is filed under one headline, and #476's FTS index searches exactly two columns — that subject and the digest (src/codingdude/db.py:269) — so the memory is only reachable by words that survived into those two fields.
 
+Measured on the live archive (`.scratch/probe_archive_recall.py`, 4,457 rows): 1,530 rows (34.3%) carry a rare word (present in <=3 rows, 6+ chars) that is in `original` but in neither indexed field; mean 2.8 such words per row, median 0. Through the real `MemoryArchiveStore.search`, 1 of 133 sampled rows was findable by its own rare original word. `subject` does not distinguish rows either: 260 share `exit code: 0`, 35 share `exit code: 1`.
+
 ## Direction
 
-Per tech design #11 (still draft): a `memory_subjects` join table keyed on (archive_id, subject), `subject_of` returning several deterministic LLM-free subjects with a cap, the store's search accepting a list, and the `memory-recall` skill taking `subjects`.
+Per tech design #11 (rewritten after the probe): widen the FTS index to `subject` + `digest` + `original` and let the ranking read the original too; the hits still return subject+digest only, so `open_archive` stays the single path to the original. No `memory_subjects` join table: under REQ-3 (LLM-free, deterministic extraction) a subject can only be a word already in the text, so the table is a strict subset of indexing the original, capped at ~10 labels, and it fixes none of the collided `exit code: 0` rows.
 
-## Open question, not a defect
+## Superseded direction, kept for the record
 
-Recall already works — #476 turned it into an indexed lookup rather than a table scan. The gap this item addresses is finding a memory whose headline words differ from the words the agent will search with. Whether that miss rate justifies a second table and a wider extraction is unmeasured: no miss count exists yet, so the first step is a probe over the live archive, not the schema change.
+The original direction was a `memory_subjects` join table keyed on (archive_id, subject), `subject_of` returning several deterministic subjects with a cap, search accepting a list, and the `memory-recall` skill taking `subjects`. It was rejected on the probe above, before any code was written.

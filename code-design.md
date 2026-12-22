@@ -2830,7 +2830,8 @@ not:
 Measured on a copy of that archive: 42-63 ms per query.
 
 `memory_archive_fts` is an external-content FTS5 table over `subject` and
-`digest` - `original` is not indexed - kept in step by insert/update/delete
+`digest` - `original` was not indexed here; R110 (#475) widened the index to
+cover it, see the `#475` section below - kept in step by insert/update/delete
 triggers, so every write through `stage` reaches it. Rows archived before it
 existed are indexed once on connect by `_index_memory_archive`. That guard
 counts the index's own `memory_archive_fts_docsize` shadow table, because an
@@ -2983,3 +2984,48 @@ messages (445 messages, 128,655 tokens against a 108,168 budget, room
 a second pass reports `cleared=0`. Full suite: 1852 passed, 1 skipped, exit 0.
 ruff clean, mypy clean (89 files), arch_lint unchanged at 98 findings
 (measured against the same tree with the change stashed - same fingerprints).
+
+## R110 #475 - archive recall indexes the original, not just the header
+
+**Problem.** #476's FTS index covered `subject` and `digest` only, so a memory
+was reachable by the words that survived into those two fields. Measured on the
+live archive (`.scratch/probe_archive_recall.py`, 4,457 rows): 1,530 rows
+(34.3%) carry a rare word (in <=3 rows) that is in `original` but in neither
+indexed field - mean 2.8 per row, median 0 - and through the real
+`MemoryArchiveStore.search` **1 of 133** sampled rows was findable by its own
+rare original word (0.8%). `subject` does not distinguish rows either: 260
+share `exit code: 0`.
+
+**Design.** Widen the existing index instead of adding a `memory_subjects`
+join table (the original tech design #11). Under REQ-3 a deterministic,
+LLM-free extractor can only emit words already in the text, so the join table
+is a strict subset of indexing `original`, caps the labels at ~10, and fixes
+none of the collided `exit code: 0` rows. The decision was put to the user
+with the probe and taken: widen the index.
+
+- `db._ARCHIVE_FTS_STATEMENTS` holds the index DDL (virtual table + insert /
+  delete / update triggers) once, appended to `_SCHEMA`, so the fresh path
+  and the upgrade path cannot drift.
+- `Database._upgrade_memory_archive_fts` (in `_migrate`, before
+  `_index_memory_archive`) reads the index's own column list: an index without
+  `original` is the old #476 shape, so its three triggers are dropped, the
+  virtual table dropped, and the statements re-run. The triggers go first
+  because they live on `memory_archive`, not on the index - a bare DROP TABLE
+  would leave them firing against a missing table. The rebuild is not
+  duplicated: the fresh empty index is exactly what `_index_memory_archive`
+  already detects.
+- `MemoryArchiveStore.search` reads `original` in both candidate queries, and
+  the ranking haystack is `subject + digest + original`; every returned hit
+  has `original` popped, so `open` stays the one path back to the original
+  (ADR #205).
+
+**Evidence.** `tests/test_memory_archive.py` gains two tests (find by a word
+only the original carries; an index at the old two-column shape is widened on
+connect and still indexes rows written afterwards). The same probe run against
+a copy of the live archive (`.scratch/probe_archive_widen.py`, sqlite backup
+API, never the live file): index columns `['subject', 'digest']` before
+connect and `['subject', 'digest', 'original']` after; **133/133** sampled
+rows found by their own rare original word (0.8% -> 100.0%); FTS storage
+0.98 MB -> 2.69 MB; `search("prefill")` returns 10 hits, none carrying
+`original`. Full suite: 1855 passed, 1 skipped, exit 0; ruff clean; mypy
+clean (89 files).

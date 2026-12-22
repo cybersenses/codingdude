@@ -107,20 +107,22 @@ class MemoryArchiveStore:
 
     def search(self, query: str, kind: str | None = None,
                workdir: str | None = None, limit: int = 10) -> list[dict]:
-        """Entries whose subject or digest matches `query`, newest first.
+        """Entries whose subject, digest or original matches `query`, newest
+        first.
 
-        Candidates come from the FTS index over (subject, digest) (#476), so a
-        query costs an index lookup instead of a scan of the whole archive.
-        A term matches as a word prefix there, while the ranking below still
-        counts the query terms literally present, so the order of results is
-        the one this method has always returned.
+        Candidates come from the FTS index over (subject, digest, original)
+        (#476, #475), so a query costs an index lookup instead of a scan of
+        the whole archive. A term matches as a word prefix there, while the
+        ranking below still counts the query terms literally present, so the
+        order of results is the one this method has always returned.
 
         Scope follows `MemoryStore.retrieve`: `workdir=None` searches every
         project, a workdir searches global entries (`workdir IS NULL`) plus
         its own, so one project's archive cannot leak into another.
 
-        Returns the machine-readable tier only; `original` is deliberately
-        absent - `open` is the one way back to it.
+        Returns the machine-readable tier only; `original` is read here to
+        rank and to let a rare word inside it find the row (#475), and is
+        dropped from every hit - `open` is the one way back to it.
         """
         terms = [t.lower() for t in query.split() if len(t) > 2]
         if not terms and query.strip():
@@ -136,19 +138,27 @@ class MemoryArchiveStore:
             rows = [r for r in rows if r['workdir'] in (None, workdir)]
 
         def score(row) -> tuple[int, str]:
-            hay = f"{row['subject']} {row['digest']}".lower()
+            hay = (
+                f"{row['subject']} {row['digest']} {row['original']}"
+            ).lower()
             hits = sum(1 for t in terms if t in hay)
             return (hits, row['created_at'])
 
         ranked = sorted(rows, key=score, reverse=True)
         if terms:
             ranked = [r for r in ranked if score(r)[0] > 0]
-        return [dict(r) for r in ranked[:limit]]
+        hits = []
+        for row in ranked[:limit]:
+            hit = dict(row)
+            hit.pop('original', None)
+            hits.append(hit)
+        return hits
 
     def _newest(self) -> list:
         """The whole archive, newest first - what an empty query returns."""
         return self._db._conn.execute(
-            'SELECT id, source, kind, subject, digest, workdir, created_at'
+            'SELECT id, source, kind, subject, digest, original, workdir,'
+            ' created_at'
             ' FROM memory_archive ORDER BY created_at DESC, id DESC'
         ).fetchall()
 
@@ -167,7 +177,8 @@ class MemoryArchiveStore:
         if not match:
             return []
         return self._db._conn.execute(
-            'SELECT id, source, kind, subject, digest, workdir, created_at'
+            'SELECT id, source, kind, subject, digest, original, workdir,'
+            ' created_at'
             ' FROM memory_archive'
             ' WHERE id IN (SELECT rowid FROM memory_archive_fts'
             '               WHERE memory_archive_fts MATCH ?)'

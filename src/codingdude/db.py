@@ -261,31 +261,44 @@ CREATE TABLE IF NOT EXISTS memory_archive (
     compacted_at TEXT NOT NULL,
     UNIQUE (source, source_ref)
 );
--- R109 (#476): the archive is searched by subject and digest on every
--- `recall`, and it already holds thousands of rows. FTS5 is the index SQLite
--- ships with: one virtual table over the two searchable columns, kept in step
--- by triggers. `original` is deliberately not indexed - it is never searched.
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_archive_fts USING fts5(
-    subject, digest, content='memory_archive', content_rowid='id'
-);
-CREATE TRIGGER IF NOT EXISTS memory_archive_fts_ai AFTER INSERT ON memory_archive
-BEGIN
-    INSERT INTO memory_archive_fts(rowid, subject, digest)
-    VALUES (new.id, new.subject, new.digest);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_archive_fts_ad AFTER DELETE ON memory_archive
-BEGIN
-    INSERT INTO memory_archive_fts(memory_archive_fts, rowid, subject, digest)
-    VALUES ('delete', old.id, old.subject, old.digest);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_archive_fts_au AFTER UPDATE ON memory_archive
-BEGIN
-    INSERT INTO memory_archive_fts(memory_archive_fts, rowid, subject, digest)
-    VALUES ('delete', old.id, old.subject, old.digest);
-    INSERT INTO memory_archive_fts(rowid, subject, digest)
-    VALUES (new.id, new.subject, new.digest);
-END;
 """
+
+# R109 (#476), widened in R110 (#475): the archive is searched on every
+# `recall` and already holds thousands of rows. FTS5 is the index SQLite ships
+# with: one virtual table over the searchable columns, kept in step by
+# triggers. `original` is indexed as of R110 - the probe over the live archive
+# found 34.3% of rows carrying a rare word neither header field carries, and
+# 1 of 133 sampled rows reachable by its own rare original word.
+#
+# The statements are a tuple, not part of `_SCHEMA`, because the upgrade in
+# `_migrate` must re-run exactly the same DDL: `CREATE ... IF NOT EXISTS`
+# never alters an existing index, so an index built at the two-column shape
+# has to be dropped and recreated, and one source of truth is what keeps the
+# fresh path and the upgrade path from drifting apart.
+_ARCHIVE_FTS_STATEMENTS = (
+    'CREATE VIRTUAL TABLE IF NOT EXISTS memory_archive_fts USING fts5('
+    " subject, digest, original, content='memory_archive',"
+    " content_rowid='id');",
+    'CREATE TRIGGER IF NOT EXISTS memory_archive_fts_ai'
+    ' AFTER INSERT ON memory_archive BEGIN'
+    ' INSERT INTO memory_archive_fts(rowid, subject, digest, original)'
+    ' VALUES (new.id, new.subject, new.digest, new.original); END;',
+    'CREATE TRIGGER IF NOT EXISTS memory_archive_fts_ad'
+    ' AFTER DELETE ON memory_archive BEGIN'
+    ' INSERT INTO memory_archive_fts('
+    'memory_archive_fts, rowid, subject, digest, original)'
+    " VALUES ('delete', old.id, old.subject, old.digest, old.original);"
+    ' END;',
+    'CREATE TRIGGER IF NOT EXISTS memory_archive_fts_au'
+    ' AFTER UPDATE ON memory_archive BEGIN'
+    ' INSERT INTO memory_archive_fts('
+    'memory_archive_fts, rowid, subject, digest, original)'
+    " VALUES ('delete', old.id, old.subject, old.digest, old.original);"
+    ' INSERT INTO memory_archive_fts(rowid, subject, digest, original)'
+    ' VALUES (new.id, new.subject, new.digest, new.original); END;',
+)
+
+_SCHEMA += '\n' + '\n'.join(_ARCHIVE_FTS_STATEMENTS) + '\n'
 
 # R107 (ADR #206): tables that outlive the session they are keyed by. The
 # session cascade in `_session_scoped_tables` is derived from the schema, so
@@ -602,8 +615,40 @@ class Database:
         self._widen_status_check(
             'tech_designs', _DESIGN_STATUS_CHECK, _DESIGN_REBUILD_DDL
         )
+        self._upgrade_memory_archive_fts()
         self._index_memory_archive()
         self._commit()
+
+    def _upgrade_memory_archive_fts(self) -> None:
+        """Widen the archive's FTS index to cover `original` (#475).
+
+        `CREATE VIRTUAL TABLE IF NOT EXISTS` never alters an existing table and
+        `CREATE TRIGGER IF NOT EXISTS` never rewrites an existing trigger, so
+        a database created under #476 keeps a two-column index over
+        (subject, digest) and triggers that would leave every new row's
+        original out. The index's own column list is the guard: the widened
+        DDL declares `original`, so its absence is the old shape.
+
+        The triggers are dropped before the table on purpose: they live on
+        `memory_archive`, not on the index, so a bare DROP TABLE would leave
+        them firing against a table that no longer exists and fail every later
+        archive write. The rebuild itself is not repeated here - an empty
+        index is exactly what `_index_memory_archive` already detects - so
+        the caller must run this first.
+        """
+        columns = {
+            r['name'] for r in self._conn.execute(
+                'SELECT name FROM pragma_table_info(?)', ('memory_archive_fts',)
+            )
+        }
+        if not columns or 'original' in columns:
+            return
+        self._conn.execute('DROP TRIGGER IF EXISTS memory_archive_fts_ai')
+        self._conn.execute('DROP TRIGGER IF EXISTS memory_archive_fts_ad')
+        self._conn.execute('DROP TRIGGER IF EXISTS memory_archive_fts_au')
+        self._conn.execute('DROP TABLE memory_archive_fts')
+        for statement in _ARCHIVE_FTS_STATEMENTS:
+            self._conn.execute(statement)
 
     def _index_memory_archive(self) -> None:
         """Fill the archive's FTS index when it is empty (#476).
