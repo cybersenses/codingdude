@@ -2019,8 +2019,21 @@ The configured `thinking` level is only forwarded to models that `supports_think
 
 Bonsai accepts only `low`/`medium`/`xhigh` for reasoning_effort; the generic OpenAI profile maps the level 1:1, so `high`/`minimal`/`off` would 400. Fix: declare each known local model's accepted reasoning efforts, forward the `thinking` setting for those models, and pin the OpenAI profile so pydantic-ai clamps the level to the closest accepted one (high→xhigh, minimal→low, off→low).
 
-## R109 — R108 #474: Define Memory Archive Schema
-**Status:** open
+## R109 — Compaction and archive: the valve reaches the whole budget, recall is indexed
+**Status:** done
+
+Shipped: the archive half landed under R107 (`MemoryArchiveStore`, the
+background compactor, the `memory-recall` skill) and #474/#476 finished it —
+old unsigned thinking is reclaimed rather than left in the pool, and archive
+recall reads an FTS5 index over subject+digest instead of scanning every row.
+The valve half (#477) now reaches the whole budget: an oversized OLD user
+prompt is truncated (never the turn being served), the keep window escalates
+until the history fits, a pass that reclaims nothing reports `cleared: 0`,
+and a request with no room left is refused with its numbers
+(`CONTEXT_OVER_BUDGET` + `ContextBudgetExhausted`) instead of going out with
+`max_tokens` clamped to 1,024. Tier 2's "truncates from the tail" is the one
+place this goal text is wrong: parts are stubbed/truncated in place and never
+dropped, because tool-call/result pairing must survive history validation.
 
 ## Compaction & Archive (R107-extension)
 
