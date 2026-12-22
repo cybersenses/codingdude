@@ -2092,3 +2092,30 @@ Per tech design #11 (rewritten after the probe): widen the FTS index to `subject
 ## Superseded direction, kept for the record
 
 The original direction was a `memory_subjects` join table keyed on (archive_id, subject), `subject_of` returning several deterministic subjects with a cap, search accepting a list, and the `memory-recall` skill taking `subjects`. It was rejected on the probe above, before any code was written.
+
+## R111 — Coding fleet — the generalist validates, the specialists work
+**Status:** in-progress
+
+**Source:** PRD #4 (active, 14 REQs) and tech design #8 (approved this session, signed off for build after the user answered PRD Q2).
+
+**Tickets:** #478 (DE-1) → #479 (DE-2) → #481 (DE-4) → #482 (DE-5) → #483 (DE-6) → #484 (DE-7) → #485 (DE-8), plus #480 (DE-3, independent), #486 (DE-9) and #487 (DE-10) off #484.
+
+## Problem
+
+A `delegate(write=True)` call can edit a sandbox worktree today, but it returns its change as a diff in prose labelled *"proposed, not applied"*: no tool applies a patch, so the only integration path is retyping another agent's edit — expensive, and the easiest place to lose a hunk. Beyond that: no structured return, so "the subagent said the tests pass" is unfalsifiable; no partition or quote, so fan-out is unsafe and unpriced; nothing records which function profile actually produced work that survived review.
+
+## Direction (tech design #8)
+
+Four new modules under src/codingdude, each with one job — delegation_result (the return envelope), partition (disjoint partition + quote), apply (what a patch touches, whether it applies, how it reverses, the verdict), consolidation (ordered application, one gate per application, summary) — plus acceptance (gate command resolution, claim comparison) for the plumbing the professional tree will replace the policy of. None of the five exists yet; each ticket names the file it creates.
+
+Tool surface grows by exactly two: `plan_fanout` and `delegate_many` (fan-out inside ONE tool call, so the quote, the partition check and the depth guard cannot be bypassed), plus `apply_delegation`. `delegate` keeps its schema and gains a fenced envelope in its return.
+
+**Decisions taken for this item:** apply is gated once per Session then pattern-unlocked (ADR #211 — PRD Q2 answered); a collision is refused, never hand-merged (REQ-6); consolidation is graded by a fresh read-only grader, not by the agent that built it (REQ-9).
+
+**Still unmeasured:** PRD Q1 — does the generalist's window survive real fan-out? Answered by the first real fan-out probe (last ticket), not by a document. No requirement waits on it: REQ-7/REQ-8 are enforced by the quote and the partition check.
+
+## Sequence
+
+Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 depth control, DE-4 partition + quote, DE-5 apply primitive, DE-6 acceptance, DE-7 consolidation, DE-8 consolidation grading, DE-9 outcomes + config, DE-10 the fan-out probe. DE-3 and DE-5 are independent of the envelope chain; DE-9 and DE-10 branch off DE-7.
+
+**Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
