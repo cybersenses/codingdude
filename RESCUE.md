@@ -5,6 +5,37 @@ Owner: CodingDude. Last updated: R100 review — §1 `App.jsx` count moved 759 �
 
 ---
 
+## 0b. Handback note: worker crash "invalid syntax (db.py, line 263)" (2026-12-22)
+
+**Symptom.** Every run failed with `worker exited unexpectedly (code 1)` and stderr
+`worker error: invalid syntax (db.py, line 263)` (run `bIvHVVgzn7U`).
+
+**Cause.** A self-edit (an unfinished change that adds a `keywords` column to the memory
+archive) went wrong in `src/codingdude/db.py`. Instead of a small schema change, the edit
+pasted a second copy of the whole file header and schema, with `...` placeholders, into
+the middle of the `_SCHEMA` string. It ended with the model's raw tool-call tokens
+(`<tool_call|><|channel>thought ...`), which shows the local model's output leaked into the
+edit. Line 263 is where the pasted docstring closed the schema string. The matching edits
+in `memory_archive.py` and `memory_compactor.py` were syntactically fine but query a
+`keywords` column the schema doesn't have, so 27 memory tests failed with
+`table memory_archive has no column named keywords`.
+
+**Fix applied.** All three files restored to HEAD (`bddd15d`). Nothing was lost: copies of
+the three edited files and the whole diff (`uncommitted-all.patch`) are in
+`.scratch/rescue-20261222/`. Verified: the worker, engine, db and memory modules import, and
+the db and memory tests pass. No server restart is needed.
+
+**Resumed, differently (ticket #476).** The subject-indexing work landed as an FTS5 index
+(`memory_archive_fts`) over `subject` and `digest`, not as a stored `keywords` column: the
+rescued copies in `.scratch/rescue-20261222/` were a first pass that dropped the ranked
+search, so they were not reused. Nothing to resume; the rescued files stay as a record.
+Run `.venv\Scripts\python.exe -c "import codingdude.worker"` and the memory tests before
+any run.
+
+**Second time in two days (see 0a).** A local model editing CodingDude's own source can
+leave it unable to start, because workers import the working tree live. Before a
+self-edit run, commit or stash. After a crash at startup, run `git status` and `git diff`
+first.
 ## 0a. Handback note: worker crash "name 'ContextManager' is not defined" (2026-12-21)
 
 **Symptom.** Every run failed at once with `worker exited unexpectedly (code 1)` and

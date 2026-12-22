@@ -2822,6 +2822,34 @@ not:
   `MEMORY_COMPACTED` is the loop's per-sweep log line.
 - The recall skill ships in `.codingdude-seed/skills/memory-recall/SKILL.md`,
   so `seed.py` backfills it into existing homes on the next seed run.
+
+### R109 #476 - archive recall reads an FTS5 index, not the whole table
+
+`memory_archive` already holds thousands of rows (4,281 on the live home) and
+`MemoryArchiveStore.search` loaded every one of them for each `recall`.
+Measured on a copy of that archive: 42-63 ms per query.
+
+`memory_archive_fts` is an external-content FTS5 table over `subject` and
+`digest` - `original` is not indexed - kept in step by insert/update/delete
+triggers, so every write through `stage` reaches it. Rows archived before it
+existed are indexed once on connect by `_index_memory_archive`. That guard
+counts the index's own `memory_archive_fts_docsize` shadow table, because an
+external-content FTS table answers a SELECT from the content table: counting
+the virtual table measured the archive, not the index (an unbuilt index
+counted 4,281 and matched nothing).
+
+Each query term enters the MATCH expression as a quoted word prefix
+(`"term"*`) after its punctuation is stripped, so a free-text query cannot be
+FTS5 syntax and a plural still matches. The ranking (hit count, then recency)
+and the kind/workdir scope rules are unchanged - the index replaces the
+candidate scan only. After the change: 1.5-10.5 ms per query on the same rows.
+
+[probe: python bench over a copy of the live archive -> 'compaction' 52.4 ms
+before, 1.9 ms after]
+[probe: 8-query comparison of the old scan vs the indexed search -> 7 of 8
+top-10 id lists identical; the eighth loses one word-middle match ('unindexed'
+for 'index')]
+
 ## R108 #472 - per-model thinking depth: clamp `thinking` to what the model accepts
 
 **Problem.** The unified `thinking` setting reached only the models

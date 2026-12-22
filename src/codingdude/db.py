@@ -261,6 +261,30 @@ CREATE TABLE IF NOT EXISTS memory_archive (
     compacted_at TEXT NOT NULL,
     UNIQUE (source, source_ref)
 );
+-- R109 (#476): the archive is searched by subject and digest on every
+-- `recall`, and it already holds thousands of rows. FTS5 is the index SQLite
+-- ships with: one virtual table over the two searchable columns, kept in step
+-- by triggers. `original` is deliberately not indexed - it is never searched.
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_archive_fts USING fts5(
+    subject, digest, content='memory_archive', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS memory_archive_fts_ai AFTER INSERT ON memory_archive
+BEGIN
+    INSERT INTO memory_archive_fts(rowid, subject, digest)
+    VALUES (new.id, new.subject, new.digest);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_archive_fts_ad AFTER DELETE ON memory_archive
+BEGIN
+    INSERT INTO memory_archive_fts(memory_archive_fts, rowid, subject, digest)
+    VALUES ('delete', old.id, old.subject, old.digest);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_archive_fts_au AFTER UPDATE ON memory_archive
+BEGIN
+    INSERT INTO memory_archive_fts(memory_archive_fts, rowid, subject, digest)
+    VALUES ('delete', old.id, old.subject, old.digest);
+    INSERT INTO memory_archive_fts(rowid, subject, digest)
+    VALUES (new.id, new.subject, new.digest);
+END;
 """
 
 # R107 (ADR #206): tables that outlive the session they are keyed by. The
@@ -578,7 +602,34 @@ class Database:
         self._widen_status_check(
             'tech_designs', _DESIGN_STATUS_CHECK, _DESIGN_REBUILD_DDL
         )
+        self._index_memory_archive()
         self._commit()
+
+    def _index_memory_archive(self) -> None:
+        """Fill the archive's FTS index when it is empty (#476).
+
+        `_SCHEMA` creates the virtual table and its triggers, but rows written
+        before it existed are not in the index. The guard counts the index's
+        own `docsize` shadow table, not the virtual table: an external-content
+        FTS table answers `SELECT` from `memory_archive`, so a count there says
+        how many rows exist, not how many are indexed (measured: an unbuilt
+        index counted 4,281 and matched nothing).
+        """
+        indexed = self._conn.execute(
+            'SELECT COUNT(*) FROM memory_archive_fts_docsize'
+        ).fetchone()[0]
+        if indexed:
+            return
+        archived = self._conn.execute(
+            'SELECT COUNT(*) FROM memory_archive'
+        ).fetchone()[0]
+        if not archived:
+            return
+        # FTS5's documented command for deriving an external-content index from
+        # its content table in one pass.
+        self._conn.execute(
+            "INSERT INTO memory_archive_fts(memory_archive_fts) VALUES ('rebuild')"
+        )
 
     def _widen_status_check(
         self, table: str, check: str, rebuild_ddl: str
