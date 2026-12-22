@@ -86,6 +86,73 @@ def test_search_matches_a_word_prefix_through_the_index(db):
     assert [h['id'] for h in store.search('budget')] == [hit]
 
 
+def test_search_matches_a_word_only_the_original_carries(db):
+    """#475: the index covers the original, so a rare word inside it finds the
+    row even when neither header field carries that word."""
+    store = MemoryArchiveStore(db)
+    hit = store.add(
+        source='history', kind='thinking', subject='exit code: 0',
+        digest='exit code: 0',
+        original='the prefill took 177s at 720 tok/s on 127k tokens',
+        source_ref='history:s1#1:0', session_id='s1',
+    )
+    coinage = store.add(
+        source='history', kind='thinking', subject='exit code: 0',
+        digest='exit code: 0', original='all quiet here',
+        source_ref='history:s1#2:0', session_id='s1',
+    )
+
+    hits = store.search('prefill')
+
+    assert [h['id'] for h in hits] == [hit]
+    assert hits[0]['id'] != coinage
+    assert 'original' not in hits[0]      # still digests only
+
+
+def test_an_index_at_the_old_two_column_shape_is_widened_on_connect(home):
+    """#475: an archive created under #476 has an index over (subject, digest)
+    and triggers for that shape. `CREATE ... IF NOT EXISTS` would never alter
+    either, so the migration rebuilds the index and its triggers instead."""
+    db = Database.connect(home)
+    store = MemoryArchiveStore(db)
+    old = store.add(
+        source='history', kind='thinking', subject='compaction budget',
+        digest='compaction budget notes',
+        original='the prefill took 177s at 720 tok/s',
+        source_ref='history:s1#1:0', session_id='s1',
+    )
+    conn = db._conn
+    conn.execute('DROP TRIGGER memory_archive_fts_ai')
+    conn.execute('DROP TRIGGER memory_archive_fts_ad')
+    conn.execute('DROP TRIGGER memory_archive_fts_au')
+    conn.execute('DROP TABLE memory_archive_fts')
+    conn.execute(
+        'CREATE VIRTUAL TABLE memory_archive_fts USING fts5('
+        " subject, digest, content='memory_archive', content_rowid='id')"
+    )
+    conn.execute(
+        "INSERT INTO memory_archive_fts(memory_archive_fts) VALUES ('rebuild')"
+    )
+    conn.execute(
+        'CREATE TRIGGER memory_archive_fts_ai AFTER INSERT ON memory_archive'
+        ' BEGIN INSERT INTO memory_archive_fts(rowid, subject, digest)'
+        ' VALUES (new.id, new.subject, new.digest); END'
+    )
+    conn.commit()
+    assert store.search('prefill') == []          # old shape cannot see it
+
+    fresh = MemoryArchiveStore(Database.connect(home))
+    assert [h['id'] for h in fresh.search('prefill')] == [old]
+
+    # the triggers were recreated for the new shape, not left at the old one
+    new = fresh.add(
+        source='history', kind='thinking', subject='exit code: 0',
+        digest='exit code: 0', original='tokens per second dropped steadily',
+        source_ref='history:s1#2:0', session_id='s1',
+    )
+    assert [h['id'] for h in fresh.search('steadily')] == [new]
+
+
 def test_search_survives_fts_syntax_in_the_query(db):
     store = MemoryArchiveStore(db)
     hit = store.add(
