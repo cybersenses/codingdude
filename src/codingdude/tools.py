@@ -1259,7 +1259,18 @@ def build_delegation_toolset(
             name, config.models.fallback_base_url, config.providers)
 
     async def delegate(ctx: RunContext[Any], task: str, write: bool = False,
-                       function: str | None = None) -> str:
+                       function: str | None = None,
+                       files_in_scope: list[str] | None = None,
+                       acceptance: str = '',
+                       partition: str = '',
+                       forbidden: list[str] | None = None,
+                       evidence_required: list[str] | None = None) -> str:
+        '''Delegate a task to a subagent on the configured subagent model.
+
+        write=false: read-only research. write=true: a coding task in its own
+        git worktree whose diff comes back for review - it must name
+        files_in_scope (or state the partition its boundary derives from), and
+        acceptance is the command that proves the work.'''
         import uuid as _uuid
 
         from pydantic_ai import Agent
@@ -1270,9 +1281,12 @@ def build_delegation_toolset(
         from pydantic_ai.settings import ModelSettings
 
         from .delegation import (
+            CodingBrief,
             brief_prompt,
             build_brief,
             child_usage_limits,
+            coding_brief_is_scoped,
+            coding_brief_prompt,
             delegate_span_name,
             delegation_abort_message,
         )
@@ -1329,6 +1343,17 @@ def build_delegation_toolset(
         if write and approvals is None:
             return ('error: write delegations require an approval policy '
                     '(none configured for this session)')
+        # R111 DE-2 (#479, REQ-1): a coding delegation carries a brief, and a
+        # brief with no boundary is refused before any spend. Checked here,
+        # ahead of the worktree and the run, so a refusal costs nothing.
+        if write and not coding_brief_is_scoped(files_in_scope or [], partition):
+            return (
+                'refused: unscoped-brief. A write delegation must name '
+                'files_in_scope (the files this specialist may touch) or state '
+                'a partition (the derivation of the boundary). An unbounded '
+                'coding brief is how a fan-out produces a diff nobody asked '
+                'for.'
+            )
         delegation_id = 'dlg-' + _uuid.uuid4().hex[:8]
         sandbox_name = 'delegation-' + uuid.uuid4().hex[:8]
         agent_workdir = workdir
@@ -1342,6 +1367,26 @@ def build_delegation_toolset(
         except WorktreeError:
             isolated = False  # no git history / name clash: unisolated, said so
         brief = build_brief(task, agent_workdir, cfg.max_requests)
+        # R111 DE-2 (#479): the coding path gets its own brief and its own
+        # instructions; the research path is untouched. One branch, so the two
+        # prompts cannot silently drift into one another.
+        if write:
+            run_input = coding_brief_prompt(CodingBrief(
+                task=task,
+                files_in_scope=list(files_in_scope or []),
+                acceptance=acceptance,
+                partition=partition,
+                forbidden=list(forbidden or []),
+                evidence_required=list(evidence_required or []),
+                budget=cfg.max_requests,
+                symbols=brief.symbols,
+                contract=brief.contract,
+                contract_source=brief.contract_source,
+            ))
+            instruction_prompt = 'delegation-coding'
+        else:
+            run_input = brief_prompt(brief)
+            instruction_prompt = 'delegation'
         # R93-A: the delegated run is handed the parent's `ctx.usage`, so its
         # request budget is measured from what the session has already spent
         # (see delegation.child_usage_limits for why a bare limit is wrong),
@@ -1382,7 +1427,7 @@ def build_delegation_toolset(
         from .operator_files import operator_files_toolset
 
         toolsets = [operator_files_toolset(toolsets, workdir)]
-        instructions = load_prompt('delegation')
+        instructions = load_prompt(instruction_prompt)
         if overlay:
             instructions += '\n\n' + overlay
         # R91 #338: one-shot cache profile — every delegation re-sends the
@@ -1422,7 +1467,7 @@ def build_delegation_toolset(
         try:
             try:
                 result = await sub_agent.run(
-                    brief_prompt(brief) + '\n\n' + result_block_instruction(),
+                    run_input + '\n\n' + result_block_instruction(),
                     usage=ctx.usage,
                     usage_limits=limits,
                 )
@@ -1484,6 +1529,11 @@ def build_delegation_toolset(
                     'cost_usd': spent.cost,
                 },
                 reason=reason,
+                # DE-2: the brief's boundary is what makes a scope violation
+                # checkable; a research delegation declares no scope, so only
+                # the coding path passes one.
+                files_in_scope=files_in_scope if write else None,
+                forbidden=forbidden or (),
             ))
 
         if result is None:

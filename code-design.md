@@ -3095,3 +3095,57 @@ where the design names `parse_result_block`. The code follows the design
 (`parse_result_block`), `unparsed` was added as a real field + render line,
 and the ticket body was corrected - a ticket that disagrees with the approved
 design is a defect in the ticket, not licence to drift the code.
+
+## R111 #479 - the coding brief (DE-2, REQ-1)
+
+**Problem.** A write delegation was handed the research prompt, whose first
+line says "read-only research for the main agent" - the defect REQ-1 names -
+and a task string with no boundary at all. So a coding child could widen its
+own scope and the parent had no way to say "these files, proved this way".
+
+**Design** (tech design #8 §4.1). `delegation.CodingBrief` carries the REQ-1
+five: `files_in_scope`, `acceptance`, `partition`, `forbidden`,
+`evidence_required` (plus `budget`, and the `symbols`/`contract`/
+`contract_source` that `build_brief` already gathers from the workdir).
+`coding_brief_prompt(brief)` renders them; `brief_prompt` (research) is
+untouched - the two prompts are two functions, so they cannot drift into one
+another.
+
+**The invariant** is `coding_brief_is_scoped(files_in_scope, partition)`:
+a named file list, or a partition that states the derivation. Empty plus
+unstated is refused by `delegate(write=True)` with `refused: unscoped-brief`,
+checked *before* the worktree is made and before any spend, because a refusal
+that costs a worktree and a model call is not a refusal. Empty plus a stated
+derivation is allowed: a partition written out is a boundary even when it is
+expressed as a derivation.
+
+**New prompt** `src/codingdude/prompts/delegation-coding.md`, chosen by one branch in
+`delegate` (`instruction_prompt = 'delegation-coding' if write else
+'delegation'`): it says the child works in its own git worktree, that the
+change returns as a diff the parent applies, and that an unrun claim is worse
+than an empty evidence list. The research prompt still says "read-only
+research" - correct for that path, and the test asserts both directions.
+
+**Schema.** `delegate` gains the five model-visible arguments. It also had *no
+description at all* (`tool.description` was `None`), so five undocumented
+arguments would have been unusable; a short docstring now names both paths and
+the two arguments a write delegation must supply. That description is part of
+the tool-schema tax - four lines, not four paragraphs.
+
+**Envelope.** The brief's boundary is what makes DE-1's `scope_violations`
+live: `_envelope` now passes `files_in_scope` (write path only) and
+`forbidden`, so a child that edits outside its scope produces a populated
+`scope_violations` line instead of an empty one.
+
+**Evidence.** `tests/test_delegation_brief.py` grows from 6 to 13 tests: every
+`CodingBrief` field renders; the coding brief and the coding prompt carry no
+"read-only" wording while the research prompt still does; the scoping
+invariant in all five shapes (files, partition, whitespace partition, both
+empty, None); `delegate(write=True)` with no boundary is refused with
+`unscoped-brief` and the child model is never called; a coding delegation's
+child sees `Coding brief:` / `Files in scope` / `Acceptance` / `Partition` and
+no "read-only research"; the delegate tool's description names the new
+arguments and the schema exposes all five. Five existing write-path tests
+called `delegate(write=True)` with no boundary - the old contract - and now
+pass `files_in_scope` (`test_delegation_exec.py` x4,
+`test_delegation_result.py` x1). Delegation set: 125 passed, exit 0.

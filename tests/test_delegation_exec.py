@@ -98,7 +98,9 @@ async def test_write_delegation_exposes_exec_tool(engine, workdir):
     _init_repo(workdir)
     outcome = await engine.run(
         prompt='delegate', workdir=workdir,
-        model=delegator({'task': 't', 'write': True}), approvals=POLICY,
+        model=delegator({'task': 't', 'write': True,
+                         'files_in_scope': ['src/a.py']}),
+        approvals=POLICY,
         subagent_model=sub_script({'report_tools': True}),
     )
     tools_line = outcome.output.split('TOOLS:')[1].split('\n')[0]
@@ -111,7 +113,9 @@ async def test_exec_in_sandbox_runs_in_sandbox_and_reports_diff(engine, workdir)
     _init_repo(workdir)
     outcome = await engine.run(
         prompt='delegate', workdir=workdir,
-        model=delegator({'task': 'try a change', 'write': True}), approvals=POLICY,
+        model=delegator({'task': 'try a change', 'write': True,
+                         'files_in_scope': ['probe.txt']}),
+        approvals=POLICY,
         subagent_model=sub_script({'command': 'echo hi > probe.txt'}),
     )
     out = outcome.output
@@ -128,7 +132,9 @@ async def test_write_delegation_without_git_errors_exec(engine, workdir):
     """No git history: no isolated sandbox, so exec must error, not touch main."""
     outcome = await engine.run(
         prompt='delegate', workdir=workdir,
-        model=delegator({'task': 't', 'write': True}), approvals=POLICY,
+        model=delegator({'task': 't', 'write': True,
+                         'files_in_scope': ['src/a.py']}),
+        approvals=POLICY,
         subagent_model=sub_script({'command': 'echo pwned > pwned.txt'}),
     )
     assert 'error: no sandbox named' in outcome.output
@@ -143,8 +149,9 @@ async def test_write_delegation_clean_tree_reports_no_diff(engine, workdir):
 
     outcome = await engine.run(
         prompt='delegate', workdir=workdir,
-        model=delegator({'task': 'look only', 'write': True}), approvals=POLICY,
-        subagent_model=scripted(quiet),
+        model=delegator({'task': 'look only', 'write': True,
+                         'files_in_scope': ['src/a.py']}),
+        approvals=POLICY, subagent_model=scripted(quiet),
     )
     # R111 DE-1: the envelope carries "no change" - no diff block, no files
     out = outcome.output

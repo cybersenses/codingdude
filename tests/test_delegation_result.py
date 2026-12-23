@@ -334,7 +334,8 @@ async def test_the_sandbox_diff_lands_in_the_envelope(engine, workdir):
 
     outcome = await engine.run(
         prompt='delegate', workdir=workdir,
-        model=delegator({'task': 'try a change', 'write': True}),
+        model=delegator({'task': 'try a change', 'write': True,
+                            'files_in_scope': ['probe.txt']}),
         approvals=POLICY,
         subagent_model=scripted(writing_child),
     )
