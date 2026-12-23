@@ -20,7 +20,9 @@ from codingdude.context import (
     ASSISTANT_STUB,
     CHARS_PER_TOKEN,
     CLEARED_STUB,
+    COMPLETION_FLOOR_TOKENS,
     DEFAULT_PART_CHARS,
+    MIN_COMPLETION_FLOOR_TOKENS,
     THINKING_STUB,
     ContextManager,
     head_tail,
@@ -531,4 +533,105 @@ def test_a_truncated_part_is_not_truncated_again():
     )
     assert cleared_twice == 0
     assert twice[0].parts[0].content == kept_once
+
+
+# R109 #488 — the wall. Trace 2026-12-23T06:27-06:31Z (run GzZVx45Bflc):
+#   CONTEXT_COMPACTED cleared=0 before=110336 after=110336 budget=110375
+#   CONTEXT_MAX_TOKENS allowed=39 room=39 history_tokens=110336
+#   RUN_ERROR "Model token limit (39) exceeded before any response was
+#              generated."
+# Room walked 3487 -> 39 over four minutes while the ladder reported no work
+# at every rung: stubbing is not removing, so a long session's floor is the
+# sum of its smallest parts and the guard had nothing left to shed.
+
+
+def _turn_prompts(pairs: int, chars: int = 1_000) -> list:
+    """`pairs` user turns whose prompts alone are ~`chars/4` tokens each.
+
+    A prompt is never stubbed and never truncated below `DEFAULT_PART_CHARS`,
+    so these are the parts that set a long session's floor: stubbing the
+    narration around them cannot go below it.
+    """
+    return [
+        FakeMessage(FakePart(f"turn {i} " + "p" * chars, "user-prompt"))
+        for i in range(pairs)
+    ]
+
+
+def test_the_compaction_target_leaves_room_for_the_answer():
+    # The ladder used to stop at the whole budget, so the guard was allowed to
+    # leave the history at 100% of it with nothing left to answer with.
+    cm = ContextManager(model_limit=128_000, reserved=17_625)
+    assert cm.available == 110_375
+    assert cm.completion_floor == COMPLETION_FLOOR_TOKENS
+    assert cm.history_target == 110_375 - COMPLETION_FLOOR_TOKENS
+    assert cm.available - cm.history_target == COMPLETION_FLOOR_TOKENS
+
+
+def test_the_completion_floor_never_asks_for_more_than_the_window_can_give():
+    # A 8,142-token window with 6,942 of per-request overhead leaves 1,200
+    # tokens of history room in total: a flat 1,024-token answer floor would
+    # allow a 176-token conversation and refuse everything else, which
+    # test_lifecycle's configured-window case is exactly. Half the budget
+    # protects the answer without making the run impossible.
+    cm = ContextManager(model_limit=8_142, reserved=6_942)
+    assert cm.available == 1_200
+    assert cm.completion_floor == 600
+    assert cm.history_target == 600
+    # Never below a usable answer, however small the window.
+    assert ContextManager(model_limit=100).completion_floor == (
+        MIN_COMPLETION_FLOOR_TOKENS)
+    # A window that can afford the full floor still gets it.
+    cm = ContextManager(model_limit=128_000, reserved=17_625)
+    assert cm.completion_floor == COMPLETION_FLOOR_TOKENS
+
+
+def test_the_drop_rung_is_opt_in():
+    # Persisting callers (run-start `maybe_compact`, the post-overflow retry)
+    # must never lose a message: only the request-scoped guard may drop.
+    cm = ContextManager(model_limit=2_000)          # target 976
+    history = _turn_prompts(6)                      # floor ~1,500 tokens
+    assert cm.total_tokens(history) > cm.history_target
+    kept, _ = mechanical_compact(history, cm, force=True)
+    assert len(kept) == len(history)
+    dropped, _ = mechanical_compact(history, cm, force=True, drop_oldest=True)
+    assert len(dropped) < len(history)
+
+
+def test_the_drop_rung_drops_whole_turn_groups_and_keeps_the_live_turn():
+    cm = ContextManager(model_limit=2_000)
+    history = _turn_prompts(6)
+    live = history[-1].parts[0].content            # the turn being served
+    dropped, _ = mechanical_compact(history, cm, force=True, drop_oldest=True)
+    assert cm.total_tokens(dropped) <= cm.history_target
+    prompts = _prompts(dropped)
+    assert live in prompts                         # the live turn survived
+    assert prompts == [f"turn {i} " + "p" * 1_000 for i in range(3, 6)]
+    assert dropped[-1] is history[-1]
+
+
+def test_the_drop_rung_leaves_a_promptless_history_alone():
+    # Nothing to group by means nothing safe to drop: leave it and let the
+    # guard refuse, rather than guess at a boundary.
+    cm = ContextManager(model_limit=2_000)
+    history = [FakeMessage(FakePart("a " + "z" * 4_000)) for _ in range(6)]
+    out, _ = mechanical_compact(history, cm, force=True, drop_oldest=True)
+    assert len(out) == len(history)
+
+
+def test_the_drop_rung_keeps_a_tool_call_and_its_return_together():
+    # A turn group holds the prompt, the call and the return, so dropping at a
+    # group boundary can never orphan a `ToolReturnPart`.
+    cm = ContextManager(model_limit=3_000)
+    history = []
+    for i in range(4):
+        history.append(FakeMessage(
+            FakePart(f"turn {i} " + "p" * 2_000, "user-prompt")))
+        history.append(FakeMessage(FakePart(f"call {i}", "tool-call")))
+        history.append(FakeMessage(FakeToolReturn(f"result {i} " + "r" * 4_000)))
+    dropped, _ = mechanical_compact(history, cm, force=True, drop_oldest=True)
+    assert len(dropped) < len(history)
+    kinds = [m.parts[0].part_kind for m in dropped]
+    assert kinds == ["user-prompt", "tool-call", "tool-return"] * (
+        len(dropped) // 3)
 

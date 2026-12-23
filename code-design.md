@@ -2985,6 +2985,84 @@ a second pass reports `cleared=0`. Full suite: 1852 passed, 1 skipped, exit 0.
 ruff clean, mypy clean (89 files), arch_lint unchanged at 98 findings
 (measured against the same tree with the change stashed - same fingerprints).
 
+## #488 - a room of 39 tokens is a refusal, and the ladder can now shed
+
+**Problem (measured).** The reported failure is `Model token limit (39)
+exceeded before any response was generated` - #477's sibling, one rung up. Run
+GzZVx45Bflc, trace 06:27:25Z-06:31:31Z, same session:
+
+    06:31:31 CONTEXT_COMPACTED  cleared=0 before=110336 after=110336 budget=110375
+    06:31:31 CONTEXT_MAX_TOKENS requested=65536 allowed=39 room=39
+             history_tokens=110336 reserved_tokens=17625 model_limit=128000
+    06:31:35 RUN_ERROR  "Model token limit (39) exceeded ..."
+
+Room walked 3487, 3442, 3395, 3057, 768, 3135, 2832, 2737, 2472, 2073, 1179,
+894, 728, **39** over four minutes. Two defects:
+
+1. #477's floor was bypassed by any positive room. `allowed = min(requested,
+   room)` whenever `room > 0`, so the 1024 floor was consulted only when
+   nothing was left at all - a room of 39 went out as `max_tokens: 39`.
+2. The guard's target was the whole budget. Escalation stopped at
+   `total_tokens(out) <= cm.available`, so the history was allowed to occupy
+   100% of it with no room for the answer. And when the ladder is at its stub
+   floor - `cleared: 0` at every rung, as here - nothing in it can free a token
+   more, because stubbing is not removing: a long session's floor is the sum of
+   its smallest parts (prompts are never stubbed, and are truncated only when
+   they alone exceed the cap).
+
+**Design.** Three changes, no new seam.
+
+- `context.COMPLETION_FLOOR_TOKENS` (1024) is the one home for the completion
+  floor and `ContextManager.completion_floor` the one place it is applied:
+  `COMPLETION_FLOOR_TOKENS` when the history budget can afford it, half the
+  budget when the window cannot (`MIN_COMPLETION_FLOOR_TOKENS` = 128 as the
+  absolute floor). A floor the window cannot meet refuses every request instead
+  of protecting one - a 8,142-token window with 6,942 of per-request overhead
+  leaves 1,200 tokens of history room in total, and `tests/test_lifecycle.py`
+  is exactly that configured case. `run_pipeline._MIN_COMPLETION_TOKENS` is
+  gone: the guard reads the manager's floor, so the refusal threshold and the
+  compaction target cannot drift apart. `ContextManager.history_target` =
+  `available - completion_floor` is what compaction aims for, and the ladder
+  escalates against it.
+- `mechanical_compact` gains one opt-in rung, `drop_oldest`: when every part is
+  already at its stub and the history is still over the target, drop the oldest
+  complete turn groups (a group is a `user-prompt` message up to the next one,
+  so a `ToolReturnPart` can never outlive its `ToolCallPart`; the newest group
+  is the turn being served and a promptless history is left alone). Opt-in
+  because the callers that PERSIST their result - run-start `maybe_compact` and
+  the post-overflow retry - must not lose history; only the per-request guard,
+  whose output shapes one wire request and is never persisted, passes it.
+  `CONTEXT_COMPACTED` now carries `dropped` (counted by the caller as
+  `len(messages) - len(compacted)`, so a removed message is not counted as a
+  rewritten one) and `history_target`.
+- `BoundMaxTokens` refuses when `room < floor`, not only when `room <= 0`: a
+  tiny positive room is the same doomed request wearing a quieter number. The
+  refusal still rides `models.compact_per_request`, so the opt-out path is
+  unchanged and still clamps.
+
+**Impact.** Nothing changes on a run that fits: `needs_compaction` fires at
+0.8 x `available`, far below the new target, and a run that never reaches the
+wall never drops a message. Only a history already at its floor is affected.
+`HistoryManager.maybe_compact` and engine's overflow retry are unchanged
+behaviourally (they do not pass `drop_oldest`), though their escalation now aims
+1024 tokens lower - which is what makes room for the answer after a trim.
+
+**Evidence.** `tests/test_context.py` 42 passed (6 new: the target leaves answer
+room, the floor never exceeds what the window can give, the rung is opt-in,
+whole groups only with the live turn kept, a promptless history untouched, a
+call never orphaned). `tests/test_context_capabilities.py` 18 passed (3 new:
+the measured room of 39 refuses naming its numbers, the guard reclaims a
+history at its stub floor through the real seam with the caller's list
+untouched, a wall the rung cannot clear is refused not sent). Context/caps set
+(4 files): 70 passed, exit 0; `tests/test_lifecycle.py` 3 passed (the small
+configured window that the fixed floor broke). ruff clean, mypy clean (90
+files). Full suite: 1893 passed, 1 skipped (826s, `.scratch/gates_488.log`,
+no failure line). A first full run on the fixed-floor version failed one
+existing test - `tests/test_lifecycle.py::test_compaction_triggers_on_token_limit_from_config`,
+a configured 8,142-token window whose 1,200 tokens of history room a flat
+1,024-token answer floor refuses outright; that is what `completion_floor`'s
+scaling fixed.
+
 ## R110 #475 - archive recall indexes the original, not just the header
 
 **Problem.** #476's FTS index covered `subject` and `digest` only, so a memory
@@ -3029,3 +3107,123 @@ rows found by their own rare original word (0.8% -> 100.0%); FTS storage
 0.98 MB -> 2.69 MB; `search("prefill")` returns 10 hits, none carrying
 `original`. Full suite: 1855 passed, 1 skipped, exit 0; ruff clean; mypy
 clean (89 files).
+
+## R111 #478 - the delegation return envelope (DE-1)
+
+**Problem.** A delegation answered with prose; nothing told the parent what
+the child ran, what it touched, or what it could not finish. So "the subagent
+said the tests pass" was unfalsifiable, and the only integration path for a
+write delegation was retyping another agent's edit (PRD #4 REQ-2).
+
+**Design** (tech design #8 §3.3, §4.2). `src/codingdude/delegation_result.py`:
+the wrapper assembles every fact it owns (`delegation_id`, `function`, `model`,
+`spend`, `diff`, `status`) and the child contributes only what the wrapper
+cannot know (`claim`, `commands`, `files_touched`, `could_not_do`, `tests`) in
+ONE fenced `delegation-result` block. Two fences on purpose: the child writes
+`delegation-result`, the wrapper renders `delegation-envelope`, so a finished
+return can never be re-read as a child's answer.
+
+- `parse_result_block(text) -> (payload, defect)` is pure and total: the LAST
+  block wins, unknown keys are ignored, wrong types are dropped and named in
+  the defect, invalid JSON returns `(None, defect)` - a malformed block must
+  not fail a run that already spent money.
+- `assemble_result(...)` is the wrapper seam: a child that wrote no block gets
+  `claim_source='prose'`, a claim taken from its first substantive line, and a
+  recorded defect - a visible gap (REQ-14), never a silent one. A child that
+  wrote a block the parser could not read gets `unparsed=True` as well, so
+  "ignored the contract" and "answered it badly" stay two different failures
+  (`has_result_block` is the guard). `files_touched` falls back to the patch's
+  own `+++ b/` headers when the child reported none, so the edit list cannot
+  be lost by omission.
+- `DelegationResult.__post_init__` enforces the two invariants: `returned`
+  needs a claim, any other status needs a reason.
+- `render_envelope` renders ONE fenced `delegation-envelope` block whose body
+  is line-oriented (`key: value`) because the reader is a model; the diff and
+  the test excerpt keep their own fenced blocks after it (inside the envelope
+  a ``` in a diff would end the fence) so neither is reformatted (`diff` has
+  to stay byte-exact for a later `git apply`).
+- `result_block_instruction()` is appended to the child's run input in ONE
+  place (`brief_prompt(brief) + instruction`), so the contract cannot drift
+  between the research prompt and DE-2's coding brief.
+
+**Wiring** (`tools.build_delegation_toolset.delegate`): the return is the
+child's prose plus the envelope. The abort path (the only one with no result)
+carries `status: budget` and the abort message as `reason`, so a failed
+delegation is data the parent can read rather than a string it must parse.
+`delegate`'s schema is unchanged - a changed signature is a prompt-level
+migration for every skill and eval.
+
+**Evidence.** New `tests/test_delegation_result.py` (19 tests): prose fallback,
+malformed and non-object blocks, last-block-wins, field round trip, wrong-type
+dropping with defects named, unknown keys ignored, scope violations (forbidden
+vs out-of-scope, plus the `src/a.pyc` prefix guard), patch-header file list,
+the two invariants, the rendered diff staying byte-exact, the `unparsed` flag
+distinguishing an ignored contract from a bad answer, the instruction naming
+the fence the parser reads, and three end-to-end runs through the engine
+(envelope present, prose-only marked prose, sandbox diff inside the envelope).
+Five existing tests asserted the exact return string and now assert the
+envelope contract (`test_delegation.py` x3, `test_delegation_budget.py`,
+`test_delegation_exec.py`). Delegation set: 118 passed, exit 0.
+
+**Review finding, fixed.** The evaluator flagged two drifts between the ticket
+text and design #8: the ticket said `claim_source='envelope'`/`unparsed=True`
+while the design fixes `claim_source: Literal['block','prose']` and makes
+`unparsed` its own visible flag, and it named the parser `parse_envelope`
+where the design names `parse_result_block`. The code follows the design
+(`parse_result_block`), `unparsed` was added as a real field + render line,
+and the ticket body was corrected - a ticket that disagrees with the approved
+design is a defect in the ticket, not licence to drift the code.
+
+## R111 #479 - the coding brief (DE-2, REQ-1)
+
+**Problem.** A write delegation was handed the research prompt, whose first
+line says "read-only research for the main agent" - the defect REQ-1 names -
+and a task string with no boundary at all. So a coding child could widen its
+own scope and the parent had no way to say "these files, proved this way".
+
+**Design** (tech design #8 §4.1). `delegation.CodingBrief` carries the REQ-1
+five: `files_in_scope`, `acceptance`, `partition`, `forbidden`,
+`evidence_required` (plus `budget`, and the `symbols`/`contract`/
+`contract_source` that `build_brief` already gathers from the workdir).
+`coding_brief_prompt(brief)` renders them; `brief_prompt` (research) is
+untouched - the two prompts are two functions, so they cannot drift into one
+another.
+
+**The invariant** is `coding_brief_is_scoped(files_in_scope, partition)`:
+a named file list, or a partition that states the derivation. Empty plus
+unstated is refused by `delegate(write=True)` with `refused: unscoped-brief`,
+checked *before* the worktree is made and before any spend, because a refusal
+that costs a worktree and a model call is not a refusal. Empty plus a stated
+derivation is allowed: a partition written out is a boundary even when it is
+expressed as a derivation.
+
+**New prompt** `src/codingdude/prompts/delegation-coding.md`, chosen by one branch in
+`delegate` (`instruction_prompt = 'delegation-coding' if write else
+'delegation'`): it says the child works in its own git worktree, that the
+change returns as a diff the parent applies, and that an unrun claim is worse
+than an empty evidence list. The research prompt still says "read-only
+research" - correct for that path, and the test asserts both directions.
+
+**Schema.** `delegate` gains the five model-visible arguments. It also had *no
+description at all* (`tool.description` was `None`), so five undocumented
+arguments would have been unusable; a short docstring now names both paths and
+the two arguments a write delegation must supply. That description is part of
+the tool-schema tax - four lines, not four paragraphs.
+
+**Envelope.** The brief's boundary is what makes DE-1's `scope_violations`
+live: `_envelope` now passes `files_in_scope` (write path only) and
+`forbidden`, so a child that edits outside its scope produces a populated
+`scope_violations` line instead of an empty one.
+
+**Evidence.** `tests/test_delegation_brief.py` grows from 6 to 13 tests: every
+`CodingBrief` field renders; the coding brief and the coding prompt carry no
+"read-only" wording while the research prompt still does; the scoping
+invariant in all five shapes (files, partition, whitespace partition, both
+empty, None); `delegate(write=True)` with no boundary is refused with
+`unscoped-brief` and the child model is never called; a coding delegation's
+child sees `Coding brief:` / `Files in scope` / `Acceptance` / `Partition` and
+no "read-only research"; the delegate tool's description names the new
+arguments and the schema exposes all five. Five existing write-path tests
+called `delegate(write=True)` with no boundary - the old contract - and now
+pass `files_in_scope` (`test_delegation_exec.py` x4,
+`test_delegation_result.py` x1). Delegation set: 125 passed, exit 0.

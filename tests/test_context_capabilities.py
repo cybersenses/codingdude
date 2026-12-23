@@ -312,6 +312,121 @@ async def test_bound_max_tokens_never_asks_for_more_than_the_room_left():
     cm = ContextManager(model_limit=12_691, reserved=6_691)  # budget 6,000
     history = [FakeMsg(FakePart("x" * 23_000))]  # 5,750 -> 250 room left
     rctx = FakeRequestContext({"max_tokens": 65_536}, history)
-    out = await _bound_cap(cm).prepare_model_request(None, rctx)
+    # The guard-opt-out path: with compaction on, the same request is refused
+    # (#488, below) — `room < floor` is the same doomed request as a negative
+    # one, just quieter.
+    out = await _bound_cap(
+        cm, refuse_over_budget=False,
+    ).prepare_model_request(None, rctx)
     assert out.model_settings["max_tokens"] == 250
+
+
+# R109 #488: the floor is a REFUSAL threshold, not only a clamp. Measured
+# 2026-12-23T06:31Z (run GzZVx45Bflc): `cleared: 0` at every rung while room
+# walked 3,487 -> 39, then `Model token limit (39) exceeded`.
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_refuses_a_room_below_the_floor():
+    from codingdude.errors import ContextBudgetExhausted
+
+    cm = ContextManager(model_limit=12_691, reserved=6_691)  # budget 6,000
+    history = [FakeMsg(FakePart("x" * 23_000))]  # 5,750 -> 250 room left
+    traced: list = []
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    with pytest.raises(ContextBudgetExhausted) as excinfo:
+        await _bound_cap(cm, traced.append).prepare_model_request(None, rctx)
+    message = str(excinfo.value)
+    assert "250" in message          # the room that is left
+    assert "1,024" in message        # the floor it must clear
+    over = [e for e in traced if e.get("type") == "CONTEXT_OVER_BUDGET"]
+    assert len(over) == 1
+    assert over[0]["room"] == 250
+
+
+@pytest.mark.asyncio
+async def test_bound_max_tokens_refuses_the_measured_room_of_39():
+    """The reported failure, with the trace's own numbers: history 110,336 +
+    overhead 17,625 against a 128,000 window leaves 39 tokens, and the request
+    went out as `max_tokens: 39`."""
+    from codingdude.errors import ContextBudgetExhausted
+
+    cm = ContextManager(model_limit=128_000, reserved=17_625)   # budget 110,375
+    history = [FakeMsg(FakePart("x" * 441_344))]                # 110,336 tokens
+    traced: list = []
+    rctx = FakeRequestContext({"max_tokens": 65_536}, history)
+    with pytest.raises(ContextBudgetExhausted) as excinfo:
+        await _bound_cap(cm, traced.append).prepare_model_request(None, rctx)
+    message = str(excinfo.value)
+    assert "leaving 39 for the answer (the floor is 1,024)" in message
+    assert "110,336" in message and "17,625" in message and "128,000" in message
+    over = [e for e in traced if e.get("type") == "CONTEXT_OVER_BUDGET"]
+    assert len(over) == 1 and over[0]["room"] == 39
+
+
+@pytest.mark.asyncio
+async def test_the_guard_reclaims_a_history_at_its_stub_floor():
+    """R109 #488, the measured wall: a long session's floor is the sum of the
+    parts nothing can shrink (prompts are never stubbed), so the ladder
+    reported `cleared: 0` every request while room walked down to 39 tokens
+    and the request went out capped at 39.
+
+    Through the real seam: the guard drops oldest turn groups, the request that
+    reaches the model leaves answer room, and the history handed in is
+    untouched — the drop is request-scoped, nothing is persisted."""
+    cm = ContextManager(model_limit=6_000, reserved=1_000)  # target 3,976
+    traced: list = []
+    seen: list[list[ModelMessage]] = []
+
+    def fn(messages, info):
+        seen.append(list(messages))
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    agent = Agent(
+        model=FunctionModel(fn),
+        capabilities=context_capabilities(cm, _collector(traced)),
+    )
+    history = []
+    for i in range(12):
+        # ~1,000 tokens of prompt each: nothing in the ladder can shed it.
+        history.append(_pyai_user(f"turn {i} " + "p" * 4_000))
+    before = list(history)
+    await agent.run("finish up", message_history=history)
+
+    assert seen, "model never called"
+    sent = seen[0]
+    assert cm.total_tokens(sent) <= cm.history_target
+    # The live turn survived and the oldest groups are the ones that went.
+    assert any("finish up" in str(p.content)
+               for m in sent for p in m.parts
+               if getattr(p, "part_kind", "") == "user-prompt")
+    assert len(sent) < len(history)
+    assert history == before, "the drop leaked into the caller's history"
+    events = _events(traced)
+    assert events and events[-1]["dropped"] > 0
+    assert events[-1]["history_target"] == cm.history_target
+
+
+@pytest.mark.asyncio
+async def test_a_wall_the_drop_rung_cannot_clear_is_refused_not_sent():
+    """When the live turn alone fills the window there is nothing left to
+    drop: refuse with the numbers rather than send `max_tokens: 39`."""
+    from codingdude.errors import ContextBudgetExhausted
+
+    cm = ContextManager(model_limit=2_000, reserved=500)
+    traced: list = []
+
+    def fn(messages, info):  # pragma: no cover - the guard must not get here
+        raise AssertionError("a doomed request reached the model")
+
+    agent = Agent(
+        model=FunctionModel(fn),
+        capabilities=context_capabilities(cm, _collector(traced)),
+    )
+    with pytest.raises(ContextBudgetExhausted) as excinfo:
+        await agent.run("live turn " + "q" * 40_000, message_history=[])
+    message = str(excinfo.value)
+    assert f"the floor is {cm.completion_floor:,}" in message
+    over = [e for e in traced if e.get("type") == "CONTEXT_OVER_BUDGET"]
+    assert len(over) == 1 and over[0]["room"] < cm.completion_floor
 

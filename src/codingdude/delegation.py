@@ -150,6 +150,84 @@ def brief_prompt(brief: DelegationBrief) -> str:
     return '\n\n'.join(parts)
 
 
+@dataclass
+class CodingBrief:
+    """The brief a *coding* delegation carries (R111 DE-2, PRD #4 REQ-1).
+
+    A research delegation is described by its task; a coding delegation is
+    described by what it may touch, how it will be proved, and what must come
+    back. The five fields the model supplies (`files_in_scope`, `acceptance`,
+    `partition`, `forbidden`, `evidence_required`) are the REQ-1 list; the rest
+    is gathered by the wrapper from the workdir (`build_brief`, unchanged).
+    """
+
+    task: str
+    files_in_scope: list[str]        # relative paths; empty only when the
+    #                                  partition states the derivation
+    acceptance: str                  # the one command that proves it
+    partition: str                   # what this specialist owns, in a sentence
+    forbidden: list[str] = field(default_factory=list)
+    evidence_required: list[str] = field(default_factory=list)
+    budget: int = 0
+    symbols: list[str] = field(default_factory=list)
+    contract: str | None = None
+    contract_source: str | None = None
+
+
+def coding_brief_is_scoped(files_in_scope, partition: str) -> bool:
+    """The REQ-1 invariant: a named file list, or a stated derivation.
+
+    An unbounded coding brief is the brief-inflation risk the PRD names: the
+    child gets "the repo" as its scope and the parent gets a diff nobody asked
+    for. Empty + unstated is refused (`reason:"unscoped-brief"`); empty +
+    stated is allowed, because a partition written out is a boundary even when
+    it is expressed as a derivation.
+
+    Blank entries are not a boundary: `['']` is the same unbounded brief as
+    `[]`, and a model that fills the list with an empty string has not named
+    a file.
+    """
+    named = any(str(entry).strip() for entry in (files_in_scope or []))
+    return named or bool((partition or '').strip())
+
+
+def coding_brief_prompt(brief: CodingBrief) -> str:
+    """The coding delegation's run input: the task, then the boundary.
+
+    Deliberately not `brief_prompt`: a coding child is told what it may touch,
+    how it is proved and what must come back. It carries no read-only wording -
+    a brief that calls a write delegation "read-only research" is the defect
+    REQ-1 names.
+    """
+    parts = [brief.task]
+    extras: list[str] = []
+    if brief.files_in_scope:
+        extras.append(
+            'Files in scope (touch nothing outside these): '
+            + ', '.join(brief.files_in_scope)
+        )
+    if brief.partition.strip():
+        extras.append('Partition: ' + brief.partition.strip())
+    if brief.acceptance.strip():
+        extras.append('Acceptance (the command that proves it): '
+                      + brief.acceptance.strip())
+    if brief.forbidden:
+        extras.append('Forbidden: ' + ', '.join(brief.forbidden))
+    if brief.evidence_required:
+        extras.append('Evidence required back: '
+                      + '; '.join(brief.evidence_required))
+    if brief.budget:
+        extras.append(f'Request budget: {brief.budget}')
+    if brief.symbols:
+        extras.append('Relevant symbols: ' + ', '.join(brief.symbols))
+    if brief.contract:
+        src = f' ({brief.contract_source})' if brief.contract_source else ''
+        extras.append(f'Spec contract{src}:\n{brief.contract}')
+    if extras:
+        parts.append('Coding brief:\n' + '\n'.join(extras))
+    return '\n\n'.join(parts)
+
+
 def child_usage_limits(
     used_requests: int, parent_limits: UsageLimits | None, max_requests: int,
     *, used_cost: float | Decimal | None = None, max_cost_usd: float | None = None,
