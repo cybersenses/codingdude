@@ -139,15 +139,18 @@ RESEARCH_PROMPT_SHA256 = (
 def test_the_research_prompt_is_byte_identical():
     """REQ-1 is scoped to coding delegations: the research path must not move."""
     import hashlib
-    from pathlib import Path
 
     from codingdude.prompts import load_prompt
 
-    path = Path('src/codingdude/prompts/delegation.md')
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert digest == RESEARCH_PROMPT_SHA256
-    assert load_prompt('delegation') == path.read_text(encoding='utf-8')
-    assert load_prompt('delegation').splitlines()[0] == (
+    text = load_prompt('delegation')
+    # Digest the LOADED text, not the file on disk: the checkout's line endings
+    # are the runner's business. CI checked the same prompt out CRLF
+    # (`7bdb82d1...`) and failed a pin taken over raw file bytes; `read_text`
+    # normalizes newlines, so this pin is the prompt, not the checkout.
+    assert '\r' not in text
+    assert hashlib.sha256(text.encode('utf-8')).hexdigest() == (
+        RESEARCH_PROMPT_SHA256)
+    assert text.splitlines()[0] == (
         'You are a CodingDude Subagent doing read-only research for the main '
         'agent.'
     )
