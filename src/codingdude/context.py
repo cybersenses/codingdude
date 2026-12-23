@@ -396,6 +396,36 @@ class ContextManager:
             return self.model_limit
         return max(1, self.model_limit - self.reserved)
 
+    @property
+    def completion_floor(self) -> int:
+        """Answer room a request must leave: `COMPLETION_FLOOR_TOKENS`, or
+        half the history budget when the window cannot offer that much (#488).
+
+        A floor the window cannot meet refuses every request instead of
+        protecting one: a 8,142-token window with 6,942 of per-request overhead
+        leaves 1,200 tokens of history room in total, so a flat 1,024-token
+        answer floor would allow a 176-token conversation and nothing more.
+        Half the budget keeps the protection where it matters — the room a
+        request can be asked to leave is always one it could have had.
+        """
+        return max(
+            MIN_COMPLETION_FLOOR_TOKENS,
+            min(COMPLETION_FLOOR_TOKENS, self.available // 2),
+        )
+
+    @property
+    def history_target(self) -> int:
+        """History size compaction aims for: the budget minus answer room.
+
+        R109 #488. The target used to be `available` itself, so the guard was
+        allowed to leave the history at 100% of the budget with no room for a
+        reply — measured on run GzZVx45Bflc the room walked 3,487 → 39 while
+        the ladder reported `cleared: 0` at every rung. A guard that ends the
+        run at the wall is not a valve: the target keeps `completion_floor`
+        free for the answer.
+        """
+        return max(1, self.available - self.completion_floor)
+
     def reserve(self, overhead_tokens: int) -> int:
         """Charge fixed per-request overhead against the window.
 
@@ -536,6 +566,21 @@ _TRUNCATED_MARK = "…[truncated to reclaim context]"
 #: budget-derived one, because there the estimate is what just failed.
 DEFAULT_PART_CHARS = 8000
 
+#: Completion room a request must leave for its answer (#488). Below this the
+#: request cannot produce a reply worth sending, so a `max_tokens` clamped to
+#: what is left is a doomed request wearing a number the guard chose. Measured
+#: 2026-12-23T06:31Z (run GzZVx45Bflc): room walked 3,487 → 39 as the history
+#: sat at its mechanical floor, the request went out with `max_tokens: 39`, the
+#: model spent it thinking, stopped on `length`, and pydantic-ai raised
+#: `Model token limit (39) exceeded`. One home: the guard refuses below this
+#: floor and the compaction target leaves it free.
+COMPLETION_FLOOR_TOKENS = 1024
+
+#: The least answer room worth protecting when the window cannot afford
+#: `COMPLETION_FLOOR_TOKENS` (#488): `ContextManager.completion_floor` floors
+#: here, so a tiny window still refuses a request it cannot answer.
+MIN_COMPLETION_FLOOR_TOKENS = 128
+
 
 #: Marker for an oversized part whose middle was dropped (#463). ASCII, so it
 #: survives any transport; the two ends are what carry a verdict.
@@ -608,6 +653,7 @@ def mechanical_compact(
     keep_budget_fraction: float = 0.5,
     max_part_chars: int | None = None,
     force: bool = False,
+    drop_oldest: bool = False,
 ) -> tuple[list, int]:
     """LLM-free per-request compaction: stub/truncate what the window cannot hold.
 
@@ -641,6 +687,17 @@ def mechanical_compact(
       Escalation stops as soon as the history fits — the trigger is a
       tidiness threshold, the budget is the wall.
 
+    R109 #488 changes what "fits" means and adds the rung that was missing.
+    The target is `cm.history_target` (the budget minus answer room), not the
+    budget itself: a ladder that stops at 100% of the
+    budget leaves the request nothing to answer with. And when every part is
+    already at its stub, nothing left to reclaim means the history has a
+    *floor* above the target — so `drop_oldest` drops the oldest complete turn
+    groups, whole, so a tool return can never outlive the call that produced
+    it. It is opt-in because the callers that persist their result must not
+    lose history: only the per-request guard, whose output is request-scoped,
+    may pass it.
+
     The input list and its messages are not mutated.
 
     `force` skips the `needs_compaction` gate (#466): after a provider has
@@ -649,18 +706,58 @@ def mechanical_compact(
 
     Returns (new_messages, cleared_count) — `cleared_count` counts messages
     the pass actually changed, so a firing that reclaimed nothing reports 0.
+    Turn groups removed by `drop_oldest` are counted by the caller as
+    `len(messages) - len(compacted)`: a removed message is not a rewritten one.
     """
     if not force and not cm.usage(messages).needs_compaction:
         return messages, 0
+    target = cm.history_target
     out = messages
     cleared_total = 0
     for scale in _KEEP_SCALE_LADDER:
         keep_budget = cm.available * keep_budget_fraction * scale
         out, cleared = _compact_pass(out, cm, keep_budget, max_part_chars)
         cleared_total += cleared
-        if cm.total_tokens(out) <= cm.available:
+        if cm.total_tokens(out) <= target:
             break
+    if drop_oldest and cm.total_tokens(out) > target:
+        out = _drop_oldest_groups(out, cm, target)
     return out, cleared_total
+
+
+def _turn_starts(messages) -> list[int]:
+    """Indices of the messages that open a turn: the ones carrying a prompt.
+
+    A turn group is `[start, next_start)`, so a group holds the prompt and
+    everything the agent did in answer to it — including the assistant message
+    carrying `ToolCallPart`s and the following `ToolReturnPart`s. That is what
+    makes a whole-group drop pairing-safe.
+    """
+    return [
+        i for i, msg in enumerate(messages)
+        if any(getattr(part, 'part_kind', '') == 'user-prompt'
+               for part in getattr(msg, 'parts', []))
+    ]
+
+
+def _drop_oldest_groups(messages, cm: ContextManager, target: int) -> list:
+    """Drop whole turn groups from the oldest end until the history fits.
+
+    R109 #488: the ladder can stub every part a history has and still sit
+    above the target — measured `cleared: 0` at every rung while room walked
+    down to 39 tokens. Stubbing is not removing, so the floor of a long session
+    is the sum of its smallest parts; only removing messages moves it.
+
+    The newest group is the turn being served and is never dropped, and a
+    history with no prompt at all (nothing to group by) is left alone.
+    """
+    out = list(messages)
+    while cm.total_tokens(out) > target:
+        starts = _turn_starts(out)
+        if len(starts) < 2:
+            break
+        out = out[starts[1]:]
+    return out
 
 
 #: Keep-window escalation steps (#477): the pass runs at the caller's fraction

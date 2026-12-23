@@ -182,8 +182,13 @@ def coding_brief_is_scoped(files_in_scope, partition: str) -> bool:
     for. Empty + unstated is refused (`reason:"unscoped-brief"`); empty +
     stated is allowed, because a partition written out is a boundary even when
     it is expressed as a derivation.
+
+    Blank entries are not a boundary: `['']` is the same unbounded brief as
+    `[]`, and a model that fills the list with an empty string has not named
+    a file.
     """
-    return bool(files_in_scope) or bool((partition or '').strip())
+    named = any(str(entry).strip() for entry in (files_in_scope or []))
+    return named or bool((partition or '').strip())
 
 
 def coding_brief_prompt(brief: CodingBrief) -> str:

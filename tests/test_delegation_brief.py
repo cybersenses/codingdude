@@ -127,7 +127,43 @@ def test_the_coding_brief_is_not_read_only_research():
     out = coding_brief_prompt(_coding_brief())
     assert 'read-only' not in out.lower()
     assert 'read-only' not in load_prompt('delegation-coding').lower()
-    assert 'read-only research' in load_prompt('delegation')  # research path
+
+
+#: The research prompt's bytes, pinned: DE-2 changes the *coding* path, so any
+#: edit here has to be deliberate - update this digest on purpose.
+RESEARCH_PROMPT_SHA256 = (
+    '004e9d487ee23ee3ee327fd4965a8546b2149ce18473f09d3b29f42ca82f1187'
+)
+
+
+def test_the_research_prompt_is_byte_identical():
+    """REQ-1 is scoped to coding delegations: the research path must not move."""
+    import hashlib
+    from pathlib import Path
+
+    from codingdude.prompts import load_prompt
+
+    path = Path('src/codingdude/prompts/delegation.md')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert digest == RESEARCH_PROMPT_SHA256
+    assert load_prompt('delegation') == path.read_text(encoding='utf-8')
+    assert load_prompt('delegation').splitlines()[0] == (
+        'You are a CodingDude Subagent doing read-only research for the main '
+        'agent.'
+    )
+
+
+def test_the_research_run_input_is_unchanged():
+    """`brief_prompt` (research) keeps its exact old rendering."""
+    from codingdude.delegation import DelegationBrief, brief_prompt
+
+    assert brief_prompt(DelegationBrief(task='look around', budget=10)) == (
+        'look around'
+    )
+    brief = DelegationBrief(task='t', budget=10, symbols=['loginUser'])
+    assert brief_prompt(brief) == (
+        't\n\nDelegation brief:\nRelevant symbols: loginUser'
+    )
 
 
 def test_a_scoped_coding_brief_needs_files_or_a_stated_partition():

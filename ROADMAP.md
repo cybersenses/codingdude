@@ -2049,6 +2049,11 @@ and a request with no room left is refused with its numbers
 `max_tokens` clamped to 1,024. Tier 2's "truncates from the tail" is the one
 place this goal text is wrong: parts are stubbed/truncated in place and never
 dropped, because tool-call/result pairing must survive history validation.
+#488 closed the last rung of that valve: compaction now aims at the budget less
+`COMPLETION_FLOOR_TOKENS` answer room, a room below that floor is refused with
+its numbers rather than sent (`Model token limit (39) exceeded`), and the
+request-scoped guard may drop whole old turn groups once every part is already
+a stub. Details in `code-design.md` under `#488`.
 
 ## Compaction & Archive (R107-extension)
 

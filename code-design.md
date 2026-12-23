@@ -2985,6 +2985,84 @@ a second pass reports `cleared=0`. Full suite: 1852 passed, 1 skipped, exit 0.
 ruff clean, mypy clean (89 files), arch_lint unchanged at 98 findings
 (measured against the same tree with the change stashed - same fingerprints).
 
+## #488 - a room of 39 tokens is a refusal, and the ladder can now shed
+
+**Problem (measured).** The reported failure is `Model token limit (39)
+exceeded before any response was generated` - #477's sibling, one rung up. Run
+GzZVx45Bflc, trace 06:27:25Z-06:31:31Z, same session:
+
+    06:31:31 CONTEXT_COMPACTED  cleared=0 before=110336 after=110336 budget=110375
+    06:31:31 CONTEXT_MAX_TOKENS requested=65536 allowed=39 room=39
+             history_tokens=110336 reserved_tokens=17625 model_limit=128000
+    06:31:35 RUN_ERROR  "Model token limit (39) exceeded ..."
+
+Room walked 3487, 3442, 3395, 3057, 768, 3135, 2832, 2737, 2472, 2073, 1179,
+894, 728, **39** over four minutes. Two defects:
+
+1. #477's floor was bypassed by any positive room. `allowed = min(requested,
+   room)` whenever `room > 0`, so the 1024 floor was consulted only when
+   nothing was left at all - a room of 39 went out as `max_tokens: 39`.
+2. The guard's target was the whole budget. Escalation stopped at
+   `total_tokens(out) <= cm.available`, so the history was allowed to occupy
+   100% of it with no room for the answer. And when the ladder is at its stub
+   floor - `cleared: 0` at every rung, as here - nothing in it can free a token
+   more, because stubbing is not removing: a long session's floor is the sum of
+   its smallest parts (prompts are never stubbed, and are truncated only when
+   they alone exceed the cap).
+
+**Design.** Three changes, no new seam.
+
+- `context.COMPLETION_FLOOR_TOKENS` (1024) is the one home for the completion
+  floor and `ContextManager.completion_floor` the one place it is applied:
+  `COMPLETION_FLOOR_TOKENS` when the history budget can afford it, half the
+  budget when the window cannot (`MIN_COMPLETION_FLOOR_TOKENS` = 128 as the
+  absolute floor). A floor the window cannot meet refuses every request instead
+  of protecting one - a 8,142-token window with 6,942 of per-request overhead
+  leaves 1,200 tokens of history room in total, and `tests/test_lifecycle.py`
+  is exactly that configured case. `run_pipeline._MIN_COMPLETION_TOKENS` is
+  gone: the guard reads the manager's floor, so the refusal threshold and the
+  compaction target cannot drift apart. `ContextManager.history_target` =
+  `available - completion_floor` is what compaction aims for, and the ladder
+  escalates against it.
+- `mechanical_compact` gains one opt-in rung, `drop_oldest`: when every part is
+  already at its stub and the history is still over the target, drop the oldest
+  complete turn groups (a group is a `user-prompt` message up to the next one,
+  so a `ToolReturnPart` can never outlive its `ToolCallPart`; the newest group
+  is the turn being served and a promptless history is left alone). Opt-in
+  because the callers that PERSIST their result - run-start `maybe_compact` and
+  the post-overflow retry - must not lose history; only the per-request guard,
+  whose output shapes one wire request and is never persisted, passes it.
+  `CONTEXT_COMPACTED` now carries `dropped` (counted by the caller as
+  `len(messages) - len(compacted)`, so a removed message is not counted as a
+  rewritten one) and `history_target`.
+- `BoundMaxTokens` refuses when `room < floor`, not only when `room <= 0`: a
+  tiny positive room is the same doomed request wearing a quieter number. The
+  refusal still rides `models.compact_per_request`, so the opt-out path is
+  unchanged and still clamps.
+
+**Impact.** Nothing changes on a run that fits: `needs_compaction` fires at
+0.8 x `available`, far below the new target, and a run that never reaches the
+wall never drops a message. Only a history already at its floor is affected.
+`HistoryManager.maybe_compact` and engine's overflow retry are unchanged
+behaviourally (they do not pass `drop_oldest`), though their escalation now aims
+1024 tokens lower - which is what makes room for the answer after a trim.
+
+**Evidence.** `tests/test_context.py` 42 passed (6 new: the target leaves answer
+room, the floor never exceeds what the window can give, the rung is opt-in,
+whole groups only with the live turn kept, a promptless history untouched, a
+call never orphaned). `tests/test_context_capabilities.py` 18 passed (3 new:
+the measured room of 39 refuses naming its numbers, the guard reclaims a
+history at its stub floor through the real seam with the caller's list
+untouched, a wall the rung cannot clear is refused not sent). Context/caps set
+(4 files): 70 passed, exit 0; `tests/test_lifecycle.py` 3 passed (the small
+configured window that the fixed floor broke). ruff clean, mypy clean (90
+files). Full suite: 1893 passed, 1 skipped (826s, `.scratch/gates_488.log`,
+no failure line). A first full run on the fixed-floor version failed one
+existing test - `tests/test_lifecycle.py::test_compaction_triggers_on_token_limit_from_config`,
+a configured 8,142-token window whose 1,200 tokens of history room a flat
+1,024-token answer floor refuses outright; that is what `completion_floor`'s
+scaling fixed.
+
 ## R110 #475 - archive recall indexes the original, not just the header
 
 **Problem.** #476's FTS index covered `subject` and `digest` only, so a memory

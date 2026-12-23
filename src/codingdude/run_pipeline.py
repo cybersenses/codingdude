@@ -41,7 +41,11 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
 from .agent_caps import ONE_SHOT, cache_capabilities
-from .context import DEFAULT_PART_CHARS, ContextManager, mechanical_compact
+from .context import (
+    DEFAULT_PART_CHARS,
+    ContextManager,
+    mechanical_compact,
+)
 from .errors import ContextBudgetExhausted
 
 logger = logging.getLogger(__name__)
@@ -508,12 +512,6 @@ def _bounded_output_capabilities() -> list:
     ]
 
 
-#: Floor for a clamped completion budget (#474). Below this a request cannot
-#: produce an answer worth sending, but a zero/negative `max_tokens` would be
-#: rejected by the provider for a visibly different reason than the real one.
-_MIN_COMPLETION_TOKENS = 1024
-
-
 class BoundMaxTokens(AbstractCapability[Any]):
     """Clamp `max_tokens` to the room the window has left (#474).
 
@@ -531,6 +529,10 @@ class BoundMaxTokens(AbstractCapability[Any]):
     exceeded` (trace 08:16:36Z: `room: -386, history_tokens: 108,554`). Two
     changes: a `max_tokens` is never set above the room that is left, and a
     request with no room at all is refused with the numbers.
+    R109 #488: the refusal threshold is `cm.completion_floor`, not zero. A room
+    of 39 is the same doomed request as a negative one, only quieter — the
+    trace of 2026-12-23T06:31Z went out as `max_tokens: 39` and came back
+    `Model token limit (39) exceeded`.
     `ContextBudgetExhausted` is the one exception to the fail-open contract -
     it is a deliberate refusal, not a guard error.
 
@@ -555,12 +557,16 @@ class BoundMaxTokens(AbstractCapability[Any]):
         settings = request_context.model_settings or {}
         used = self._cm.total_tokens(request_context.messages)
         room = self._cm.model_limit - self._cm.reserved - used
-        if room <= 0 and self._refuse_over_budget:
-            # #477: the request is already over the window and the mechanical
-            # ladder has nothing left to reclaim. Clamping to the floor and
-            # sending it produces `Model token limit (1024) exceeded` after
-            # burning a full prefill on an answer that cannot arrive; refuse
-            # here, where the numbers are still ours to name.
+        floor = self._cm.completion_floor
+        if room < floor and self._refuse_over_budget:
+            # #477/#488: the ladder has nothing left to reclaim and what
+            # remains leaves less than a completable answer. Clamping to a room
+            # of 39 and sending it is what produced `Model token limit (39)
+            # exceeded` (trace 2026-12-23T06:31Z) after burning a full prefill
+            # on an answer that cannot arrive; a negative room did the same at
+            # 1024 before #477. Refuse here, where the numbers are still ours
+            # to name — `room < floor` not `room <= 0`, because a tiny positive
+            # room is the same doomed request wearing a quieter number.
             if self._traced:
                 self._traced({
                     'type': 'CONTEXT_OVER_BUDGET',
@@ -576,7 +582,7 @@ class BoundMaxTokens(AbstractCapability[Any]):
                 reserved_tokens=self._cm.reserved,
                 model_limit=self._cm.model_limit,
                 room=room,
-                floor=_MIN_COMPLETION_TOKENS,
+                floor=floor,
                 windows=self._cm.windows,
             )
         requested = settings.get('max_tokens')
@@ -584,9 +590,11 @@ class BoundMaxTokens(AbstractCapability[Any]):
             return request_context
         # Never ask for more than the room that is left: a floor applied above
         # `room` is what put a number in the provider's error that the operator
-        # never chose. The floor is only consulted when nothing is left at all
-        # (the guard-opt-out path, where the provider arbitrates).
-        allowed = min(requested, room if room > 0 else _MIN_COMPLETION_TOKENS)
+        # never chose. The floor is only consulted on the guard-opt-out path
+        # (`models.compact_per_request = off`), where the operator asked for
+        # the provider to arbitrate — with the guard on, room < floor has
+        # already been refused above (#488).
+        allowed = min(requested, room if room > 0 else floor)
         if allowed >= requested:
             return request_context
         if self._traced:
@@ -651,27 +659,34 @@ def context_capabilities(
                     return messages
                 compacted, cleared = mechanical_compact(
                     messages, cm, max_part_chars=DEFAULT_PART_CHARS,
+                    # #488: this guard's output is request-scoped — it shapes
+                    # the wire request and is never persisted — so it is the
+                    # one caller that may drop whole old turn groups when the
+                    # stubbing ladder has hit its floor.
+                    drop_oldest=True,
                 )
                 if traced:
                     after = cm.usage(compacted)
                     traced({
                         'type': 'CONTEXT_COMPACTED',
                         'cleared': cleared,
+                        'dropped': len(messages) - len(compacted),
                         'before_tokens': before.total_tokens,
                         'after_tokens': after.total_tokens,
                         'model_limit': before.model_limit,
                         'reserved_tokens': before.reserved_tokens,
                         'history_budget': cm.available,
+                        'history_target': cm.history_target,
                     })
-                    if after.total_tokens > cm.available:
-                        # Over the BUDGET, not merely over the trigger: a
-                        # history that fits is a success however tidily it
-                        # sits, and #477 made the pass escalate until it does.
+                    if after.total_tokens > cm.history_target:
+                        # Over the TARGET, not merely over the trigger: the
+                        # target is the budget minus answer room (#488), and
+                        # #477 made the pass escalate until it reaches it.
                         logger.warning(
                             'per-request compaction insufficient: ~%s tokens '
-                            'vs budget %s of window %s (the remaining pool is '
-                            'the live turn or a signed part)',
-                            after.total_tokens, cm.available,
+                            'vs target %s of window %s (what remains is the '
+                            'live turn or a signed part)',
+                            after.total_tokens, cm.history_target,
                             before.model_limit,
                         )
                 return compacted

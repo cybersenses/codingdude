@@ -1340,21 +1340,35 @@ def build_delegation_toolset(
                 extra_toolsets.append(build_web_toolset())
             overlay = spec.overlay
 
+        delegation_id = 'dlg-' + _uuid.uuid4().hex[:8]
+        model_label = str(getattr(session_model, 'model_name', session_model))
+
+        def _refusal(reason: str) -> str:
+            """A refusal is an envelope too (R111 DE-2): status `refused`, the
+            reason in its own field, nothing spent. A prose refusal would be
+            the one return the parent has to parse by eye."""
+            return render_envelope(assemble_result(
+                delegation_id=delegation_id, function=function,
+                model=model_label, status='refused', reason=reason,
+                files_in_scope=files_in_scope if write else None,
+                forbidden=forbidden or (),
+            ))
+
         if write and approvals is None:
-            return ('error: write delegations require an approval policy '
-                    '(none configured for this session)')
+            return _refusal(
+                'no-approval-policy: write delegations require an approval '
+                'policy (none configured for this session)'
+            )
         # R111 DE-2 (#479, REQ-1): a coding delegation carries a brief, and a
         # brief with no boundary is refused before any spend. Checked here,
         # ahead of the worktree and the run, so a refusal costs nothing.
         if write and not coding_brief_is_scoped(files_in_scope or [], partition):
-            return (
-                'refused: unscoped-brief. A write delegation must name '
-                'files_in_scope (the files this specialist may touch) or state '
-                'a partition (the derivation of the boundary). An unbounded '
-                'coding brief is how a fan-out produces a diff nobody asked '
-                'for.'
+            return _refusal(
+                'unscoped-brief: a write delegation must name files_in_scope '
+                '(the files this specialist may touch) or state a partition '
+                '(the derivation of the boundary). An unbounded coding brief '
+                'is how a fan-out produces a diff nobody asked for.'
             )
-        delegation_id = 'dlg-' + _uuid.uuid4().hex[:8]
         sandbox_name = 'delegation-' + uuid.uuid4().hex[:8]
         agent_workdir = workdir
         isolated = False
@@ -1450,7 +1464,6 @@ def build_delegation_toolset(
             capabilities=delegation_caps,
         )
         sandbox_diff: str | None = None
-        model_label = str(getattr(session_model, 'model_name', session_model))
         limits = child_usage_limits(
             used_requests,
             # A real `RunContext` field (pydantic-ai 2.68). Accessed directly,
