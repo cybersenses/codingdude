@@ -190,7 +190,7 @@ async def test_delegation_emits_started_and_completed(workdir):
     [delegate] = [t for t in toolset.tools.values()]
     out = await delegate.function(_ctx(), task='look around')
     # R111 DE-1: the child's prose, then the return envelope
-    assert out.startswith('done\n') and '[delegation-envelope]' in out
+    assert out.startswith('done\n') and '```delegation-envelope' in out
     kinds = [e['type'] for e in events]
     assert kinds[0] == 'DELEGATION_STARTED'
     assert kinds[-1] == 'DELEGATION_COMPLETED'

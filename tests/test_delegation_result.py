@@ -197,9 +197,38 @@ def test_the_returned_invariants_are_enforced():
 
 def test_render_keeps_the_diff_byte_exact_in_its_own_fence():
     rendered = render_envelope(_result(diff=DIFF, files_touched=['probe.txt']))
-    assert f'[{ENVELOPE_LANG}]' in rendered
+    assert f'```{ENVELOPE_LANG}\n' in rendered
     assert '```diff\n' + DIFF + '\n```' in rendered
     assert rendered.count('```diff') == 1
+
+
+def test_a_malformed_block_is_unparsed_and_a_missing_one_is_not():
+    """Two different failures (design #8 §6): ignored vs answered badly."""
+    malformed = assemble_result(
+        delegation_id='dlg-1', function=None, model='m',
+        child_output='prose\n```delegation-result\n{oops\n```\n',
+    )
+    assert malformed.unparsed is True
+    assert malformed.claim_source == 'prose'
+    missing = assemble_result(
+        delegation_id='dlg-1', function=None, model='m', child_output='prose',
+    )
+    assert missing.unparsed is False
+    assert missing.claim_source == 'prose'
+    good = assemble_result(
+        delegation_id='dlg-1', function=None, model='m',
+        child_output=_block({'claim': 'c'}),
+    )
+    assert good.unparsed is False and good.claim_source == 'block'
+
+
+def test_render_states_the_unparsed_flag():
+    rendered = render_envelope(assemble_result(
+        delegation_id='dlg-1', function=None, model='m',
+        child_output='```delegation-result\n{oops\n```',
+    ))
+    assert 'unparsed: true' in rendered
+    assert 'unparsed: false' not in rendered
 
 
 def test_render_shows_the_defect_when_the_child_wrote_no_block():
@@ -270,7 +299,7 @@ async def test_a_delegation_return_carries_the_envelope(engine, workdir):
         })),
     )
     out = outcome.output
-    assert '[delegation-envelope]' in out
+    assert '```delegation-envelope' in out
     assert 'claim_source: block' in out
     assert 'claim: found the flag' in out
     assert 'status: returned' in out

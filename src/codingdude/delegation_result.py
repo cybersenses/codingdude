@@ -88,6 +88,10 @@ class DelegationResult:
     spend: dict
     reason: str | None = None
     defects: list[str] = field(default_factory=list)
+    #: The child wrote a block and it could not be parsed - a different
+    #: failure from writing no block at all, so it is a flag and not a note
+    #: in `defects` (tech design #8 §6, envelope drift).
+    unparsed: bool = False
 
     def __post_init__(self) -> None:
         if self.status == 'returned' and not self.claim.strip():
@@ -191,6 +195,17 @@ def parse_result_block(text: str) -> tuple[dict | None, str]:
     return parsed, '; '.join(defects)
 
 
+def has_result_block(text: str) -> bool:
+    """Did the child write a `delegation-result` block at all?
+
+    Distinct from "did it parse": a child that wrote no block ignored the
+    contract (`claim_source='prose'`), one that wrote a malformed block
+    answered it badly (`unparsed=True`). The two are different failures and
+    the envelope says which (tech design #8 §6).
+    """
+    return bool(_BLOCK_RE.search(text or ''))
+
+
 def prose_claim(child_output: str) -> str:
     """The child's first substantive line - the claim when it wrote no block."""
     for line in (child_output or '').splitlines():
@@ -257,6 +272,7 @@ def assemble_result(
     """
     payload, defect = parse_result_block(child_output)
     defects = [defect] if defect else []
+    block_written = has_result_block(child_output)
     from_block = payload is not None
     if payload is None:
         payload = {}
@@ -280,6 +296,7 @@ def assemble_result(
         spend=dict(spend or {}),
         reason=reason,
         defects=defects,
+        unparsed=block_written and not from_block,
     )
 
 
@@ -327,20 +344,22 @@ def result_block_instruction() -> str:
 def render_envelope(result: DelegationResult) -> str:
     """The envelope as text, appended to the delegation's return.
 
-    Line-oriented (`key: value`) because the reader is a model: JSON-escaping a
-    diff would cost tokens and still have to be unescaped. The diff and the
-    test excerpt keep their own fenced blocks so neither is ever reformatted -
-    `diff` must stay byte-exact for a later `git apply`.
+    The envelope is itself one fenced `delegation-envelope` block so a reader
+    (model or parser) can find its edges, and its body is line-oriented
+    (`key: value`) because the reader is a model: JSON-escaping a diff would
+    cost tokens and still have to be unescaped. The diff and the test excerpt
+    keep their own fenced blocks AFTER it - inside the envelope a ``` in a
+    diff would end the fence.
     """
     spend = result.spend
     cost = spend.get('cost_usd')
     lines = [
-        f'[{ENVELOPE_LANG}]',
         f'delegation_id: {result.delegation_id}',
         f'function: {result.function or "(none)"}',
         f'model: {result.model}',
         f'status: {result.status}',
         f'claim_source: {result.claim_source}',
+        f'unparsed: {str(result.unparsed).lower()}',
         f'claim: {result.claim}',
         'files_touched: '
         + (', '.join(result.files_touched) or '(none)'),
@@ -367,7 +386,9 @@ def render_envelope(result: DelegationResult) -> str:
         lines.append(f'reason: {result.reason}')
     if result.defects:
         lines.append('envelope_defects: ' + '; '.join(result.defects))
-    parts = ['\n' + '\n'.join(lines)]
+    parts = [
+        f'\n```{ENVELOPE_LANG}\n' + '\n'.join(lines) + '\n```'
+    ]
     if result.tests:
         parts.append(f'Tests reported by the delegation:\n{result.tests}')
     if result.diff:

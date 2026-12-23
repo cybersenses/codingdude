@@ -84,7 +84,7 @@ async def test_delegated_usage_lands_on_the_parent_run(workdir):
     ctx = _ctx()
     tool = _tool(build_delegation_toolset(workdir, _answer(), session_id='s1'))
     out = await tool.function(ctx, task='x')
-    assert out.startswith('ok\n') and '[delegation-envelope]' in out
+    assert out.startswith('ok\n') and '```delegation-envelope' in out
     # the same accumulator the parent run holds is mutated in place
     assert ctx.usage.requests == 1
     assert ctx.usage.input_tokens > 0
