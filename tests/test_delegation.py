@@ -189,7 +189,8 @@ async def test_delegation_emits_started_and_completed(workdir):
     )
     [delegate] = [t for t in toolset.tools.values()]
     out = await delegate.function(_ctx(), task='look around')
-    assert out == 'done'
+    # R111 DE-1: the child's prose, then the return envelope
+    assert out.startswith('done\n') and '[delegation-envelope]' in out
     kinds = [e['type'] for e in events]
     assert kinds[0] == 'DELEGATION_STARTED'
     assert kinds[-1] == 'DELEGATION_COMPLETED'
@@ -337,7 +338,7 @@ async def test_delegate_function_uses_profile_model(workdir):
     )
     [delegate] = [t for t in toolset.tools.values()]
     out = await delegate.function(_ctx(), task='grade this', function='evaluator')
-    assert out == 'profiled'
+    assert out.startswith('profiled\n') and 'function: evaluator' in out
     assert resolved_names == ['stub:evaluator-model']
 
 
@@ -428,7 +429,7 @@ async def test_delegate_without_function_is_unchanged(workdir):
     )
     [delegate] = [t for t in toolset.tools.values()]
     out = await delegate.function(_ctx(), task='x')
-    assert out == 'done'
+    assert out.startswith('done\n') and 'function: (none)' in out
     assert events[0]['function'] is None
     assert events[-1]['function'] is None
 

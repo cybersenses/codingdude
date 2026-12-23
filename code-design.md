@@ -3029,3 +3029,54 @@ rows found by their own rare original word (0.8% -> 100.0%); FTS storage
 0.98 MB -> 2.69 MB; `search("prefill")` returns 10 hits, none carrying
 `original`. Full suite: 1855 passed, 1 skipped, exit 0; ruff clean; mypy
 clean (89 files).
+
+## R111 #478 - the delegation return envelope (DE-1)
+
+**Problem.** A delegation answered with prose; nothing told the parent what
+the child ran, what it touched, or what it could not finish. So "the subagent
+said the tests pass" was unfalsifiable, and the only integration path for a
+write delegation was retyping another agent's edit (PRD #4 REQ-2).
+
+**Design** (tech design #8 §3.3, §4.2). `src/codingdude/delegation_result.py`:
+the wrapper assembles every fact it owns (`delegation_id`, `function`, `model`,
+`spend`, `diff`, `status`) and the child contributes only what the wrapper
+cannot know (`claim`, `commands`, `files_touched`, `could_not_do`, `tests`) in
+ONE fenced `delegation-result` block. Two fences on purpose: the child writes
+`delegation-result`, the wrapper renders `delegation-envelope`, so a finished
+return can never be re-read as a child's answer.
+
+- `parse_result_block(text) -> (payload, defect)` is pure and total: the LAST
+  block wins, unknown keys are ignored, wrong types are dropped and named in
+  the defect, invalid JSON returns `(None, defect)` - a malformed block must
+  not fail a run that already spent money.
+- `assemble_result(...)` is the wrapper seam: a child that wrote no block gets
+  `claim_source='prose'`, a claim taken from its first substantive line, and a
+  recorded defect - a visible gap (REQ-14), never a silent one.
+  `files_touched` falls back to the patch's own `+++ b/` headers when the child
+  reported none, so the edit list cannot be lost by omission.
+- `DelegationResult.__post_init__` enforces the two invariants: `returned`
+  needs a claim, any other status needs a reason.
+- `render_envelope` is line-oriented (`key: value`) because the reader is a
+  model; the diff and the test excerpt keep their own fenced blocks so neither
+  is reformatted (`diff` has to stay byte-exact for a later `git apply`).
+- `result_block_instruction()` is appended to the child's run input in ONE
+  place (`brief_prompt(brief) + instruction`), so the contract cannot drift
+  between the research prompt and DE-2's coding brief.
+
+**Wiring** (`tools.build_delegation_toolset.delegate`): the return is the
+child's prose plus the envelope. The abort path (the only one with no result)
+carries `status: budget` and the abort message as `reason`, so a failed
+delegation is data the parent can read rather than a string it must parse.
+`delegate`'s schema is unchanged - a changed signature is a prompt-level
+migration for every skill and eval.
+
+**Evidence.** New `tests/test_delegation_result.py` (17 tests): prose fallback,
+malformed and non-object blocks, last-block-wins, field round trip, wrong-type
+dropping with defects named, unknown keys ignored, scope violations (forbidden
+vs out-of-scope, plus the `src/a.pyc` prefix guard), patch-header file list,
+the two invariants, the rendered diff staying byte-exact, the instruction
+naming the fence the parser reads, and three end-to-end runs through the
+engine (envelope present, prose-only marked prose, sandbox diff inside the
+envelope). Five existing tests asserted the exact return string and now assert
+the envelope contract (`test_delegation.py` x3, `test_delegation_budget.py`,
+`test_delegation_exec.py`). Delegation set: 116 passed, exit 0.

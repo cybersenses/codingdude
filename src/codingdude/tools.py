@@ -1276,6 +1276,11 @@ def build_delegation_toolset(
             delegate_span_name,
             delegation_abort_message,
         )
+        from .delegation_result import (
+            assemble_result,
+            render_envelope,
+            result_block_instruction,
+        )
         from .prompts import load_prompt
         from .sandbox import _make_venv, exec_in_sandbox_dir
         from .worktrees import (
@@ -1400,6 +1405,7 @@ def build_delegation_toolset(
             capabilities=delegation_caps,
         )
         sandbox_diff: str | None = None
+        model_label = str(getattr(session_model, 'model_name', session_model))
         limits = child_usage_limits(
             used_requests,
             # A real `RunContext` field (pydantic-ai 2.68). Accessed directly,
@@ -1416,7 +1422,7 @@ def build_delegation_toolset(
         try:
             try:
                 result = await sub_agent.run(
-                    brief_prompt(brief),
+                    brief_prompt(brief) + '\n\n' + result_block_instruction(),
                     usage=ctx.usage,
                     usage_limits=limits,
                 )
@@ -1456,21 +1462,42 @@ def build_delegation_toolset(
             'output_tokens': spent.output_tokens,
             'cost_usd': spent.cost,
         })
+        def _envelope(*, status, child_output: str = '', diff: str = '',
+                      reason: str | None = None) -> str:
+            """The return envelope (R111 DE-1): wrapper facts + child report.
+
+            Built here, after billing, so `spend` is the delegation's own
+            slice and the envelope is present on every path - including an
+            abort, which the main agent must be able to read as data.
+            """
+            return render_envelope(assemble_result(
+                delegation_id=delegation_id,
+                function=function,
+                model=model_label,
+                child_output=child_output,
+                status=status,
+                diff=diff,
+                spend={
+                    'requests': spent.requests,
+                    'input_tokens': spent.input_tokens,
+                    'output_tokens': spent.output_tokens,
+                    'cost_usd': spent.cost,
+                },
+                reason=reason,
+            ))
+
         if result is None:
             # Only the UsageLimitExceeded path leaves no result — and it is the
             # path where spend is guaranteed, so it bills and traces above like
             # any other delegation before reporting why it stopped.
-            return delegation_abort_message(
+            message = delegation_abort_message(
                 abort_reason, limits, used_requests, cfg.max_requests
             )
+            return message + _envelope(status='budget', reason=message)
         output = str(result.output)
-        if write and isolated:
-            diff = sandbox_diff or ''
-            output += (
-                '\n\nSandbox diff (proposed, not applied):\n' + diff
-                if diff else
-                '\n\n(sandbox tree clean - no changes to integrate)')
-        return output
+        diff = (sandbox_diff or '') if (write and isolated) else ''
+        return output + _envelope(status='returned', child_output=output,
+                                  diff=diff)
 
     return FunctionToolset([delegate])
 

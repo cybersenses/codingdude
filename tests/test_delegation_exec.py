@@ -146,4 +146,8 @@ async def test_write_delegation_clean_tree_reports_no_diff(engine, workdir):
         model=delegator({'task': 'look only', 'write': True}), approvals=POLICY,
         subagent_model=scripted(quiet),
     )
-    assert 'sandbox tree clean' in outcome.output
+    # R111 DE-1: the envelope carries "no change" - no diff block, no files
+    out = outcome.output
+    assert '```diff' not in out
+    assert 'files_touched: (none)' in out
+    assert 'status: returned' in out
