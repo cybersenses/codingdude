@@ -92,6 +92,14 @@ def _greet_patch(workdir: Path) -> str:
     )
 
 
+def _spy_gate(asked: list):
+    """A gate that records being consulted; a refusal keeps `asked` empty."""
+    async def gate(change, units, files):  # pragma: no cover - must not run
+        asked.append(change.delegation_id)
+
+    return gate
+
+
 # --- proof 1: it lands, exactly, and reverse-apply undoes it exactly --------
 
 
@@ -290,14 +298,11 @@ def test_a_forbidden_file_the_patch_deletes_mixed_with_an_edit_is_refused(
     _git(workdir, 'checkout', '--', 'src/app.py')
     asked: list = []
 
-    async def _gate(change, units, files):  # pragma: no cover - must not run
-        asked.append(change.delegation_id)
-
     ledger = DelegationLedger()
     ledger.record('dlg-1', function='coder', diff=patch,
                   files_in_scope=['src'], forbidden=['src/util.py'])
     verdict = _run(apply_delegation(ledger, workdir, 'dlg-1',
-                                    before_apply=_gate))
+                                    before_apply=_spy_gate(asked)))
 
     assert verdict.status == 'refused'
     assert verdict.reason == 'forbidden-path'
@@ -341,14 +346,11 @@ def test_a_forbidden_path_is_refused_before_any_gate_and_leaves_a_green_tree(
     workdir = _repo(tmp_path)
     asked: list = []
 
-    async def _gate(change, units, files):  # pragma: no cover - must not run
-        asked.append(change.delegation_id)
-
     ledger = DelegationLedger()
     ledger.record('dlg-1', function='coder', diff=_greet_patch(workdir),
                   files_in_scope=['src/other.py'], forbidden=['src/app.py'])
     verdict = _run(apply_delegation(ledger, workdir, 'dlg-1',
-                                    before_apply=_gate))
+                                    before_apply=_spy_gate(asked)))
 
     assert verdict.status == 'refused'
     assert verdict.reason == 'forbidden-path'
