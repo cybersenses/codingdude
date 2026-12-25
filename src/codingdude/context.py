@@ -28,6 +28,19 @@ from dataclasses import dataclass
 
 DEFAULT_MODEL_LIMIT = 128_000
 DEFAULT_COMPACT_AT = 0.80
+
+#: Messages the request may carry before a chat template's per-message loop
+#: is the failure, not the token count (R112 follow-up, 2026-12-25).
+#:
+#: Measured against magnitude's gemma-4-12B-it-qat (127.0.0.1:10100): 400
+#: messages answered 200, 600 answered 400 `template execution exceeded step
+#: limit (2000000)` from the template's own
+#: `{%- for j in range(loop.index0 + 1, loop_messages|length) %}` — an O(n^2)
+#: walk of the message list. The live session that hit it had 751 messages and
+#: every gemma call failed that way (13/13 MODEL_FAILOVER in run 6h6ym1JrCeI),
+#: however small the token budget was: the token ladder never touched message
+#: COUNT. 200 leaves the template ~40k steps against the 2,000,000 limit.
+MAX_HISTORY_MESSAGES = 200
 CHARS_PER_TOKEN = 4
 # Flat per-binary-item token cost (images etc.): providers bill images at a
 # roughly fixed size-classed rate, NOT proportional to byte length. Never
@@ -543,10 +556,15 @@ class ContextManager:
         reserved: int = 0,
         windows: tuple[tuple[str, int], ...] = (),
         answer_floor: int | None = None,
+        max_messages: int = MAX_HISTORY_MESSAGES,
     ):
         self.model_limit = model_limit
         self.compact_at = compact_at
         self.reserved = max(0, reserved)
+        #: Fewest messages the history may be folded down to when a chat
+        #: template's per-message loop is the thing that breaks (R112
+        #: follow-up, 2026-12-25). Token budget says nothing about it.
+        self.max_messages = max(2, max_messages)
         #: (model name, window) for every model this budget was derived from
         #: (#467). More than one entry means a failover chain, and
         #: `model_limit` is the smallest window in it.
@@ -696,7 +714,13 @@ class ContextManager:
             if self.model_limit
             else 0.0,
             message_count=len(messages),
-            needs_compaction=total >= budget * self.compact_at,
+            # R112 follow-up: a history can be well inside the token budget and
+            # still break the provider — a chat template's per-message loop is
+            # O(n^2), and gemma's dies past ~500 messages whatever they weigh.
+            needs_compaction=(
+                total >= budget * self.compact_at
+                or len(messages) > self.max_messages
+            ),
             reserved_tokens=self.reserved,
         )
 
@@ -903,6 +927,12 @@ def mechanical_compact(
             break
     if drop_oldest and cm.total_tokens(out) > target:
         out = _drop_oldest_groups(out, cm, target)
+    if len(out) > cm.max_messages:
+        out, folded = _fold_oldest_groups(
+            out, cm.max_messages,
+            max_part_chars if max_part_chars is not None else DEFAULT_PART_CHARS,
+        )
+        cleared_total += folded
     return out, cleared_total
 
 
@@ -919,6 +949,48 @@ def _turn_starts(messages) -> list[int]:
         if any(getattr(part, 'part_kind', '') == 'user-prompt'
                for part in getattr(msg, 'parts', []))
     ]
+
+
+def _fold_oldest_groups(
+    messages, limit: int, cap_chars: int,
+) -> tuple[list, int]:
+    """Fold whole oldest turn groups into one digest until `limit` messages.
+
+    R112 follow-up: the token ladder stubs and truncates, it never removes
+    messages, so a history inside the token budget could still be hundreds of
+    messages long — enough to blow a chat template's O(n^2) loop (see
+    `MAX_HISTORY_MESSAGES`). One message is worth keeping over none, so the
+    removed groups' text becomes a single digest instead of being dropped; the
+    newest group is never folded, and groups are taken whole because a tool
+    return may not outlive the call that produced it.
+
+    Returns (messages, folded_messages) — folded_messages is 0 when nothing
+    had to fold, and counts the messages the digest replaced.
+    """
+    starts = _turn_starts(messages)
+    if len(messages) <= limit or len(starts) < 2:
+        return messages, 0
+    cut = len(starts) - 1  # keep only the newest turn group at worst
+    for k in range(1, len(starts)):
+        if 1 + len(messages) - starts[k] <= limit:
+            cut = k
+            break
+    head, tail = messages[: starts[cut]], messages[starts[cut]:]
+    lines = [
+        content
+        for msg in head
+        for part in getattr(msg, 'parts', [])
+        for content in [getattr(part, 'content', None)]
+        if isinstance(content, str) and content
+    ]
+    digest = head_tail('\n'.join(lines), cap_chars)
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    folded = ModelRequest(parts=[UserPromptPart(
+        content='[Earlier turns folded to fit the message '
+                f'limit of {limit}]\n{digest}',
+    )])
+    return [folded] + tail, len(head)
 
 
 def _drop_oldest_groups(messages, cm: ContextManager, target: int) -> list:

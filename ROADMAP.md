@@ -2126,7 +2126,7 @@ Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 dept
 **Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
 
 ## R112 — The answer room: a thinking model gets the completion allowance it will spend
-**Status:** done
+**Status:** in_progress
 
 ## Problem
 
@@ -2169,7 +2169,11 @@ Three facts behind it:
 
 **Ticket:** #489. Follow-up #491: the floor was charged against the smallest
 window in the chain rather than each member's own, refusing a gemma (262,144)
-+ deepseek-flash (128,000) run both models had room for.
++ deepseek-flash (128,000) run both models had room for. Follow-up #492:
+message count is its own axis — gemma's chat template walks the message list
+quadratically and 400s past ~500 messages (the live session had 751), so the
+history is folded to `MAX_HISTORY_MESSAGES` (200) by message count, not only
+by tokens.
 
 ## R113 — A live copy that never runs the code under development
 **Status:** done
