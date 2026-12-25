@@ -2169,7 +2169,7 @@ Three facts behind it:
 
 **Ticket:** #489.
 
-## R113 - A live copy that never runs the code under development
+## R113 — A live copy that never runs the code under development
 **Status:** done
 
 ## Problem
