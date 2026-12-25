@@ -181,6 +181,26 @@ _ADVERTISED_LIMIT_KEYS: tuple[str, ...] = (
     'context_length', 'max_model_len', 'context_window', 'max_context_length',
 )
 
+#: Completion caps measured from a live endpoint, keyed like `_PROBED_LIMITS`.
+#: R111: the answer room a thinking model needs is the cap its own endpoint
+#: advertises, not the flat constant that fits a model which writes text
+#: immediately. Measured: run 2bec7ce1fab441fb died with `Model token limit
+#: (25100) exceeded before any response was generated` - 25,100 tokens of
+#: thinking and no answer - on a model advertising `max_completion_tokens`
+#: 32,768.
+_PROBED_COMPLETIONS: dict[str, int] = {}
+
+#: Where an advertised completion cap can sit in a `/models` entry.
+_ADVERTISED_COMPLETION_KEYS: tuple[str, ...] = (
+    'max_completion_tokens', 'max_output_tokens',
+)
+
+#: Answer room reserved when thinking is on and the endpoint advertises no
+#: completion cap of its own. Not `COMPLETION_FLOOR_TOKENS`: a reasoning model
+#: spends its allowance before the first text token, so a 1,024-token floor is
+#: no floor at all for it.
+THINKING_ANSWER_FLOOR_TOKENS = 8_192
+
 
 def _is_loopback(base_url: str) -> bool:
     from urllib.parse import urlsplit
@@ -226,48 +246,86 @@ def _limit_from_models_entry(entry: dict) -> int | None:
     return None
 
 
-def probe_context_length(
-    base_url: str,
-    model: str,
-    *,
-    timeout: float = 1.5,
-    transport=None,
-) -> int | None:
-    """Ask an OpenAI-compatible endpoint for this model's real window.
+def _completion_from_models_entry(entry: dict) -> int | None:
+    """The advertised completion cap inside one `/models` entry, if it has one.
 
-    `GET {base_url}/models` and read the advertised window; fall back to
-    llama.cpp's `GET /props` (`default_generation_settings.n_ctx`) for servers
-    that list no window at all. Returns None on anything unexpected — a
-    discovery helper must never be the reason a run fails.
+    Measured on the endpoint that produced the R111 failure, the cap is one
+    level down: `top_provider.max_completion_tokens` = 32,768 beside a
+    top-level `context_length`. A top-level-only read found nothing and the
+    floor fell back to the constant, which is the value this probe exists to
+    replace.
+    """
+    for key in _ADVERTISED_COMPLETION_KEYS:
+        value = entry.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    provider = entry.get('top_provider')
+    if isinstance(provider, dict):
+        for key in _ADVERTISED_COMPLETION_KEYS:
+            value = provider.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    return None
 
-    Scope ceiling: only loopback endpoints are probed (`_is_loopback` is
-    enforced by `prime_context_lengths`), because a cloud window is already in
-    `_MODEL_LIMITS` and a remote OpenAI-compatible server is not worth a boot
-    stall on every run. ponytail: loopback only; widen when a remote
-    OpenAI-compatible server's real window starts mattering.
+
+def completion_limit_for(name: str) -> int | None:
+    """The completion cap the endpoint advertised for `name`, or None.
+
+    Matched on bare names like every other window lookup (`_match_window`), so
+    the probe cache's `provider:model` key answers for the bare id the run
+    resolves.
+    """
+    return _match_window(name, _PROBED_COMPLETIONS)
+
+
+def thinking_answer_floor(*names: str) -> int:
+    """The answer room a thinking model needs, from the model itself.
+
+    The advertised completion cap when the endpoint states one, else
+    `THINKING_ANSWER_FLOOR_TOKENS`. Smallest across the names given, because
+    any member of a failover chain may serve the request and the room has to
+    suit the least generous one (the same rule as the window, #467).
+    """
+    caps = [cap for cap in (
+        completion_limit_for(name) for name in names if name
+    ) if cap]
+    return min(caps) if caps else THINKING_ANSWER_FLOOR_TOKENS
+
+
+def _models_entries(send, root: str, model: str) -> list[dict]:
+    """The `/models` entries for `model`: its own when ids match, else the first.
+
+    Best-effort by contract - a discovery helper must never be the reason a
+    run fails - so every failure to read the endpoint is an empty list.
     """
     import json
 
-    send = transport or _http_get
-    root = base_url.rstrip('/')
     try:
         status, body = send(root + '/models', {}, None)
     except OSError:
-        return None
-    if status == 200:
-        try:
-            payload = json.loads(body)
-        except ValueError:
-            payload = None
-        data = payload.get('data') if isinstance(payload, dict) else None
-        if isinstance(data, list):
-            entries = [e for e in data if isinstance(e, dict)]
-            exact = [e for e in entries if e.get('id') == model]
-            for entry in (exact or entries[:1]):
-                found = _limit_from_models_entry(entry)
-                if found:
-                    return found
-    # llama.cpp serves /props next to /v1; strip the version segment.
+        return []
+    if status != 200:
+        return []
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return []
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    entries = [entry for entry in data if isinstance(entry, dict)]
+    exact = [entry for entry in entries if entry.get('id') == model]
+    return exact or entries[:1]
+
+
+def _props_context_length(send, root: str) -> int | None:
+    """llama.cpp's `GET /props` window (`default_generation_settings.n_ctx`).
+
+    The fallback for a server whose `/models` entries carry no window; the
+    `/props` route sits next to `/v1`, so the version segment is stripped.
+    """
+    import json
+
     props_root = root[:-3] if root.endswith('/v1') else root
     try:
         status, body = send(props_root + '/props', {}, None)
@@ -288,6 +346,88 @@ def probe_context_length(
         if isinstance(n_ctx, int) and not isinstance(n_ctx, bool) and n_ctx > 0:
             return n_ctx
     return None
+
+
+def probe_model_limits(
+    base_url: str,
+    model: str,
+    *,
+    timeout: float = 1.5,
+    transport=None,
+) -> tuple[int | None, int | None]:
+    """`(window, completion cap)` for `model` from ONE endpoint read.
+
+    `GET {base_url}/models` answers both, and the boot probe asks per slot, so
+    reading it twice per slot is a second request for a fact the first one
+    already carried (measured: the boot probe's call log grew by an entry per
+    slot). The window falls back to llama.cpp's `/props` (`_props_context_length`);
+    a completion cap has no such fallback and stays None there - which is what
+    `THINKING_ANSWER_FLOOR_TOKENS` covers.
+
+    Returns None on anything unexpected: a discovery helper must never be the
+    reason a run fails. Scope ceiling: only loopback endpoints are probed
+    (`_is_loopback` is enforced by `prime_context_lengths`), because a cloud
+    window is already in `_MODEL_LIMITS` and a remote OpenAI-compatible server
+    is not worth a boot stall on every run. ponytail: loopback only; widen when
+    a remote OpenAI-compatible server's real window starts mattering.
+    """
+    send = transport or _http_get
+    root = base_url.rstrip('/')
+    window = completion = None
+    for entry in _models_entries(send, root, model):
+        if window is None:
+            window = _limit_from_models_entry(entry)
+        if completion is None:
+            completion = _completion_from_models_entry(entry)
+    if window is None:
+        window = _props_context_length(send, root)
+    return window, completion
+
+
+def probe_completion_limit(
+    base_url: str,
+    model: str,
+    *,
+    timeout: float = 1.5,
+    transport=None,
+) -> int | None:
+    """Ask an OpenAI-compatible endpoint for `model`'s completion cap.
+
+    Same loopback-only scope as `probe_context_length`: a cloud cap is not
+    worth a boot stall, and the `THINKING_ANSWER_FLOOR_TOKENS` default covers
+    the model the probe did not measure.
+    """
+    _window, completion = probe_model_limits(
+        base_url, model, timeout=timeout, transport=transport,
+    )
+    return completion
+
+
+def probe_context_length(
+    base_url: str,
+    model: str,
+    *,
+    timeout: float = 1.5,
+    transport=None,
+) -> int | None:
+    """Ask an OpenAI-compatible endpoint for this model's real window.
+
+    `GET {base_url}/models` and read the advertised window; fall back to
+    llama.cpp's `GET /props` (`default_generation_settings.n_ctx`) for servers
+    that list no window at all. Returns None on anything unexpected — a
+    discovery helper must never be the reason a run fails.
+
+    Scope ceiling: only loopback endpoints are probed (`_is_loopback` is
+    enforced by `prime_context_lengths`), because a cloud window is already in
+    `_MODEL_LIMITS` and a remote OpenAI-compatible server is not worth a boot
+    stall on every run. ponytail: loopback only; widen when a remote
+    OpenAI-compatible server's real window starts mattering.
+    """
+    window, _completion = probe_model_limits(
+        base_url, model, timeout=timeout, transport=transport,
+    )
+    return window
+
 
 
 def prime_context_lengths(
@@ -321,18 +461,21 @@ def prime_context_lengths(
         base_url = getattr(definition, 'base_url', None) if definition else None
         if not base_url or not _is_loopback(base_url):
             continue
-        window = probe_context_length(
+        window, completion = probe_model_limits(
             base_url, model, timeout=timeout, transport=transport,
         )
         if window:
             _PROBED_LIMITS[name] = window
             measured[name] = window
+        if completion:
+            _PROBED_COMPLETIONS[name] = completion
     return measured
 
 
 def reset_probe_cache() -> None:
     """Forget measured windows (tests; also the seam for a manual re-probe)."""
     _PROBED_LIMITS.clear()
+    _PROBED_COMPLETIONS.clear()
 
 
 @dataclass(frozen=True)
@@ -373,6 +516,7 @@ class ContextManager:
         compact_at: float = DEFAULT_COMPACT_AT,
         reserved: int = 0,
         windows: tuple[tuple[str, int], ...] = (),
+        answer_floor: int | None = None,
     ):
         self.model_limit = model_limit
         self.compact_at = compact_at
@@ -381,6 +525,10 @@ class ContextManager:
         #: (#467). More than one entry means a failover chain, and
         #: `model_limit` is the smallest window in it.
         self.windows = windows
+        #: Answer room this model needs, when it is not the flat
+        #: `COMPLETION_FLOOR_TOKENS` (R111): a thinking model's own completion
+        #: allowance. None keeps the constant, which is the non-thinking case.
+        self.answer_floor = answer_floor
 
     @property
     def available(self) -> int:
@@ -407,10 +555,17 @@ class ContextManager:
         answer floor would allow a 176-token conversation and nothing more.
         Half the budget keeps the protection where it matters — the room a
         request can be asked to leave is always one it could have had.
+
+        R111: a thinking model is given `answer_floor` instead (its own
+        advertised completion cap, see `thinking_answer_floor`). The flat
+        1,024 was measured against a model that writes text immediately; gemma
+        at `reasoning_effort=high` spent 25,100 tokens of thinking and answered
+        nothing, so a 1,024-token floor left the guard no lever to pull.
         """
+        floor = self.answer_floor or COMPLETION_FLOOR_TOKENS
         return max(
             MIN_COMPLETION_FLOOR_TOKENS,
-            min(COMPLETION_FLOOR_TOKENS, self.available // 2),
+            min(floor, self.available // 2),
         )
 
     @property

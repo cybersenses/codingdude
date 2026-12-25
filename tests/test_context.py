@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Tests for the ContextManager (token estimation, limits, importance)."""
+import json
+
 import pytest
 
 from codingdude.context import (
@@ -23,11 +25,13 @@ from codingdude.context import (
     COMPLETION_FLOOR_TOKENS,
     DEFAULT_PART_CHARS,
     MIN_COMPLETION_FLOOR_TOKENS,
+    THINKING_ANSWER_FLOOR_TOKENS,
     THINKING_STUB,
     ContextManager,
     head_tail,
     mechanical_compact,
     model_limit_for,
+    thinking_answer_floor,
 )
 
 
@@ -634,4 +638,94 @@ def test_the_drop_rung_keeps_a_tool_call_and_its_return_together():
     kinds = [m.parts[0].part_kind for m in dropped]
     assert kinds == ["user-prompt", "tool-call", "tool-return"] * (
         len(dropped) // 3)
+
+
+def test_a_thinking_model_reserves_its_own_completion_allowance():
+    """R111: the flat 1,024-token floor is measured against a model that
+    writes text immediately.
+
+    gemma at `reasoning_effort=high` spent 25,100 tokens of thinking and
+    answered nothing, so a 1,024-token floor left the guard no lever: the
+    history was allowed to fill the window and the model had nowhere to think.
+    The floor for such a model is the completion allowance its endpoint
+    advertises.
+    """
+    cm = ContextManager(
+        model_limit=128_000, reserved=17_625, answer_floor=32_768,
+    )
+    assert cm.available == 110_375
+    assert cm.completion_floor == 32_768
+    assert cm.history_target == 110_375 - 32_768
+    # The flat constant is what a non-thinking model gets.
+    assert ContextManager(
+        model_limit=128_000, reserved=17_625,
+    ).completion_floor == COMPLETION_FLOOR_TOKENS
+
+
+def test_a_thinking_floor_is_still_capped_by_half_the_budget():
+    """A floor the window cannot meet refuses every request (that rule is not
+    weakened for thinking models): the room a request is asked to leave must be
+    one it could have had."""
+    cm = ContextManager(
+        model_limit=40_000, reserved=10_000, answer_floor=32_768,
+    )
+    assert cm.available == 30_000
+    assert cm.completion_floor == 15_000
+    assert cm.history_target == 15_000
+    # Never below a usable answer, however small the window.
+    assert ContextManager(
+        model_limit=100, answer_floor=32_768,
+    ).completion_floor == MIN_COMPLETION_FLOOR_TOKENS
+
+
+def test_a_thinking_floor_survives_a_model_with_no_measured_cap():
+    """The floor cannot depend on the probe having succeeded: a remote
+    endpoint is never probed (loopback only) and a local one may be silent."""
+    assert thinking_answer_floor("deepseek:deepseek-flash") == (
+        THINKING_ANSWER_FLOOR_TOKENS)
+
+
+def test_the_thinking_floor_is_the_smallest_of_the_failover_chain():
+    """Any member of the chain may answer, so the room must suit the least
+    generous one — the same rule the window follows (#467).
+
+    Measured through the boot probe, not by poking the cache: the two caps
+    arrive from the two endpoints' own `/models` answers.
+    """
+    from codingdude.config import ModelLineup
+    from codingdude.context import prime_context_lengths, reset_probe_cache
+
+    class _Provider:
+        def __init__(self, base_url):
+            self.base_url = base_url
+
+    lineup = ModelLineup(
+        main='local:big', subagent='local:big', fallback='cloud:small',
+    )
+    providers = {
+        'local': _Provider('http://127.0.0.1:1/v1'),
+        'cloud': _Provider('http://127.0.0.1:2/v1'),
+    }
+    caps = {
+        'http://127.0.0.1:1/v1/models': 32_768,
+        'http://127.0.0.1:2/v1/models': 4_096,
+    }
+
+    def send(url, headers, body):
+        cap = caps.get(url)
+        if cap is None:
+            return 404, ''
+        return 200, json.dumps({'data': [{
+            'id': url.split('/')[-2], 'context_length': 128_000,
+            'top_provider': {'max_completion_tokens': cap},
+        }]})
+
+    reset_probe_cache()
+    try:
+        prime_context_lengths(lineup, providers, transport=send)
+        assert thinking_answer_floor('local:big', 'cloud:small') == 4_096
+        # Matched on the bare form the run resolves, like every window lookup.
+        assert thinking_answer_floor('big') == 32_768
+    finally:
+        reset_probe_cache()
 

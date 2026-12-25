@@ -95,21 +95,12 @@ _TIMEOUT_RESUME_PROMPT = (
 def _root_causes(exc: BaseException) -> list[BaseException]:
     """The failure(s) a run actually died of, not the chain that carried them.
 
-    A configured fallback reports every failure as one exception group ("All
-    models from FallbackModel failed (2 sub-exceptions)"), which names neither
-    the cause nor the fix. Measured: with the chain armed, a model-request
-    timeout and a tool-origin "command timed out after 300s" both arrived as
-    that summary, so the operator lost the cause *and* the auto-resume
-    predicate - which matches the model-request wording - stopped recognising
-    a transport timeout at all.
+    One walk now lives in `errors.failure_roots` so the output-limit retry asks
+    the same question the RUN_ERROR text does.
     """
-    members = getattr(exc, 'exceptions', None)
-    if not members:
-        return [exc]
-    roots: list[BaseException] = []
-    for member in members:
-        roots.extend(_root_causes(member))
-    return roots or [exc]
+    from .errors import failure_roots
+
+    return failure_roots(exc)
 
 
 def _error_text(exc: BaseException) -> str:
