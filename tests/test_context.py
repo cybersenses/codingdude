@@ -729,3 +729,37 @@ def test_the_thinking_floor_is_the_smallest_of_the_failover_chain():
     finally:
         reset_probe_cache()
 
+
+
+def test_a_history_over_the_message_limit_is_folded_with_its_text_kept():
+    """R112 follow-up: gemma's chat template loops per message (O(n^2)).
+
+    Probe against magnitude's gemma-4-12B-it-qat (2026-12-25): 400 messages
+    answered 200, 600 answered 400 "template execution exceeded step limit".
+    The live session had 751 messages and every gemma call failed that way
+    while the token budget was comfortable, so the count is its own axis.
+    """
+    cm = ContextManager(model_limit=200_000, reserved=1_000, max_messages=50)
+    messages = []
+    for i in range(120):
+        messages.append(FakeMessage(FakePart(f"prompt {i}", "user-prompt")))
+        messages.append(FakeMessage(FakePart(f"answer {i}", "text")))
+    assert cm.usage(messages).needs_compaction
+    out, cleared = mechanical_compact(messages, cm)
+    assert len(out) <= 50
+    assert cleared > 0
+    assert out[-1] is messages[-1]  # the live turn is never folded
+    digest = out[0].parts[0].content
+    assert digest.startswith("[Earlier turns folded")
+    assert "prompt 0" in digest  # the oldest text is kept, not dropped
+
+
+def test_a_history_within_the_message_limit_is_left_alone():
+    cm = ContextManager(model_limit=200_000, max_messages=50)
+    messages = [
+        FakeMessage(FakePart(f"prompt {i}", "user-prompt")) for i in range(10)
+    ]
+    assert not cm.usage(messages).needs_compaction
+    out, cleared = mechanical_compact(messages, cm)
+    assert cleared == 0
+    assert out == messages
