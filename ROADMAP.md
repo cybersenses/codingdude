@@ -2168,3 +2168,29 @@ Three facts behind it:
   that does happen is reported (`MODEL_FAILOVER`) instead of silent.
 
 **Ticket:** #489.
+
+## R113 - A live copy that never runs the code under development
+**Status:** done
+
+## Problem
+
+The running server imported the very tree the agent was editing. An edit in
+progress that fails to import — `invalid syntax (db.py, line 263)`,
+`name 'ContextManager' is not defined` — killed the running server, so every
+mistake needed an external rescue: the thing that fixes the agent is the
+thing the agent broke.
+
+## Direction
+
+Two complete checkouts of the same distro:
+
+- the **development** tree: branches, gates, PRs; the session workdir.
+- the **live** tree: a clone of `main` with its own `.venv` and its own
+  `frontend/dist`, and the tree the server is started from.
+
+The server resolves its code from the live tree and the agent's edits land in
+the development tree, so a broken edit cannot take the server down. Promotion
+is `git pull --ff-only` in the live tree (plus a frontend rebuild when the UI
+changed) and a bounce.
+
+**Ticket:** #490.

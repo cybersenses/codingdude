@@ -10,6 +10,23 @@ See ROADMAP.md (roadmap + tickets), docs/adr/ (design decisions), and
 git log for recent work. This file intentionally holds no session data -
 per-session handoff content lives in the conversation, not in the repo.
 
+## Two-tree layout: the live copy never runs the code under development
+
+R113. The server that runs the agent must not import the tree being edited:
+an edit in progress that fails to import (`invalid syntax`, `NameError`)
+kills the server and needs an external rescue.
+
+- **development tree** — branches, gates, PRs; the session workdir.
+- **live tree** — a clone of `main` with its own `.venv` (`uv sync`) and its
+  own `frontend/dist`. Start the server from here: its `start-codingdude.bat`.
+  Sessions still point their workdir at the development tree, so the agent
+  edits there while the running code comes from the live tree.
+
+Promotion: `git pull --ff-only` in the live tree, rebuild `frontend/dist` when
+the UI changed, bounce the server. Verify with `/health` — `git_sha` names the
+live tree's commit, and `uv run python -c "import codingdude; print(codingdude.__file__)"`
+must print a path inside the live tree.
+
 ### Post-Mortem: Artifacts SSE delta crash (TypeError reading 'html')
 
 - **Timeline** - 2026-11-12 ~14:25 UTC: user's UI crashed on Artifacts render
