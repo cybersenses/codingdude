@@ -3227,3 +3227,93 @@ arguments and the schema exposes all five. Five existing write-path tests
 called `delegate(write=True)` with no boundary - the old contract - and now
 pass `files_in_scope` (`test_delegation_exec.py` x4,
 `test_delegation_result.py` x1). Delegation set: 125 passed, exit 0.
+
+## R111 #482 - the gated apply primitive (DE-5, REQ-3 + REQ-6)
+
+**Problem.** Nothing in the tree applied a patch. A write delegation returned a
+diff in the envelope and the main agent had to retype it - `edit_file` after
+`edit_file` - which loses the author (the change looks like this agent's work),
+loses the boundary the brief set, and cannot say "this was refused" in a way a
+reader can act on. The tree's own words were "proposed, not applied".
+
+**Design** (tech design #8 §3.5 + §4.4 + §4.5, ADR #201, ADR #211).
+`src/codingdude/apply.py` is the whole mechanical half:
+
+- `apply_patch_checked(workdir, patch)` - `git apply --check`, then `git apply`.
+  Never `--3way`, never fuzz, never hand-merge: a patch that does not apply as
+  it stands is refused, and `_failure_detail` turns git's own
+  `error: patch failed: <file>:<line>` into "hunk at <file>:<line> does not
+  apply to the current tree".
+- `reverse_apply(workdir, patch)` - `git apply -R`, so a rollback restores the
+  bytes it took (the acceptance half's rollback path, DE-6).
+- `touched_units(patch, workdir)` - units are `file:symbol` resolved from the
+  patch's own CHANGED lines against the file's current symbols
+  (`langs.spec_for` + `tsedit.ts_symbol_spans`, one implementation for every
+  language), degrading to `file:*` when there is nothing to resolve. Only
+  `+`/`-` lines count, not a hunk's three lines of context: counting context
+  made every function near a change a unit of it and collided two delegations
+  that never touched the same code.
+- `detect_collision(incoming, units, applied)` - a unit claimed twice is a
+  `CollisionReport` naming BOTH delegations (REQ-6). Nothing is merged and
+  nothing is dropped silently.
+- `DelegationLedger` - run-scoped, keyed by delegation id, carrying the diff,
+  the brief's `files_in_scope`/`forbidden`, and which delegation landed which
+  unit. No DB: a patch is a decision seconds old (tech design #8 §4.3).
+- `apply_delegation(ledger, workdir, delegation_id, plan_id=..., before_apply=...)`
+  is the one entry point. Its ORDER is the contract: blank patch, unscoped
+  brief, `scope_violations` and collision are all decided BEFORE `before_apply`
+  is awaited, so no tier can unlock a refusal; then the gate, then
+  `apply_patch_checked`, then the units are claimed.
+
+**The gate** (ADR #211). `approvals.APPLY_PATTERN = 'apply_delegation'` is the
+one Pattern Approval that unlocks an apply - gated on first use in a Session,
+unlocked for the rest of it, like `python -m pytest`. `ApprovalPolicy.decide`
+explicitly excludes that pattern (an approved apply is not a shell family, so
+approving one unlocks no command), and `_resolve_gate` gained a `pattern`
+override because an apply's command text is a description, not a command with a
+derivable pattern. `--yolo` and `unattended` keep full-off semantics;
+`assisted` auto-approves like every other gate.
+
+**The tool.** `build_delegation_toolset` returns `[delegate, apply_delegation]`;
+`delegate` records a returned write diff on the shared ledger, and
+`apply_delegation(delegation_id, plan_id='')` traces `APPLY_STARTED` /
+`APPLY_COMPLETED` (verdict, reason, author, files, units) and returns
+`render_verdict(...)` - line-oriented, because the reader is a model.
+`ApplyVerdict.author` is `delegated:<function>`: the change's author is never
+this agent.
+
+**Impact.** The subagent never receives this toolset (one hop by omission, DE-3
+harden it), so a child cannot apply its own patch. Additive to the approval
+surface: one new pattern, one new tool. Twelve assertions in
+`tests/test_delegation.py` unpacked the delegation toolset as a single tool and
+now name `toolset.tools['delegate']`
+(`test_delegation_budget.py:53`, `test_delegation_spans.py:127` likewise) -
+the cost of the toolset carrying two tools, not a behavioural change to any of
+them.
+
+**Reading the patch** - the three defects the release review found were all in
+`_patch_hunks`, and all three were load-bearing:
+
+- *Driven by the hunk header's own line counts*, not by guessing from a line's
+  first character. The old reader matched only `+++ b/<path>`, so the next
+  file's `--- a/other.py` was consumed as a deleted line of the file before it:
+  a multi-file patch claimed a line number of the wrong file in the wrong
+  section, and the resulting `file:*` refused two delegations that never
+  touched the same code (`test_a_multi_file_patch_claims_each_files_own_units_
+  and_no_spurious_one` fails on the old reader with `src/app.py:*`).
+- *A deletion names the file by its pre-image path*, because `+++ /dev/null`
+  names no file. A deletion-only patch was refused with a fabricated "no
+  unified-diff headers", and a deleted file was invisible to the brief, so a
+  forbidden path was removed AFTER the gate.
+- *The file list is `delegation_result.patch_files`* - one definition, already
+  the envelope's - so a deletion and BOTH sides of a rename are checked against
+  `files_in_scope`/`forbidden`. A rename whose old path the brief excluded is
+  refused, not landed.
+
+**Evidence.** `tests/test_apply.py` 20 passed, exit 0; delegation set
+(`tests/test_delegation.py`, `tests/test_delegation_exec.py`,
+`tests/test_delegation_brief.py`, `tests/test_delegation_result.py`,
+`tests/test_apply.py`, `tests/test_interactive_approvals.py`) 83 passed, exit 0;
+`uv run pytest -q` 1913 passed / 1 skipped, exit 0; `ruff check src tests`
+clean; `mypy` clean (91 source files); `arch_lint` 104 findings, none in the
+files this ticket touched.

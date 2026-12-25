@@ -920,7 +920,8 @@ def build_toolset(
     return FunctionToolset(tools)
 
 
-async def _resolve_gate(policy, command: str, always: bool = False) -> None:
+async def _resolve_gate(policy, command: str, always: bool = False,
+                        pattern: str | None = None) -> None:
     """Resolve a gated action: ask the user (interactive) or abort (headless).
 
     - no ask callback → GateRequired (headless abort, ADR-0003)
@@ -928,6 +929,10 @@ async def _resolve_gate(policy, command: str, always: bool = False) -> None:
     - 'pattern' → approve for the session; on always-gated actions the pattern
       is never persisted (only this one run goes through)
     - 'deny' → ModelRetry so the model knows the user said no
+
+    `pattern` overrides the derived one for a gated NON-shell action (the apply
+    gate, R111 DE-5): its command text is a description, so there is nothing
+    for `pattern_for` to derive a safe pattern from.
     """
     if policy is None or policy.ask is None:
         raise GateRequired(command)
@@ -941,7 +946,7 @@ async def _resolve_gate(policy, command: str, always: bool = False) -> None:
         # One source of truth for what a pattern covers — never the bare
         # leading token, or an interpreter approval unlocks the interpreter
         # (self-review C1).
-        pattern = policy.pattern_for(command)
+        pattern = pattern or policy.pattern_for(command)
         policy.approve_pattern(pattern)
         if policy.on_pattern:
             policy.on_pattern(pattern)
@@ -1218,6 +1223,12 @@ def build_delegation_toolset(
     from .config import DelegationConfig
 
     cfg = delegation_config or DelegationConfig()
+    # R111 DE-5 (#482): returned delegations are kept for `apply_delegation`,
+    # run-scoped - the patch is a decision seconds old, and a stale one is
+    # worse than an absent one (tech design #8 §4.3).
+    from .apply import DelegationLedger
+
+    ledger = DelegationLedger()
 
     def _emit(event: dict) -> None:
         if emitter is not None:
@@ -1559,10 +1570,66 @@ def build_delegation_toolset(
             return message + _envelope(status='budget', reason=message)
         output = str(result.output)
         diff = (sandbox_diff or '') if (write and isolated) else ''
+        if write:
+            # R111 DE-5 (#482): the returned patch is what `apply_delegation`
+            # can land. Recorded with the brief's boundary so the boundary can
+            # be checked against the patch when an apply is asked for; a
+            # coding delegation that changed nothing is recorded too, so the
+            # refusal says "no patch" rather than "unknown id".
+            ledger.record(
+                delegation_id,
+                function=function,
+                diff=diff,
+                files_in_scope=files_in_scope if write else None,
+                forbidden=forbidden or (),
+            )
         return output + _envelope(status='returned', child_output=output,
                                   diff=diff)
 
-    return FunctionToolset([delegate])
+    async def apply_delegation(delegation_id: str, plan_id: str = '') -> str:
+        '''Apply a returned delegation's diff to this workdir, gated.
+
+        The patch is applied exactly as the delegation returned it - no fuzz,
+        no 3-way merge, no hand-merge - with the delegation recorded as its
+        author. A path outside the brief, or a unit another delegation already
+        landed, is refused with the reason naming it. `plan_id` is the fan-out
+        plan this change belongs to, when there is one.'''
+        from .apply import apply_delegation as run_apply
+        from .apply import render_verdict
+        from .approvals import APPLY_PATTERN, APPROVED, NEEDS_GATE
+
+        _emit({'type': 'APPLY_STARTED', 'delegation_id': delegation_id,
+               'plan_id': plan_id})
+
+        async def _gate(change, units: list[str], files: list[str]) -> None:
+            """The one gate: asked only after every refusal a tier cannot
+            unlock has already been decided (R111 DE-5, ADR #211)."""
+            decision = (approvals.decide_apply() if approvals is not None
+                        else NEEDS_GATE)
+            if decision == APPROVED:
+                return
+            card = (f'apply_delegation {change.delegation_id} '
+                    f'({change.function or "delegate"}): '
+                    + (', '.join(files) or 'no files'))
+            await _resolve_gate(approvals, card, pattern=APPLY_PATTERN)
+
+        verdict = await run_apply(
+            ledger, workdir, delegation_id, plan_id=plan_id,
+            before_apply=_gate,
+        )
+        _emit({
+            'type': 'APPLY_COMPLETED',
+            'delegation_id': delegation_id,
+            'plan_id': plan_id,
+            'verdict': verdict.status,
+            'reason': verdict.reason,
+            'author': verdict.author,
+            'files': verdict.files_touched,
+            'units': verdict.units,
+        })
+        return render_verdict(verdict)
+
+    return FunctionToolset([delegate, apply_delegation])
 
 
 def build_web_toolset() -> 'AbstractToolset':

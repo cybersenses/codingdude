@@ -187,7 +187,7 @@ async def test_delegation_emits_started_and_completed(workdir):
         workdir, scripted(lambda m, i: ModelResponse(parts=[TextPart(content='done')])),
         emitter=events.append, session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     out = await delegate.function(_ctx(), task='look around')
     # R111 DE-1: the child's prose, then the return envelope
     assert out.startswith('done\n') and '```delegation-envelope' in out
@@ -217,7 +217,7 @@ async def test_delegation_runs_in_worktree_and_cleans_up(workdir):
     toolset = build_delegation_toolset(
         workdir, scripted(spy), emitter=events.append, session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='x')
     assert events[0]['isolated'] is True
     assert events[-1]['isolated'] is True
@@ -236,7 +236,7 @@ async def test_delegation_falls_back_without_git(workdir):
         workdir, scripted(lambda m, i: ModelResponse(parts=[TextPart(content='ok')])),
         emitter=events.append, session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='x')
     assert events[0]['isolated'] is False  # tmp dir: no git history to branch from
 
@@ -253,7 +253,7 @@ async def test_delegation_request_budget_is_readable(workdir):
         workdir, scripted(chatty), session_id='s1',
         delegation_config=DelegationConfig(max_requests=3),
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     out = await delegate.function(_ctx(), task='loop forever')
     assert 'delegation aborted' in out
     assert '3' in out  # the budget number is in the message
@@ -268,7 +268,7 @@ async def test_delegation_cost_attributed_to_parent(workdir, tmp_path):
         workdir, scripted(lambda m, i: ModelResponse(parts=[TextPart(content='ok')])),
         db=db, session_id=session_id,
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='x')
     rows = db.session_usage(session_id)
     assert (rows.get('requests') or 0) >= 1
@@ -293,7 +293,7 @@ async def test_subagent_receives_brief_and_events_share_delegation_id(workdir):
     toolset = build_delegation_toolset(
         workdir, scripted(spy), emitter=events.append, session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='inspect loginUser')
     started, completed = events[0], events[-1]
     assert started['delegation_id'] == completed['delegation_id']
@@ -336,7 +336,7 @@ async def test_delegate_function_uses_profile_model(workdir):
             resolved_names.append(name) or _stub_model('profiled')),
         session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     out = await delegate.function(_ctx(), task='grade this', function='evaluator')
     assert out.startswith('profiled\n') and 'function: evaluator' in out
     assert resolved_names == ['stub:evaluator-model']
@@ -349,7 +349,7 @@ async def test_delegate_unknown_function_is_model_retry(workdir):
         workdir, _stub_model('slot-model'), config=_profiled_config(),
         session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     with pytest.raises(ModelRetry, match='minister'):
         await delegate.function(_ctx(), task='x', function='minister')
 
@@ -369,7 +369,7 @@ async def test_delegate_function_overlay_reaches_subagent(workdir):
         model_resolver=lambda name: scripted(spy),
         session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='x', function='evaluator')
     assert any('grading work against its ticket contract' in s for s in seen)
 
@@ -386,7 +386,7 @@ async def test_delegate_researcher_gets_web_tools(workdir):
         model_resolver=lambda name: scripted(spy),
         session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     out = await delegate.function(_ctx(), task='look it up', function='researcher')
     assert 'web_search' in out or 'duckduckgo_search' in out
 
@@ -401,7 +401,7 @@ async def test_delegate_function_bills_with_function_tag(workdir, tmp_path):
         config=_profiled_config(),
         model_resolver=lambda name: _stub_model('profiled'),
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='x', function='evaluator')
     by_function = {
         r['function_name']: r for r in db.session_usage(session_id)['by_function']
@@ -416,7 +416,7 @@ async def test_delegate_function_events_carry_function(workdir):
         config=_profiled_config(),
         model_resolver=lambda name: _stub_model('profiled'),
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='x', function='debugger')
     assert events[0]['function'] == 'debugger'
     assert events[-1]['function'] == 'debugger'
@@ -427,7 +427,7 @@ async def test_delegate_without_function_is_unchanged(workdir):
     toolset = build_delegation_toolset(
         workdir, _stub_model('done'), emitter=events.append, session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     out = await delegate.function(_ctx(), task='x')
     assert out.startswith('done\n') and 'function: (none)' in out
     assert events[0]['function'] is None

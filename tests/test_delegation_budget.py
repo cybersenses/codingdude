@@ -50,7 +50,7 @@ def _ctx(requests: int = 0, limits: UsageLimits | None = None) -> SimpleNamespac
 
 
 def _tool(toolset):
-    [tool] = list(toolset.tools.values())
+    tool = toolset.tools['delegate']
     return tool
 
 

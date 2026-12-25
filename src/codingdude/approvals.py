@@ -31,6 +31,13 @@ APPROVED = 'approved'
 NEEDS_GATE = 'needs_gate'
 DENIED = 'denied'
 
+#: The one Pattern Approval that unlocks `apply_delegation` (R111 DE-5 / #482,
+#: ADR #211, tech design #8 §3.5). It is the apply operation itself, never a
+#: class of shell writes, so approving an apply grants no shell command and no
+#: `edit_file` — `decide` never reads this string, and the edit/shell gates
+#: never read `decide_apply`.
+APPLY_PATTERN = 'apply_delegation'
+
 # Commands that run without a gate: read-only / dev-loop conveniences.
 # NOTE: `find` is deliberately NOT here — `find -delete` / `-exec` are
 # destructive (self-review C1). `git branch` creation is gated (story 19).
@@ -133,14 +140,39 @@ class ApprovalPolicy:
             return DENIED
         base = stripped.split()[0]
         # Multi-token pattern families: `npm test` approves `npm test ...`
-        # but never `npm publish` (self-review C2).
-        if any(stripped == p or stripped.startswith(p + ' ') for p in self.patterns):
+        # but never `npm publish` (self-review C2). `APPLY_PATTERN` is not a
+        # shell pattern: an approved apply must unlock no command (DE-5).
+        if any(stripped == p or stripped.startswith(p + ' ')
+               for p in self.patterns if p != APPLY_PATTERN):
             return APPROVED
         if AUTO_SHELL.match(stripped) and base in self.allowed_binaries:
             return APPROVED
         if self.mode == 'assisted':
             # DE-6: NEEDS_GATE auto-approves; the always-gated tier never
             # reaches here (it returned DENIED above) — decision #101.
+            return APPROVED
+        return NEEDS_GATE
+
+    def decide_apply(self) -> str:
+        """The tier for `apply_delegation` (R111 DE-5, ADR #211).
+
+        Gated on first use in a Session, then unlocked for the rest of it by
+        the one `APPLY_PATTERN` Pattern Approval — the shape
+        `python -m pytest` follows, chosen over always-gated (a card per
+        application makes a four-specialist consolidation four prompts) and
+        over auto-approval (a write into the workdir whose author is not this
+        agent). `--yolo` and the unattended mode keep their full-off semantics;
+        `assisted` auto-approves NEEDS_GATE like every other gate.
+
+        A refusal no tier can unlock — a `forbidden` path, a scope violation,
+        a collision, a patch that does not apply — is decided in `apply.py`
+        BEFORE this is consulted, so `--yolo` cannot apply a forbidden patch.
+        """
+        if self.yolo or self.mode == 'unattended':
+            return APPROVED
+        if APPLY_PATTERN in self.patterns:
+            return APPROVED
+        if self.mode == 'assisted':
             return APPROVED
         return NEEDS_GATE
 
