@@ -292,6 +292,32 @@ def thinking_answer_floor(*names: str) -> int:
     return min(caps) if caps else THINKING_ANSWER_FLOOR_TOKENS
 
 
+def chain_answer_floor(windows: tuple[tuple[str, int], ...]) -> int:
+    """The answer room to keep free against a chain's smallest window.
+
+    R112 (live, 2026-12-25): the floor was `thinking_answer_floor(*names)` —
+    the smallest advertised completion cap across the chain — and the
+    `ContextManager` then charged it against the smallest WINDOW in the chain.
+    With gemma (262,144 window, 32,768 advertised cap) as primary and
+    deepseek-flash (128,000, a remote endpoint and so never probed) as the
+    fallback, that asked a 128,000 window to keep 32,768 free: history 76,614
+    left room 31,809 and the run was refused, although gemma had 165,953 of
+    room and deepseek-flash 31,809 against the 8,192 default it would have
+    been given on its own. Two models' numbers, paired across the chain.
+
+    So pair each member's own allowance with its own window: every member may
+    serve the request, so each one's floor comes off its own window, and what
+    is left over is the room the smallest window must keep. With one member
+    this is exactly `thinking_answer_floor(name)`, so the single-model budget
+    is unchanged.
+    """
+    smallest = min(window for _, window in windows)
+    spare = min(
+        window - thinking_answer_floor(name) for name, window in windows
+    )
+    return max(1, smallest - spare)
+
+
 def _models_entries(send, root: str, model: str) -> list[dict]:
     """The `/models` entries for `model`: its own when ids match, else the first.
 

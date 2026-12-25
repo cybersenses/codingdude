@@ -2126,7 +2126,7 @@ Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 dept
 **Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
 
 ## R112 — The answer room: a thinking model gets the completion allowance it will spend
-**Status:** done
+**Status:** in_progress
 
 ## Problem
 
@@ -2167,7 +2167,9 @@ Three facts behind it:
 - Both spent-window shapes stay on the model that spent them, and a failover
   that does happen is reported (`MODEL_FAILOVER`) instead of silent.
 
-**Ticket:** #489.
+**Ticket:** #489. Follow-up #491: the floor was charged against the smallest
+window in the chain rather than each member's own, refusing a gemma (262,144)
++ deepseek-flash (128,000) run both models had room for.
 
 ## R113 — A live copy that never runs the code under development
 **Status:** done
