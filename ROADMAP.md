@@ -2126,7 +2126,7 @@ Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 dept
 **Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
 
 ## R112 — The answer room: a thinking model gets the completion allowance it will spend
-**Status:** in_progress
+**Status:** done
 
 ## Problem
 
