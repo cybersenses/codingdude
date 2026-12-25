@@ -262,6 +262,51 @@ def test_a_thinking_run_reserves_the_measured_cap_as_its_answer_floor():
     assert quiet.completion_floor == 1_024
 
 
+def test_the_thinking_floor_is_paired_with_its_own_window():
+    """R112 follow-up: the live refusal of 2026-12-25, in one test.
+
+    gemma, the primary: 262,144 window, 32,768 advertised completion cap.
+    deepseek-flash, the fallback: 128,000 window, a remote endpoint and so
+    never probed -> its own 8,192 default. Charging the primary's 32,768
+    against the fallback's 128,000 window left history 76,614 with room
+    31,809 and refused the run: gemma had 165,953 of room, deepseek-flash
+    31,809 against 8,192. Neither member was short; the floor was simply
+    another model's number.
+    """
+    from codingdude.config import load_config
+    from codingdude.context import (
+        _PROBED_COMPLETIONS,
+        _PROBED_LIMITS,
+        THINKING_ANSWER_FLOOR_TOKENS,
+        chain_answer_floor,
+        thinking_answer_floor,
+    )
+    from codingdude.run_pipeline import RunServices, context_manager_for
+
+    services = RunServices(
+        config=load_config(), db=None, config_home=Path('.').resolve(),
+        extraction_model=lambda: None,
+    )
+    name = 'magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF'
+    _PROBED_LIMITS[name] = 262_144
+    _PROBED_COMPLETIONS[name] = 32_768
+    cm = context_manager_for(
+        services, name, chain=('deepseek-flash',), thinking_on=True,
+    )
+    assert cm.model_limit == 128_000
+    assert cm.completion_floor == THINKING_ANSWER_FLOOR_TOKENS
+    cm.reserve(19_577)
+    assert cm.history_target >= 76_614  # the history that was refused fits
+    # Both members advertising the same cap: the floor is that cap, as before.
+    _PROBED_COMPLETIONS['local:big'] = 32_768
+    _PROBED_COMPLETIONS['cloud:small'] = 32_768
+    assert chain_answer_floor(
+        (('local:big', 262_144), ('cloud:small', 128_000)),
+    ) == 32_768
+    # One member: chain_answer_floor is exactly thinking_answer_floor.
+    assert chain_answer_floor((('a', 128_000),)) == thinking_answer_floor('a')
+
+
 def test_a_measured_window_beats_the_legacy_override():
     """The defect in one test: repointing main must not inherit 40960."""
     lineup = ModelLineup(

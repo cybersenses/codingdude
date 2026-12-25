@@ -357,8 +357,13 @@ def context_manager_for(
     because only the run knows whether the level reaches the model
     (`thinking_reaches`): a level the model never sees buys no thinking time,
     and the floor would then reserve tokens for an answer nobody spends.
+
+    R112 follow-up: the floor is `context.chain_answer_floor` over the same
+    `windows` — each member's allowance comes off its OWN window, because
+    charging the primary's advertised cap (32,768) against the fallback's
+    smaller window (128,000) refused a run both models had room for.
     """
-    from .context import model_limit_for, thinking_answer_floor
+    from .context import chain_answer_floor, model_limit_for
 
     models = services.config.models
     # `chain` may repeat the primary (a configuration where the fallback is the
@@ -381,8 +386,7 @@ def context_manager_for(
         model_limit=min(window for _, window in windows),
         windows=windows,
         answer_floor=(
-            thinking_answer_floor(*(name for name, _ in windows))
-            if thinking_on else None
+            chain_answer_floor(windows) if thinking_on else None
         ),
     )
 
