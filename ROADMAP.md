@@ -2124,3 +2124,47 @@ Tool surface grows by exactly two: `plan_fanout` and `delegate_many` (fan-out in
 Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 depth control, DE-4 partition + quote, DE-5 apply primitive, DE-6 acceptance, DE-7 consolidation, DE-8 consolidation grading, DE-9 outcomes + config, DE-10 the fan-out probe. DE-3 and DE-5 are independent of the envelope chain; DE-9 and DE-10 branch off DE-7.
 
 **Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
+
+## R112 — The answer room: a thinking model gets the completion allowance it will spend
+**Status:** in_progress
+
+## Problem
+
+`Model token limit (25100) exceeded before any response was generated` (run
+2bec7ce1fab441fb, 2026-12-25T06:56Z) — the third member of the context-wall
+family (#477 clamped to 1024, #488 clamped to 39) and the first one that is
+not about the prompt.
+
+The request FITTED. The model was handed a `max_tokens` of 25,100 — our own
+clamped room — and spent the whole of it thinking before producing a single
+usable part. The numbers: `CONTEXT_MAX_TOKENS allowed=25100 room=25100`,
+`CONTEXT_COMPACTED cleared=0 before=110336` (the ladder at its stub floor),
+then the answer-room failure.
+
+Three facts behind it:
+
+1. **The answer floor was written for a model that answers immediately.** The
+   floor is a flat 1,024 tokens. Measured on this model at
+   `reasoning_effort=high`: 25,100 tokens of thinking and no answer. Its own
+   endpoint advertises `top_provider.max_completion_tokens = 32768`, and
+   nothing read that number.
+2. **A spent answer room had no recovery.** #466's retry-with-trim keys on a
+   provider refusal that states prompt/window (`context_overflow_from`).
+   `OutputTokenLimitExceeded` states neither, so the run died where a trim
+   would have made room.
+3. **The fallback hid it.** `FallbackModel` was exempted from failing over on
+   a prompt overflow (#466) but not on this shape, so a spent answer room
+   escalated to a paid remote model: 29 consecutive local `400`s, each
+   answered by DeepSeek, invisible to the operator.
+
+## Direction
+
+- The answer floor becomes the model's own completion allowance, measured at
+  the boot probe (one `/models` read per slot, alongside the window).
+- The spent-answer-room failure joins the retry-with-trim family: the history
+  is reloaded, trimmed to the guard's own target (`history_target`), retried
+  once.
+- Both spent-window shapes stay on the model that spent them, and a failover
+  that does happen is reported (`MODEL_FAILOVER`) instead of silent.
+
+**Ticket:** #489.

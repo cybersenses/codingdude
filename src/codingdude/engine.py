@@ -45,6 +45,7 @@ from .run_pipeline import (
     failover_names,
     operator_model_name,
     shell_bin_for,
+    thinking_reaches,
 )
 from .tools import (
     GateRequired,
@@ -75,8 +76,9 @@ _OVERFLOW_BIAS_MAX = 4.0
 _DIFF_UNAVAILABLE = 'unavailable'
 
 
-def _failover_on(exc: Exception) -> bool:
-    """Should this failure hand over to the fallback model? Not an overflow.
+def _failover_on(exc: Exception,
+                 on_failover: Callable[[Exception], None] | None = None) -> bool:
+    """Should this failure hand over to the fallback model? Not a spent window.
 
     A context overflow is a property of the REQUEST, not of the provider
     (#466): the fallback answers from a different window, so `FallbackModel`'s
@@ -88,10 +90,28 @@ def _failover_on(exc: Exception) -> bool:
     which trims and retries the SAME model; a second refusal then stands,
     because a request already refused twice is not made to fit by asking
     again.
-    """
-    from .errors import context_overflow_from
 
-    return context_overflow_from(exc) is None
+    R111 adds the second spent-window shape to the same exemption — the model
+    burned the whole completion allowance without producing anything
+    (`output_token_limit_from`). It is the same decision for the same reason:
+    what failed is the budget this run sized, not the endpoint, and handing it
+    to a paid remote model hides the failure the retry exists to fix.
+
+    `on_failover` is called on the way to the fallback (R111, C): a failover
+    that nobody can see is how a run spends four minutes answering from
+    DeepSeek after every local request was refused, looking like a slow local
+    model rather than a dead one.
+    """
+    from .errors import context_overflow_from, output_token_limit_from
+
+    spent_window = context_overflow_from(exc) is not None
+    if not spent_window:
+        spent_window = output_token_limit_from(exc)
+    if spent_window:
+        return False
+    if on_failover is not None:
+        on_failover(exc)
+    return True
 
 
 def _zai_fallback(model_name: str, base_url: str | None) -> Model:
@@ -294,6 +314,10 @@ class Engine:
         # Background post-run tails, keyed by session (drained before the
         # next turn so extraction lands before it can matter).
         self._pending_post_run: dict[str, asyncio.Task] = {}
+        #: Where a failover is reported (R111): the current run's tracer, or
+        #: None outside a run. `build_model` builds the chain once at boot,
+        #: long before any run exists, so the predicate reads it here.
+        self._failover_sink: Callable[[dict], None] | None = None
 
     def build_model(
         self, main: Model | str | None = None, fallback: Model | str | None = None
@@ -322,7 +346,8 @@ class Engine:
                 else _model_from_name(fallback_name, base_url, providers)
             )
             return FallbackModel(
-                primary_model, fallback_model, fallback_on=_failover_on,
+                primary_model, fallback_model,
+                fallback_on=lambda exc: _failover_on(exc, self._note_failover),
             )
         except Exception as exc:  # noqa: BLE001 — any fallback-construction failure
             logger.warning(
@@ -491,6 +516,38 @@ class Engine:
         if isinstance(primary, FallbackModel):
             return primary
         return self.build_model(main=primary)
+
+    def _note_failover(self, exc: Exception) -> None:
+        """Record that a request went to the fallback, not the primary (R111).
+
+        A failover is invisible by construction: `FallbackModel` swallows the
+        primary's failure and returns the other model's answer, so the run looks
+        healthy while every local request was refused and a remote model paid.
+        Measured: 29 consecutive `400`s from the local endpoint, each answered
+        by DeepSeek, with nothing in the trace to say so — the operator read the
+        slowness as the local model thinking.
+
+        Logged as a warning (it is a degraded run, and the worker log is what
+        survives when no trace is attached) and emitted as `MODEL_FAILOVER` into
+        the current run's trace when there is one.
+        """
+        from .errors import context_overflow_from, output_token_limit_from
+
+        text = str(exc).strip() or type(exc).__name__
+        logger.warning('failed over to the fallback model: %s', text[:400])
+        sink = self._failover_sink
+        if sink is None:
+            return
+        sink({
+            'type': 'MODEL_FAILOVER',
+            'error': text[:400],
+            'error_type': type(exc).__name__,
+            # The two spent-window shapes never reach the fallback
+            # (`_failover_on`), so this is always False in practice; reported
+            # because a fallback taken on a budget failure would be a defect.
+            'context_overflow': context_overflow_from(exc) is not None,
+            'output_token_limit': output_token_limit_from(exc),
+        })
 
     def _resolve_run_model(
         self, model: Model | str | None,
@@ -707,6 +764,10 @@ class Engine:
             })
 
         started = _utcnow()
+        # R111: a fallback taken during this run is reported through the run's
+        # own tracer (see `_note_failover`), and cleared here so a later
+        # non-run model call cannot emit into a finished run.
+        self._failover_sink = traced
         try:
             self._services.check_budget(session_id)
             # DE-7b (#299): a phase boundary resets the session — fresh
@@ -790,6 +851,7 @@ class Engine:
         finally:
             # #297: the idle container goes at run end; the worktree/branch
             # (the run's work product) stays. Best-effort, never raises.
+            self._failover_sink = None
             if lane is not None:
                 await lane.cleanup()
 
@@ -932,6 +994,18 @@ class Engine:
             boot_event['onboarding'] = True
         return boot_event
 
+    def _configured_thinking(self, phase: PhaseTransition | None = None):
+        """The thinking level this run is configured with (None when off).
+
+        One resolution for `_prepare_history`'s answer floor and
+        `_assemble_agent`'s model settings: a phase boundary may carry its own
+        level, so reading the config in both places would let them drift.
+        """
+        thinking = parse_thinking(self._config.models.thinking)
+        if phase is not None and phase.thinking is not None:
+            thinking = phase.thinking
+        return thinking
+
     async def _prepare_history(
         self,
         session_id: str,
@@ -950,6 +1024,7 @@ class Engine:
         session row keeps its identity (claims-store join, UI continuity);
         the model's context is what resets.
         """
+        thinking = self._configured_thinking(phase)
         if phase is not None:
             resolved = phase.model if phase.model is not None else (
                 self._resolve_run_model(model, image_path, vision_model))
@@ -962,6 +1037,7 @@ class Engine:
             history: list = []
             cm = self._history.context_manager(
                 model_name, chain=failover_names(resolved),
+                thinking_on=thinking_reaches(resolved, thinking),
             )
             ctx_stats = cm.usage(history)
             traced({
@@ -987,6 +1063,7 @@ class Engine:
         traced(boot_event)
         cm = self._history.context_manager(
             model_name, chain=failover_names(resolved),
+            thinking_on=thinking_reaches(resolved, thinking),
         )
         # R106 #462: the summarising compaction moved into _assemble_agent.
         # Its budget is "what is left of the window", and what is left is not
@@ -1030,9 +1107,7 @@ class Engine:
         on_event: Callable[[object], None] | None = None,
     ) -> AgentSpec:
         """Toolsets + instructions + the Agent, and the prompt to feed it."""
-        thinking = parse_thinking(self._config.models.thinking)
-        if phase is not None and phase.thinking is not None:
-            thinking = phase.thinking
+        thinking = self._configured_thinking(phase)
 
         # Pattern Approvals are session-scoped: load what past runs saved.
         if approvals is not None:
@@ -1414,41 +1489,87 @@ class Engine:
 
     def _trim_after_overflow(self, session_id: str, prepared: PreparedRun,
                              exc: Exception, traced) -> list | None:
-        """Reclaim context after a provider rejected the request (#466).
+        """Reclaim context after a request the window could not answer (#466).
 
         Returns the trimmed history (already persisted) or None when nothing
         could be reclaimed — the caller then re-raises, because a request the
         provider has already refused unchanged cannot succeed.
 
-        The trim target uses the provider's own report, not our estimate. The
-        guard compacts against `cm.usage()`, and this path exists precisely
-        because that estimate came out low, so "it fits now" is not evidence:
-        the observed overflow said `prompt (153021 tokens)` for a history the
-        estimator put far below that. `bias = reported / estimated` turns the
-        reported prompt back into estimator units, so the budget the
-        mechanical pass keeps is the one the provider will accept.
+        TWO ways a window runs out, and they are planned differently:
 
-        The WINDOW is the provider's too, and it is the smaller of the two
-        (#466 measured): a run whose `context_limits` entry claimed 350,000
-        trimmed toward 0.7 x 350,000 while the server refused at 131,072, so
-        the "trim" fit nothing and the history came back untouched — the
-        refusal stood with the retry unable to help. Whatever we believe, the
-        provider has just said no at ITS number; planning against the smaller
-        window is the only target that is true for both. The bias is allowed
-        below 1 for the same reason (measured estimator 174,138 against a
-        reported 153,021 — overcounting is as real as undercounting), within
-        a band wide enough to absorb a misparse and narrow enough to stay
-        useful (`_OVERFLOW_BIAS_MIN`/`_MAX`).
+        - *The provider refused the prompt* (`context_overflow_from`): it
+          reports the two numbers that make a trim target computable. The
+          target uses the provider's own report, not our estimate. The guard
+          compacts against `cm.usage()`, and this path exists precisely
+          because that estimate came out low, so "it fits now" is not evidence:
+          the observed overflow said `prompt (153021 tokens)` for a history
+          the estimator put far below that. `bias = reported / estimated`
+          turns the reported prompt back into estimator units, so the budget
+          the mechanical pass keeps is the one the provider will accept.
+
+          The WINDOW is the provider's too, and it is the smaller of the two
+          (#466 measured): a run whose `context_limits` entry claimed 350,000
+          trimmed toward 0.7 x 350,000 while the server refused at 131,072, so
+          the "trim" fit nothing and the history came back untouched — the
+          refusal stood with the retry unable to help. Whatever we believe,
+          the provider has just said no at ITS number; planning against the
+          smaller window is the only target that is true for both. The bias is
+          allowed below 1 for the same reason (measured estimator 174,138
+          against a reported 153,021 — overcounting is as real as
+          undercounting), within a band wide enough to absorb a misparse and
+          narrow enough to stay useful (`_OVERFLOW_BIAS_MIN`/`_MAX`).
+
+        - *The model spent the answer room and said nothing*
+          (`output_token_limit_from`, R111): the request fitted, and the model
+          burned the whole `max_tokens` before a usable part — on a thinking
+          model, on thinking alone. Measured on run 2bec7ce1fab441fb: `Model
+          token limit (25100) exceeded before any response was generated`,
+          where 25,100 was our own clamped room, so the history was leaving the
+          model 25,100 tokens to think in. There is no provider report to plan
+          from, and there is nothing the answer could have been trimmed into —
+          the history is what must give. The target is the same one the guard
+          aims at (`cm.history_target`, which reserves the model's own
+          completion allowance), so `mechanical_compact`'s ladder escalates
+          until the history really fits under it. The history is RELOADED from
+          the session store, not taken from the request: the per-request guard
+          is request-scoped, so what the provider saw was trimmed and what is
+          persisted is not — the persisted history is the one with room to
+          reclaim.
         """
         from .context import OVERFLOW_TARGET_FRACTION, mechanical_compact
-        from .errors import context_overflow_from
+        from .errors import context_overflow_from, output_token_limit_from
 
         overflow = context_overflow_from(exc)
-        if overflow is None:
+        starved = overflow is None and output_token_limit_from(exc)
+        if overflow is None and not starved:
             return None
         cm = prepared.cm
         history = self._history.load(session_id)
         estimated_before = cm.usage(history).total_tokens or 1
+        if overflow is None:
+            # No provider numbers: aim at the guard's own target, which already
+            # reserves this model's completion allowance, and let the mechanical
+            # ladder escalate until the history is under it.
+            fraction = min(
+                1.0, max(0.05, cm.history_target / max(1, cm.available)),
+            )
+            trimmed, cleared = mechanical_compact(
+                history, cm, keep_budget_fraction=fraction, force=True,
+            )
+            if not cleared:
+                return None
+            self._history.persist(session_id, trimmed)
+            traced({
+                'type': 'CONTEXT_RETRY',
+                'reason': 'output token limit',
+                'target_history': cm.history_target,
+                'answer_floor': cm.completion_floor,
+                'estimated_before': estimated_before,
+                'keep_fraction': round(fraction, 3),
+                'cleared_parts': cleared,
+                'estimated_after': cm.usage(trimmed).total_tokens,
+            })
+            return trimmed
         # The provider counts the WHOLE request (fixed cost + history); our
         # estimate of the history alone. Subtract the fixed cost from both
         # sides so the ratio is a bias on the history, not a blend of the two —

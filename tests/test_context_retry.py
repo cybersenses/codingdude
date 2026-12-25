@@ -408,3 +408,162 @@ def test_an_unreclaimable_history_stands_the_error(engine, monkeypatch):
         ))
 
     assert len(calls) == 1, 'no retry when the history cannot be reduced'
+
+
+# --- the other way a window runs out (R111) --------------------------------
+#
+# `Model token limit (25100) exceeded before any response was generated` on run
+# 2bec7ce1fab441fb: the request fitted, the model was given our own clamped
+# room, and it spent all of it thinking. No provider number to plan from and
+# no answer to trim into - the history is what must give.
+
+
+def _output_limit():
+    from pydantic_ai.exceptions import OutputTokenLimitExceeded
+
+    return OutputTokenLimitExceeded(
+        'Model token limit (25100) exceeded before any response was generated.'
+        ' Increase the `max_tokens` model setting, or simplify the prompt to'
+        ' result in a shorter response that will fit within the limit.',
+    )
+
+
+def test_spending_the_answer_room_is_retried_with_a_trimmed_history(
+        engine, monkeypatch):
+    events: list[dict] = []
+    calls: list[int] = []
+
+    def respond(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            raise _output_limit()
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    # A thinking model's floor: 32,768 of the 110,375 budget is the answer's.
+    cm = ContextManager(model_limit=128_000, reserved=17_625,
+                        answer_floor=32_768)
+    # Over the target on purpose: a history already under it has nothing to
+    # reclaim and the honest answer is the original error (next test).
+    history = _history(turns=10, chars=40_000)
+    monkeypatch.setattr(engine._history, 'load', lambda session_id: list(history))
+    monkeypatch.setattr(engine._history, 'persist', lambda s, m: None)
+
+    result = asyncio.run(engine._run_agent(
+        Agent(model=FunctionModel(respond, model_name='local-model')), 'go',
+        history, 'local-model', events.append, [], stream=False, cm=cm,
+        on_overflow=lambda exc: engine._trim_after_overflow(
+            'session', _prepared(cm), exc, events.append,
+        ),
+    ))
+
+    assert result.output == 'done', 'the retry must reach the model'
+    assert len(calls) == 2, 'exactly one retry'
+    retry = next(e for e in events if e.get('type') == 'CONTEXT_RETRY')
+    assert retry['reason'] == 'output token limit'
+    # The target is the guard's own: the budget minus the answer's floor.
+    assert retry['answer_floor'] == 32_768
+    assert retry['target_history'] == cm.history_target
+    assert retry['estimated_after'] <= cm.history_target
+
+
+def test_a_starved_history_nothing_can_reclaim_stands_the_error(
+        engine, monkeypatch):
+    """No provider numbers means no bias to plan a trim with, so the honest
+    outcome is the original failure - not a second identical request."""
+    calls: list[int] = []
+
+    def always_starved(messages, info):
+        calls.append(len(messages))
+        raise _output_limit()
+
+    history = [ModelRequest(parts=[UserPromptPart(content='ask ' * 2_000)])]
+    cm = ContextManager(model_limit=20_000, answer_floor=8_192)
+    monkeypatch.setattr(engine._history, 'load', lambda session_id: list(history))
+    monkeypatch.setattr(engine._history, 'persist', lambda s, m: None)
+
+    from pydantic_ai.exceptions import OutputTokenLimitExceeded
+
+    with pytest.raises(OutputTokenLimitExceeded):
+        asyncio.run(engine._run_agent(
+            Agent(model=FunctionModel(always_starved)), 'go', history,
+            'local-model', lambda e: None, [], stream=False, cm=cm,
+            on_overflow=lambda exc: engine._trim_after_overflow(
+                'session', _prepared(cm), exc, lambda e: None,
+            ),
+        ))
+
+    assert len(calls) == 1
+
+
+def test_a_spent_answer_room_is_not_handed_to_the_fallback_either():
+    """Same decision as #466, for the same reason: what failed is the budget
+    this run sized, not the endpoint, and handing it to a paid remote model
+    hides the failure the trim exists to fix."""
+    from pydantic_ai.exceptions import OutputTokenLimitExceeded
+    from pydantic_ai.models.fallback import FallbackModel
+
+    from codingdude.engine import _failover_on
+
+    asked: list[str] = []
+
+    def primary(messages, info):
+        asked.append('primary')
+        raise _output_limit()
+
+    def secondary(messages, info):
+        asked.append('secondary')
+        return ModelResponse(parts=[TextPart(content='answered by fallback')])
+
+    chain = FallbackModel(
+        FunctionModel(primary, model_name='local-model'),
+        FunctionModel(secondary, model_name='cloud-model'),
+        fallback_on=_failover_on,
+    )
+    with pytest.raises(OutputTokenLimitExceeded):
+        asyncio.run(Agent(model=chain).run('go'))
+    assert asked == ['primary'], (
+        f'the spent answer room must stay on the model that spent it, got {asked}'
+    )
+
+
+def test_a_failover_is_reported_in_the_trace(engine):
+    """A failover is invisible by construction: `FallbackModel` swallows the
+    primary's failure and returns the other model's answer, so 29 refused local
+    requests read as a slow local model rather than a dead one."""
+    from pydantic_ai.models.fallback import FallbackModel
+
+    from codingdude.engine import _failover_on
+
+    events: list[dict] = []
+    model = FallbackModel(
+        FunctionModel(
+            lambda m, i: (_ for _ in ()).throw(
+                ModelHTTPError(status_code=500, model_name='local-model'))),
+        FunctionModel(lambda m, i: ModelResponse(
+            parts=[TextPart(content='answered by the fallback')])),
+        fallback_on=lambda exc: _failover_on(exc, engine._note_failover),
+    )
+    engine._failover_sink = events.append
+    try:
+        result = asyncio.run(Agent(model=model).run('go'))
+    finally:
+        engine._failover_sink = None
+
+    assert result.output == 'answered by the fallback'
+    failover = [e for e in events if e.get('type') == 'MODEL_FAILOVER']
+    assert len(failover) == 1, f'expected one MODEL_FAILOVER, got {events}'
+    assert failover[0]['error_type'] == 'ModelHTTPError'
+    assert failover[0]['context_overflow'] is False
+    assert failover[0]['output_token_limit'] is False
+
+
+def test_a_failover_outside_a_run_does_not_raise(engine):
+    """`build_model` builds the chain once at boot, long before any run
+    exists, so the recorder must tolerate having no trace to write to."""
+    from codingdude.engine import _failover_on
+
+    engine._failover_sink = None
+    assert _failover_on(
+        ModelHTTPError(status_code=500, model_name='local-model'),
+        engine._note_failover,
+    ) is True

@@ -58,7 +58,9 @@ async def test_a_request_that_cannot_fit_is_refused_before_it_is_sent(
 
     monkeypatch.setattr(
         engine._history, 'context_manager',
-        lambda name, chain=(): ContextManager(model_limit=2_000, compact_at=0.80),
+        lambda name, chain=(), thinking_on=False: ContextManager(
+            model_limit=2_000, compact_at=0.80,
+        ),
     )
 
     with pytest.raises(ContextWindowExceeded) as excinfo:

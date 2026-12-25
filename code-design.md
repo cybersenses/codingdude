@@ -3227,3 +3227,190 @@ arguments and the schema exposes all five. Five existing write-path tests
 called `delegate(write=True)` with no boundary - the old contract - and now
 pass `files_in_scope` (`test_delegation_exec.py` x4,
 `test_delegation_result.py` x1). Delegation set: 125 passed, exit 0.
+
+## R111 #482 - the gated apply primitive (DE-5, REQ-3 + REQ-6)
+
+**Problem.** Nothing in the tree applied a patch. A write delegation returned a
+diff in the envelope and the main agent had to retype it - `edit_file` after
+`edit_file` - which loses the author (the change looks like this agent's work),
+loses the boundary the brief set, and cannot say "this was refused" in a way a
+reader can act on. The tree's own words were "proposed, not applied".
+
+**Design** (tech design #8 §3.5 + §4.4 + §4.5, ADR #201, ADR #211).
+`src/codingdude/apply.py` is the whole mechanical half:
+
+- `apply_patch_checked(workdir, patch)` - `git apply --check`, then `git apply`.
+  Never `--3way`, never fuzz, never hand-merge: a patch that does not apply as
+  it stands is refused, and `_failure_detail` turns git's own
+  `error: patch failed: <file>:<line>` into "hunk at <file>:<line> does not
+  apply to the current tree".
+- `reverse_apply(workdir, patch)` - `git apply -R`, so a rollback restores the
+  bytes it took (the acceptance half's rollback path, DE-6).
+- `touched_units(patch, workdir)` - units are `file:symbol` resolved from the
+  patch's own CHANGED lines against the file's current symbols
+  (`langs.spec_for` + `tsedit.ts_symbol_spans`, one implementation for every
+  language), degrading to `file:*` when there is nothing to resolve. Only
+  `+`/`-` lines count, not a hunk's three lines of context: counting context
+  made every function near a change a unit of it and collided two delegations
+  that never touched the same code.
+- `detect_collision(incoming, units, applied)` - a unit claimed twice is a
+  `CollisionReport` naming BOTH delegations (REQ-6). Nothing is merged and
+  nothing is dropped silently.
+- `DelegationLedger` - run-scoped, keyed by delegation id, carrying the diff,
+  the brief's `files_in_scope`/`forbidden`, and which delegation landed which
+  unit. No DB: a patch is a decision seconds old (tech design #8 §4.3).
+- `apply_delegation(ledger, workdir, delegation_id, plan_id=..., before_apply=...)`
+  is the one entry point. Its ORDER is the contract: blank patch, unscoped
+  brief, `scope_violations` and collision are all decided BEFORE `before_apply`
+  is awaited, so no tier can unlock a refusal; then the gate, then
+  `apply_patch_checked`, then the units are claimed.
+
+**The gate** (ADR #211). `approvals.APPLY_PATTERN = 'apply_delegation'` is the
+one Pattern Approval that unlocks an apply - gated on first use in a Session,
+unlocked for the rest of it, like `python -m pytest`. `ApprovalPolicy.decide`
+explicitly excludes that pattern (an approved apply is not a shell family, so
+approving one unlocks no command), and `_resolve_gate` gained a `pattern`
+override because an apply's command text is a description, not a command with a
+derivable pattern. `--yolo` and `unattended` keep full-off semantics;
+`assisted` auto-approves like every other gate.
+
+**The tool.** `build_delegation_toolset` returns `[delegate, apply_delegation]`;
+`delegate` records a returned write diff on the shared ledger, and
+`apply_delegation(delegation_id, plan_id='')` traces `APPLY_STARTED` /
+`APPLY_COMPLETED` (verdict, reason, author, files, units) and returns
+`render_verdict(...)` - line-oriented, because the reader is a model.
+`ApplyVerdict.author` is `delegated:<function>`: the change's author is never
+this agent.
+
+**Impact.** The subagent never receives this toolset (one hop by omission, DE-3
+harden it), so a child cannot apply its own patch. Additive to the approval
+surface: one new pattern, one new tool. Twelve assertions in
+`tests/test_delegation.py` unpacked the delegation toolset as a single tool and
+now name `toolset.tools['delegate']`
+(`test_delegation_budget.py:53`, `test_delegation_spans.py:127` likewise) -
+the cost of the toolset carrying two tools, not a behavioural change to any of
+them.
+
+**Reading the patch** - the three defects the release review found were all in
+`_patch_hunks`, and all three were load-bearing:
+
+- *Driven by the hunk header's own line counts*, not by guessing from a line's
+  first character. The old reader matched only `+++ b/<path>`, so the next
+  file's `--- a/other.py` was consumed as a deleted line of the file before it:
+  a multi-file patch claimed a line number of the wrong file in the wrong
+  section, and the resulting `file:*` refused two delegations that never
+  touched the same code (`test_a_multi_file_patch_claims_each_files_own_units_
+  and_no_spurious_one` fails on the old reader with `src/app.py:*`).
+- *A deletion names the file by its pre-image path*, because `+++ /dev/null`
+  names no file. A deletion-only patch was refused with a fabricated "no
+  unified-diff headers", and a deleted file was invisible to the brief, so a
+  forbidden path was removed AFTER the gate.
+- *The file list is `delegation_result.patch_files`* - one definition, already
+  the envelope's - so a deletion and BOTH sides of a rename are checked against
+  `files_in_scope`/`forbidden`. A rename whose old path the brief excluded is
+  refused, not landed.
+
+**Evidence.** `tests/test_apply.py` 20 passed, exit 0; delegation set
+(`tests/test_delegation.py`, `tests/test_delegation_exec.py`,
+`tests/test_delegation_brief.py`, `tests/test_delegation_result.py`,
+`tests/test_apply.py`, `tests/test_interactive_approvals.py`) 83 passed, exit 0;
+`uv run pytest -q` 1913 passed / 1 skipped, exit 0; `ruff check src tests`
+clean; `mypy` clean (91 source files); `arch_lint` 104 findings, none in the
+files this ticket touched.
+
+## R112 #489 - the answer room: a thinking model is given what it will spend
+
+**Problem (measured).** Run 2bec7ce1fab441fb, 2026-12-25T06:56Z:
+
+    CONTEXT_COMPACTED  cleared=0 before=110336 after=110336 budget=110375
+    CONTEXT_MAX_TOKENS requested=65536 allowed=25100 room=25100
+    RUN_ERROR "Model token limit (25100) exceeded before any response was
+               generated. Increase the `max_tokens` model setting ..."
+
+The third member of the context-wall family (#477 clamped to 1024, #488 clamped
+to 39) and the first that is not about the prompt: the request FITTED, and the
+model spent the whole 25,100-token room thinking before a usable part. Three
+separate causes, one diagnosis — nothing in the harness knew what a thinking
+model costs.
+
+1. **The answer floor was written for a model that answers immediately.** A
+   flat `COMPLETION_FLOOR_TOKENS` (1,024). Measured on this model at
+   `reasoning_effort=high`: 25,100 tokens thinking, no answer. Its endpoint
+   advertises `top_provider.max_completion_tokens = 32768` and nothing read it.
+2. **A spent answer room had no recovery.** #466's retry keys on a provider
+   refusal that states prompt and window (`context_overflow_from`);
+   `OutputTokenLimitExceeded` states neither, so the run died where trimming
+   would have made room.
+3. **The fallback hid it.** #466 exempted a prompt overflow from failing over,
+   not this shape, so a spent room escalated to a paid remote model. The worker
+   log for that session holds 29 consecutive local `400`s, each answered by
+   DeepSeek, with nothing in the trace to say so.
+
+**Design.** Three changes; no new seam, and each one has a single home.
+
+- *The floor is the model's own allowance.* `context.probe_model_limits` returns
+  `(window, completion cap)` from ONE `/models` read, because the boot probe
+  runs per slot and a second request for a fact the first answer carried is
+  waste (the call log caught me: `test_prime_measures_each_configured_slot_once`
+  went from one GET to two). The cap is read at the top level and under
+  `top_provider` — the measured shape. `completion_limit_for(name)` matches on
+  the bare name like every window lookup; `thinking_answer_floor(*names)` is
+  the smallest measured cap across the failover chain (any member may answer —
+  the #467 rule) and `THINKING_ANSWER_FLOOR_TOKENS` (8,192) when nothing was
+  measured, which is the normal state for a remote endpoint nobody probes.
+  `ContextManager(answer_floor=…)` feeds `completion_floor`, still capped by
+  `available // 2` and floored by `MIN_COMPLETION_FLOOR_TOKENS`, so the #488
+  refusal rule is not weakened for thinking models.
+  `run_pipeline.thinking_reaches(resolved, thinking)` is the ONE answer to "does
+  this run's model see a thinking level", read by `model_settings` (which puts
+  `thinking` on the request) and by `context_manager_for(..., thinking_on=…)`
+  (which reserves the floor): a level the model never sees buys no thinking
+  tokens, so it reserves nothing and the history keeps the room.
+  `Engine._configured_thinking(phase)` likewise collapses the run's level
+  (config or phase override) into one place, shared by `_prepare_history` and
+  `_assemble_agent`.
+- *A spent answer room is retried, not re-asked blind.*
+  `errors.output_token_limit_from(exc)` is `OutputTokenLimitExceeded` but NOT
+  `IncompleteToolCall` (a tool call cut off mid-arguments is not fixed by
+  trimming history, and retrying it spends a request to find the same wall).
+  `Engine._trim_after_overflow` gained the second branch: reload the PERSISTED
+  history (the per-request guard is request-scoped, so what the provider saw
+  was trimmed and what is stored is not), target `cm.history_target` — which
+  already reserves the model's allowance, so the guard's target and the retry's
+  target are one number — `mechanical_compact(..., force=True)`, persist, and
+  trace `CONTEXT_RETRY {reason: 'output token limit', answer_floor,
+  target_history, estimated_before, estimated_after}`. Nothing reclaimable →
+  the original error stands, because a history already under the target has
+  nothing to give.
+- *A failover is never silent.* `errors.failure_roots` is the one walk of an
+  exception chain or group (`worker._root_causes` now delegates to it), so the
+  RUN_ERROR text, the resume predicate and the output-limit check all see the
+  real cause instead of "All models from FallbackModel failed (2
+  sub-exceptions)". `_failover_on(exc, on_failover)` exempts both spent-window
+  shapes — one decision, one reason: what failed is the budget this run sized,
+  not the endpoint — and reports every other failure on its way to the
+  fallback. `Engine._note_failover` logs a warning and emits `MODEL_FAILOVER
+  {error, error_type, context_overflow, output_token_limit}` into the running
+  run's trace; `Engine._failover_sink` is set for the run's duration and
+  cleared in its `finally`, so the chain (built once at boot by `build_model`)
+  always reports into the run that is actually happening.
+
+**Live (127.0.0.1:10100, the model that failed):** window 262,144, cap 32,768
+read from `top_provider.max_completion_tokens`; `context_manager_for(...,
+thinking_on=True)` answers `completion_floor == 32768`, `history_target ==
+229376`; with the level off, `completion_floor == 1024` and the history keeps
+the room.
+
+**Evidence.** `tests/test_context.py`, `tests/test_context_limits.py`,
+`tests/test_context_retry.py`, `tests/test_context_capabilities.py` → 114
+passed, exit 0; `uv run pytest -q` → **1925 passed, 1 skipped**, exit 0
+(750.25s); `uv run ruff check src tests` clean; `uv run mypy` clean (91 source
+files); `arch_lint` 104 findings, **0** new (checked against the diff's added
+lines); `uv run pytest tests/test_claim_check.py` 58 passed.
+
+Two failures the full suite caught that the targeted set could not: the
+roadmap heading test (my `create_roadmap_item` title came through doubled as
+`## R112 — R112 - …`, and the ASCII hyphen is not the em dash the parser
+expects) and `tests/test_context_reserve.py`, whose stubbed `context_manager`
+lambda did not accept the new `thinking_on` keyword. Both were the tests doing
+their job; neither was a defect in the fix.

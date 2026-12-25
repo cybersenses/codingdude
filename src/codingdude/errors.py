@@ -179,6 +179,58 @@ def _first(pattern: re.Pattern[str], text: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
+def failure_roots(exc: BaseException) -> list[BaseException]:
+    """The failure(s) a run actually died of, not the chain that carried them.
+
+    A configured fallback reports every failure as one exception group ("All
+    models from FallbackModel failed (2 sub-exceptions)"), which names neither
+    the cause nor the fix. Measured: with the chain armed, a model-request
+    timeout and a tool-origin "command timed out after 300s" both arrived as
+    that summary, so the operator lost the cause *and* the auto-resume
+    predicate - which matches the model-request wording - stopped recognising
+    a transport timeout at all.
+
+    One walk for every caller that asks "what went wrong": the worker's
+    RUN_ERROR text, its resume predicate, and the output-limit retry.
+    """
+    members = getattr(exc, 'exceptions', None)
+    if not members:
+        return [exc]
+    roots: list[BaseException] = []
+    for member in members:
+        roots.extend(failure_roots(member))
+    return roots or [exc]
+
+
+def output_token_limit_from(exc: BaseException) -> bool:
+    """True when the model spent the whole completion allowance and said nothing.
+
+    The second way a window runs out (R111 #488). A provider-reported prompt
+    overflow is one (`context_overflow_from`); this is the other: the request
+    fitted, the model was given a `max_tokens`, and it used all of it before
+    producing a usable part - on a thinking model, on thinking alone. Measured
+    on run 2bec7ce1fab441fb: `Model token limit (25100) exceeded before any
+    response was generated`, where 25,100 was our own clamped `max_tokens`,
+    not a provider limit and not a configured number.
+
+    `IncompleteToolCall` is deliberately excluded: it subclasses
+    `OutputTokenLimitExceeded` but a tool call cut off mid-arguments is not
+    fixed by trimming history, and retrying it would spend a request to find
+    the same wall.
+    """
+    from pydantic_ai.exceptions import (
+        IncompleteToolCall,
+        OutputTokenLimitExceeded,
+    )
+
+    for root in failure_roots(exc):
+        if isinstance(root, OutputTokenLimitExceeded) and not isinstance(
+            root, IncompleteToolCall
+        ):
+            return True
+    return False
+
+
 def context_overflow_from(exc: BaseException) -> ContextOverflow | None:
     """The overflow this provider exception reports, or None.
 

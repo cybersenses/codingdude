@@ -277,7 +277,7 @@ class PromptAssembler:
         model_settings: ModelSettings = ModelSettings(timeout=300, max_tokens=65536)
         if services.config.models.max_tokens:
             model_settings['max_tokens'] = services.config.models.max_tokens
-        if thinking is not None and supports_thinking(resolved):
+        if thinking_reaches(resolved, thinking):
             model_settings['thinking'] = thinking
         return model_settings
 
@@ -336,6 +336,7 @@ def failover_names(resolved) -> list[str]:
 
 def context_manager_for(
     services: RunServices, model_name: str, *, chain: Sequence[str] = (),
+    thinking_on: bool = False,
 ) -> ContextManager:
     """The ContextManager for a resolved model: per-model context limit
     (config override wins; see context.model_limit_for).
@@ -350,8 +351,14 @@ def context_manager_for(
     run that failed over to a smaller model was measured against the larger
     one. With no chain the number is exactly the primary's — byte-compatible
     with the single-model case, which is the common one.
+
+    R111: `thinking_on` raises the answer floor to the model's own completion
+    allowance (`context.thinking_answer_floor`). It is a caller-supplied fact
+    because only the run knows whether the level reaches the model
+    (`thinking_reaches`): a level the model never sees buys no thinking time,
+    and the floor would then reserve tokens for an answer nobody spends.
     """
-    from .context import model_limit_for
+    from .context import model_limit_for, thinking_answer_floor
 
     models = services.config.models
     # `chain` may repeat the primary (a configuration where the fallback is the
@@ -373,6 +380,10 @@ def context_manager_for(
     return ContextManager(
         model_limit=min(window for _, window in windows),
         windows=windows,
+        answer_floor=(
+            thinking_answer_floor(*(name for name, _ in windows))
+            if thinking_on else None
+        ),
     )
 
 
@@ -706,7 +717,7 @@ def context_capabilities(
 def supports_thinking(model: Model) -> bool:
     """True when the model (or any failover target) accepts the unified
     `thinking` setting: ZAI GLM and DeepSeek (V4/flash) profiles, or a local
-    model whose accepted reasoning efforts are declared (R108 #472) — the
+    model whose accepted reasoning efforts are declared (R108 #472) - the
     level is then clamped to what the model accepts."""
     from .config import local_reasoning_efforts
 
@@ -721,6 +732,18 @@ def supports_thinking(model: Model) -> bool:
         if local_reasoning_efforts(name) is not None:
             return True
     return False
+
+
+def thinking_reaches(resolved: Model, thinking) -> bool:
+    """Whether this run's model will actually be sent a thinking level.
+
+    The one answer for two questions that must agree (R111): whether
+    `model_settings` puts `thinking` on the request, and whether the context
+    budget reserves a thinking-sized answer floor (`context_manager_for`).
+    A configured level the model never sees buys no thinking tokens, so a
+    floor sized for it would take room from the history for nothing.
+    """
+    return thinking is not None and supports_thinking(resolved)
 
 
 class HistoryManager:
@@ -744,14 +767,18 @@ class HistoryManager:
             session_id, [encode_messages([m]) for m in msgs]
         )
 
-    def context_manager(self, model_name: str, chain: Sequence[str] = ()):
+    def context_manager(self, model_name: str, chain: Sequence[str] = (),
+                        thinking_on: bool = False):
         """The ContextManager for the resolved model: per-model context limit
         (config override wins; see context.model_limit_for).
 
         `chain` is the rest of a failover wrapper's models (#467); the budget
-        it returns is the smallest window in it.
+        it returns is the smallest window in it. `thinking_on` raises the
+        answer floor to the model's completion allowance (R111).
         """
-        return context_manager_for(self._services, model_name, chain=chain)
+        return context_manager_for(
+            self._services, model_name, chain=chain, thinking_on=thinking_on,
+        )
 
     async def maybe_compact(self, history, resolved: Model, on_event,
                                 session_id: str, cm: ContextManager, traced=None):
@@ -1092,6 +1119,9 @@ class PostRunPipeline:
         # stop. The RUN cache profile comes with it (the conversation is
         # re-read: the audit prompt plus the whole history).
         model_name = operator_model_name(resolved)
+        # No `thinking_on` here: the claims-retry Agent is built without
+        # model_settings, so this model is sent no thinking level and its
+        # answer floor stays the flat `COMPLETION_FLOOR_TOKENS` (R111).
         retry_caps = context_capabilities(
             context_manager_for(
                 self._services, model_name, chain=failover_names(resolved),

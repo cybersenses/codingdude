@@ -124,7 +124,7 @@ async def test_the_completed_event_carries_the_same_span_name(workdir):
         emitter=events.append,
         session_id='s1',
     )
-    [delegate] = [t for t in toolset.tools.values()]
+    delegate = toolset.tools['delegate']
     await delegate.function(_ctx(), task='look around')
     completed = [e for e in events if e['type'] == 'DELEGATION_COMPLETED']
     assert len(completed) == 1

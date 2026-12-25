@@ -22,15 +22,18 @@ the model it describes — the operator's map first, the connection second.
 """
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from codingdude.config import ModelLineup, parse_context_limits
 from codingdude.context import (
     DEFAULT_MODEL_LIMIT,
+    completion_limit_for,
     explicit_model_limit,
     model_limit_for,
     prime_context_lengths,
+    probe_completion_limit,
     probe_context_length,
     reset_probe_cache,
 )
@@ -176,6 +179,87 @@ def test_prime_measures_each_configured_slot_once():
     # and a boot stall per run is not worth re-asking. The vision slot reuses
     # the main slot's provider:model, so it is measured once.
     assert calls == ['http://127.0.0.1:8080/v1/models']
+
+
+# --- the completion cap (R111) ---------------------------------------------
+
+
+def test_the_boot_probe_also_measures_the_completion_cap():
+    """R111: the answer floor a thinking model needs is its own advertised
+    completion allowance. Measured: `max_completion_tokens` 32,768 on the
+    endpoint of the model that spent 25,100 tokens thinking and answered
+    nothing.
+
+    Both facts come from ONE read of `/models`: the boot probe runs per slot,
+    so a second request for a fact the first answer already carried is waste.
+    """
+    lineup = ModelLineup(
+        main='magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF',
+        subagent='deepseek:deepseek-flash',
+        fallback='deepseek:deepseek-flash',
+    )
+    providers = {'magnitude': FakeProvider('http://127.0.0.1:10100/inference/v1')}
+    calls = []
+
+    def send(url, headers, body):
+        calls.append(url)
+        # The measured entry shape: the cap is one level down, beside a
+        # top-level `context_length` (magnitude, 127.0.0.1:10100).
+        return 200, json.dumps({'data': [{
+            'id': 'hf:unsloth/gemma-4-12B-it-qat-GGUF',
+            'context_length': 262_144,
+            'top_provider': {'context_length': 262_144,
+                             'max_completion_tokens': 32_768},
+        }]})
+
+    prime_context_lengths(lineup, providers, transport=send)
+
+    assert calls == ['http://127.0.0.1:10100/inference/v1/models']
+    name = 'magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF'
+    assert model_limit_for(name) == 262_144
+    assert completion_limit_for(name) == 32_768
+    # And the bare id the run resolves answers from the same measurement.
+    assert completion_limit_for('hf:unsloth/gemma-4-12B-it-qat-GGUF') == 32_768
+
+
+def test_a_silent_endpoint_leaves_the_completion_cap_unmeasured():
+    """Discovery must never be the reason a run fails, and an unmeasured cap
+    is a normal state (a remote endpoint is never probed at all)."""
+    assert probe_completion_limit(
+        'http://127.0.0.1:1/v1', 'm',
+        transport=_transport({'/models': (500, 'boom')}),
+    ) is None
+    assert probe_completion_limit(
+        'http://127.0.0.1:1/v1', 'm',
+        transport=_transport({'/models': (200, json.dumps({'data': []}))}),
+    ) is None
+
+
+def test_a_thinking_run_reserves_the_measured_cap_as_its_answer_floor():
+    """The seam the failure happened at: the run's ContextManager.
+
+    `context_manager_for` is what the engine calls with the resolved model, so
+    the floor has to be there — the value being computable is not the fix.
+    """
+    from codingdude.config import load_config
+    from codingdude.context import _PROBED_COMPLETIONS, _PROBED_LIMITS
+    from codingdude.run_pipeline import RunServices, context_manager_for
+
+    services = RunServices(
+        config=load_config(), db=None, config_home=Path('.').resolve(),
+        extraction_model=lambda: None,
+    )
+    name = 'magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF'
+    _PROBED_LIMITS[name] = 262_144
+    _PROBED_COMPLETIONS[name] = 32_768
+
+    thinking = context_manager_for(services, name, thinking_on=True)
+    assert thinking.completion_floor == 32_768
+    # A level the model never sees buys no thinking time, so the floor stays
+    # the flat constant and the history keeps the room.
+    quiet = context_manager_for(services, name, thinking_on=False)
+    assert quiet.answer_floor is None
+    assert quiet.completion_floor == 1_024
 
 
 def test_a_measured_window_beats_the_legacy_override():
