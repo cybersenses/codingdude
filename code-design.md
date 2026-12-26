@@ -3228,6 +3228,47 @@ called `delegate(write=True)` with no boundary - the old contract - and now
 pass `files_in_scope` (`test_delegation_exec.py` x4,
 `test_delegation_result.py` x1). Delegation set: 125 passed, exit 0.
 
+## R111 #480 - one hop as a control, not by omission (DE-3, REQ-12)
+
+**Problem.** The one-hop rule held only because `build_delegation_toolset` is
+appended in the main agent's assembly and nowhere else
+(`plugins/__init__.py`). A refactor that handed the toolset to a child would
+have made depth infinite, silently - and no test could have failed.
+
+**Design** (tech design #8 §3.6). `MAX_DEPTH = 1` is a module constant, not a
+config value: this is a safety property, not a tuning knob.
+`build_delegation_toolset(..., depth: int = 0)` carries how deep the assembly
+is, `PluginContext.delegation_depth` defaults to 0 (a main-agent run) and
+`plugins.build_all` passes `depth=ctx.delegation_depth`. At the top of
+`delegate`, `depth >= MAX_DEPTH` emits
+`DELEGATION_REFUSED{reason:"depth", depth, max_depth, task, function}` and
+returns a refusal naming the limit - *before* the worktree is made and before
+any spend, so a refused delegation costs nothing. The rule is now an assertion
+about behaviour rather than an accident of wiring.
+
+**Depth propagates.** The child's own toolset assembly runs at `depth + 1`
+under `if depth + 1 < MAX_DEPTH:`. With `MAX_DEPTH = 1` that branch never
+fires - the child receives no delegation toolset at all, which is what "one
+hop" means - but raising the constant makes depth propagate instead of
+silently resetting to 0 per level.
+
+**Evidence.** `tests/test_delegation.py`:
+`test_a_child_at_max_depth_is_refused_by_name` builds the toolset at
+`depth=MAX_DEPTH`, calls `delegate`, and asserts the refusal text, exactly one
+`DELEGATION_REFUSED` with `reason == 'depth'` and `depth == MAX_DEPTH`, and no
+`DELEGATION_STARTED` (nothing was spent);
+`test_the_plugin_context_hands_the_delegation_depth_over` reads
+`plugins.build_all`'s source for `depth=ctx.delegation_depth` and asserts the
+`PluginContext` default is 0 - a wiring check, because dropping that argument
+would leave every child at depth 0 and restore the omission DE-3 exists to
+remove. Delegation set: 20 passed, exit 0.
+
+**Impact.** Additive and defaulted: `depth` is the last keyword parameter, so
+the existing callers (plugins + tests) are unaffected and a `depth=0` call is
+byte-identical to before. One new trace event type. Landed as `19e79d3`
+(3 files, +80/-1); the design record was written at close-out after the
+opening session's claim went stale.
+
 ## R111 #482 - the gated apply primitive (DE-5, REQ-3 + REQ-6)
 
 **Problem.** Nothing in the tree applied a patch. A write delegation returned a
@@ -3282,9 +3323,9 @@ derivable pattern. `--yolo` and `unattended` keep full-off semantics;
 `ApplyVerdict.author` is `delegated:<function>`: the change's author is never
 this agent.
 
-**Impact.** The subagent never receives this toolset (one hop by omission, DE-3
-harden it), so a child cannot apply its own patch. Additive to the approval
-surface: one new pattern, one new tool. Twelve assertions in
+**Impact.** The subagent never receives this toolset (one hop by omission, now
+backed by DE-3's refusal guard - #480), so a child cannot apply its own patch.
+Additive to the approval surface: one new pattern, one new tool. Twelve assertions in
 `tests/test_delegation.py` unpacked the delegation toolset as a single tool and
 now name `toolset.tools['delegate']`
 (`test_delegation_budget.py:53`, `test_delegation_spans.py:127` likewise) -
