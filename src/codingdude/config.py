@@ -44,9 +44,11 @@ def _default_config_toml(lineup: ModelLineup) -> str:
         f'main = "{lineup.main}"\n'
         f'subagent = "{lineup.subagent}"\n'
         f'fallback = "{lineup.fallback}"\n'
-        '# Thinking depth for GLM models: minimal | low | medium | high | xhigh | off\n'
-        '# (cost lever: low/medium while testing; unset = provider default)\n'
-        '# thinking = "low"\n'
+        '# Thinking depth is per role, not global (R114): the main agent runs\n'
+        '# under the `main` role, and each specialist has its own entry.\n'
+        '# Levels: minimal | low | medium | high | xhigh | off\n'
+        '# [models.functions.main]\n'
+        '# thinking = "medium"\n'
         '# Per-model context windows in tokens (#463). Keyed by "provider:model"\n'
         '# or any unique substring of it (longest key wins). Unlike the legacy\n'
         '# context_limit below, a per-model entry cannot be inherited by a model\n'
@@ -123,10 +125,11 @@ class ModelLineup:
     # Vision-capable model for image input (e.g. "zai:glm-5v"). Image prompts
     # route here; None disables image input.
     vision: str | None = None
-    # Thinking depth for models that support it (ZAI GLM profiles): one of
-    # minimal | low | medium | high | xhigh (or off/none to disable). None
-    # leaves provider defaults. Cost lever: low/medium while testing.
-    thinking: str | None = None
+    # Thinking depth is per ROLE: `[models.functions.<name>] thinking`.
+    # There is no global level here (R114) — a level on the lineup was the
+    # fallback for every function *and* the main agent's own, which made
+    # "who is thinking" unanswerable and let one knob turn off roles that
+    # needed it. Retired; a config still setting it fails fast at load.
     # Max response tokens (None = provider default). Increase if the model
     # hits the provider token limit before finishing its response.
     max_tokens: int | None = None
@@ -385,7 +388,6 @@ class ModelLineupIn(BaseModel):
     fallback: str
     fallback_base_url: str | None = None
     vision: str | None = None
-    thinking: str | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     context_limit: int | None = Field(default=None, ge=1)
     # #463: per-model windows. Positive token counts only — a 0 or a negative
@@ -454,18 +456,6 @@ class ModelLineupIn(BaseModel):
             )
         return v
 
-    @field_validator('thinking')
-    @classmethod
-    def _check_thinking(cls, v: str | None) -> str | None:
-        if v is None or v == '':
-            return None
-        val = v.strip().lower()
-        if val not in THINKING_LEVELS and val not in _THINKING_OFF_WORDS:
-            raise ValueError(
-                f'invalid thinking level {v!r}; use one of {THINKING_LEVELS} or off'
-            )
-        return val
-
     @field_validator('pricing')
     @classmethod
     def _check_pricing(cls, v: dict[str, dict[str, float]] | None):
@@ -517,7 +507,6 @@ def models_payload(config: Config) -> dict:
             'fallback': config.models.fallback,
             'fallback_base_url': config.models.fallback_base_url,
             'vision': config.models.vision,
-            'thinking': config.models.thinking,
             'max_tokens': config.models.max_tokens,
             'context_limit': config.models.context_limit,
             # #463: without it a GET -> PUT round-trip wipes the per-model map.
@@ -1362,6 +1351,16 @@ def load_config(home: Path | None = None) -> Config:
         )
         return defaults
     models = raw.get('models', {})
+    # R114: thinking is per role now. A config that still sets the old global
+    # key must say so out loud rather than silently keep a level that decides
+    # nothing — that silence is how the main agent ended up with a setting no
+    # role could explain.
+    if 'thinking' in models:
+        raise ValueError(
+            'config.toml [models] thinking was retired in favour of per-role '
+            'levels: put it under [models.functions.main] thinking (and '
+            'per specialist as needed) - see functions.py for the registry'
+        )
     shell = raw.get('shell', {})
     providers = raw.get('providers', {})
     delegation_raw = raw.get('delegation', {})
@@ -1452,7 +1451,6 @@ def load_config(home: Path | None = None) -> Config:
             fallback=models.get('fallback', defaults.models.fallback),
             fallback_base_url=models.get('fallback_base_url', defaults.models.fallback_base_url),
             vision=models.get('vision', defaults.models.vision),
-            thinking=models.get('thinking', defaults.models.thinking),
             max_tokens=models.get('max_tokens', defaults.models.max_tokens),
             context_limit=models.get('context_limit', defaults.models.context_limit),
             context_limits=parse_context_limits(
@@ -1593,7 +1591,6 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         'fallback': config.models.fallback,
         'fallback_base_url': config.models.fallback_base_url,
         'vision': config.models.vision,
-        'thinking': config.models.thinking,
         'max_tokens': config.models.max_tokens,
         'context_limit': config.models.context_limit,
         # #463: carried like every other field — dropping it here reset the
@@ -1634,7 +1631,6 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         fallback=validated.fallback,
         fallback_base_url=validated.fallback_base_url,
         vision=validated.vision,
-        thinking=validated.thinking,
         max_tokens=validated.max_tokens,
         context_limit=validated.context_limit,
         context_limits=validated.context_limits,

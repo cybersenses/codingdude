@@ -44,18 +44,22 @@ def _config(**model_overrides) -> Config:
     return replace(Config.defaults(), models=models)
 
 
-# ---- the registry: six functions, locked policies, overlays ----
+# ---- the registry: main + six specialists, locked policies, overlays ----
 
 
-def test_registry_has_exactly_six_functions():
+def test_registry_is_main_plus_six_specialists():
     assert set(FUNCTIONS) == {
-        'designer', 'architect', 'coder', 'debugger',
+        'main', 'designer', 'architect', 'coder', 'debugger',
         'evaluator', 'researcher',
     }
 
 
 def test_tool_policy_is_registry_locked_and_restricted():
     for spec in FUNCTIONS.values():
+        if spec.name == 'main':
+            # R114: the session's own role carries the session's capabilities.
+            assert {'shell', 'edit', 'delegation'} <= set(spec.tool_policy)
+            continue
         assert spec.tool_policy, spec.name
         # the delegation safety contract: no delegate session may gain
         # shell/edit/delegation capability, whatever the registry says
@@ -95,24 +99,26 @@ def test_absent_profile_falls_back_to_subagent_slot():
     cfg = _config()
     model, thinking = resolve_function_config(cfg, 'coder')
     assert model == cfg.models.subagent
-    assert thinking == cfg.models.thinking
+    # R114: no global thinking to fall back to - an unset role says None
+    # (provider default) instead of inheriting a knob that decided for all.
+    assert thinking is None
 
 
-def test_profile_without_thinking_falls_back_to_global_thinking():
-    cfg = _config(thinking='medium', functions={
+def test_profile_without_thinking_has_no_global_fallback():
+    cfg = _config(functions={
         'debugger': FunctionModelConfig(model='deepseek:deepseek-v4-flash'),
     })
     _, thinking = resolve_function_config(cfg, 'debugger')
-    assert thinking == 'medium'
+    assert thinking is None
 
 
-def test_explicit_thinking_none_falls_back_to_global():
-    cfg = _config(thinking='medium', functions={
+def test_thinking_comes_only_from_the_role_entry():
+    cfg = _config(functions={
         'debugger': FunctionModelConfig(
-            model='deepseek:deepseek-v4-flash', thinking=None),
+            model='deepseek:deepseek-v4-flash', thinking='high'),
     })
-    _, thinking = resolve_function_config(cfg, 'debugger')
-    assert thinking == 'medium'
+    assert resolve_function_config(cfg, 'debugger') == (
+        'deepseek:deepseek-v4-flash', 'high')
 
 
 def test_resolve_unknown_function_returns_none():
@@ -203,6 +209,13 @@ def test_lineup_in_accepts_functions_table():
         'evaluator': {'model': 'zai:glm-5.3-flash', 'thinking': 'low'}}))
     assert parsed.functions['evaluator'].model == 'zai:glm-5.3-flash'
     assert parsed.functions['evaluator'].thinking == 'low'
+
+
+def test_lineup_in_accepts_the_main_role():
+    """R114: `main` is a role like any other, configurable the same way."""
+    parsed = ModelLineupIn(**_lineup(functions={
+        'main': {'thinking': 'medium'}}))
+    assert parsed.functions['main'].thinking == 'medium'
 
 
 # ---- save_models merge semantics ----

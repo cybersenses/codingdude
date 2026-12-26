@@ -406,12 +406,14 @@ class Engine:
 
     async def review_diff(self, session_id: str) -> str:
         """On-demand review of the Session's BRANCH diff vs the merge-base (UI button; R92 #339)."""
+        from .functions import resolve_function_config
         from .planning import review_diff_findings
 
         return await review_diff_findings(
             self._db, session_id, self._config_home(),
             self._extraction_model or self._build_subagent_model(),
-            thinking=parse_thinking(self._config.models.thinking),
+            thinking=parse_thinking(
+                (resolve_function_config(self._config, 'evaluator') or (None, None))[1]),
             models=self._config.models,
         )
 
@@ -552,13 +554,28 @@ class Engine:
     def _resolve_run_model(
         self, model: Model | str | None,
         image_path: Path | None, vision_model: Model | None,
+        role: str | None = None,
     ) -> Model:
         """The model this run executes on: explicit override > image-vision >
-        configured main (+failover)."""
+        the role's model > configured main (+failover).
+
+        R114: an explicit `[models.functions.<role>] model` is the role's
+        model — the same entry that carries its thinking level, so the two
+        can no longer disagree about which model a role uses.
+        """
+        from .functions import resolve_function_config
+
+        role_model: str | None = None
+        if role is not None and role != 'main':
+            resolved_role = resolve_function_config(self._config, role)
+            if resolved_role is not None:
+                role_model = resolved_role[0]
         if isinstance(model, Model):
             resolved = self._with_failover(model)
         elif isinstance(model, str):
             resolved = self.build_model(main=model)
+        elif role_model:
+            resolved = self.build_model(main=role_model)
         else:
             resolved = self.build_model()
         if image_path is not None and vision_model is not None:
@@ -994,17 +1011,38 @@ class Engine:
             boot_event['onboarding'] = True
         return boot_event
 
-    def _configured_thinking(self, phase: PhaseTransition | None = None):
-        """The thinking level this run is configured with (None when off).
+    def _session_role(self, session_id: str | None) -> str:
+        """R114: the role this session runs under, always a registry name.
 
-        One resolution for `_prepare_history`'s answer floor and
-        `_assemble_agent`'s model settings: a phase boundary may carry its own
-        level, so reading the config in both places would let them drift.
+        The operator's per-session choice (sessions.role) when they made one,
+        else `main`. A phase boundary still wins for its own run, because the
+        plan step's tag is the more specific fact (`_detect_phase`).
         """
-        thinking = parse_thinking(self._config.models.thinking)
-        if phase is not None and phase.thinking is not None:
-            thinking = phase.thinking
-        return thinking
+        from .functions import FUNCTIONS
+
+        if session_id is None:
+            return 'main'
+        chosen = self._db.session_role(session_id)
+        return chosen if chosen in FUNCTIONS else 'main'
+
+    def _configured_thinking(self, session_id: str | None = None):
+        """The thinking level the session's role runs at (None when unset/off).
+
+        R114: thinking is per role. `main` is a registry role like any other
+        (functions.py), so the session's own level comes from
+        `[models.functions.<role>] thinking` through the same
+        `resolve_function_config` every specialist uses — where the role is
+        the session's (see `_session_role`). A phase boundary overrides it
+        for that run (`PhaseTransition.thinking`), resolved in
+        `_detect_phase` from the target role.
+        """
+        from .functions import resolve_function_config
+
+        resolved = resolve_function_config(
+            self._config, self._session_role(session_id))
+        if resolved is None:  # pragma: no cover - the name is a registry key
+            return None
+        return parse_thinking(resolved[1])
 
     async def _prepare_history(
         self,
@@ -1024,7 +1062,10 @@ class Engine:
         session row keeps its identity (claims-store join, UI continuity);
         the model's context is what resets.
         """
-        thinking = self._configured_thinking(phase)
+        thinking = (
+            phase.thinking if phase is not None and phase.thinking is not None
+            else self._configured_thinking(session_id)
+        )
         if phase is not None:
             resolved = phase.model if phase.model is not None else (
                 self._resolve_run_model(model, image_path, vision_model))
@@ -1053,7 +1094,8 @@ class Engine:
                 resolved=resolved, model_name=model_name, history=history,
                 cm=cm,
             )
-        resolved = self._resolve_run_model(model, image_path, vision_model)
+        resolved = self._resolve_run_model(
+            model, image_path, vision_model, role=self._session_role(session_id))
         # #462: the window belongs to the model that answers first, not to a
         # failover wrapper's composite name (see operator_model_name).
         model_name = operator_model_name(resolved)
@@ -1107,7 +1149,10 @@ class Engine:
         on_event: Callable[[object], None] | None = None,
     ) -> AgentSpec:
         """Toolsets + instructions + the Agent, and the prompt to feed it."""
-        thinking = self._configured_thinking(phase)
+        thinking = (
+            phase.thinking if phase is not None and phase.thinking is not None
+            else self._configured_thinking(session_id)
+        )
 
         # Pattern Approvals are session-scoped: load what past runs saved.
         if approvals is not None:

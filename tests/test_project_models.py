@@ -33,11 +33,13 @@ def test_project_models_override_wins_fieldwise(home, tmp_path):
     """.codingdude.toml [models] overrides only the fields it sets."""
     config = _global_config(home)
     (tmp_path / '.codingdude.toml').write_text(
-        '[models]\nmain = "zai:glm-5.3"\nthinking = "high"\n', encoding='utf-8'
+        '[models]\nmain = "zai:glm-5.3"\n'
+        '[models.functions.main]\nthinking = "high"\n', encoding='utf-8'
     )
     merged = apply_project_models(config, tmp_path)
     assert merged.models.main == 'zai:glm-5.3'
-    assert merged.models.thinking == 'high'
+    # R114: thinking rides on the role, so a project overrides it there.
+    assert merged.models.functions['main'].thinking == 'high'
     # Fields not overridden keep the global value.
     assert merged.models.subagent == 'deepseek:deepseek-v4-flash'
     assert merged.models.fallback == 'zai:glm-5.3'

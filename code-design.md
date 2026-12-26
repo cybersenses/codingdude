@@ -3414,3 +3414,80 @@ roadmap heading test (my `create_roadmap_item` title came through doubled as
 expects) and `tests/test_context_reserve.py`, whose stubbed `context_manager`
 lambda did not accept the new `thinking_on` keyword. Both were the tests doing
 their job; neither was a defect in the fix.
+
+## R114 — thinking is a per-role setting; `off` reserves nothing
+
+Two defects, one change, because they are the same defect seen twice: a knob
+that decided for every role at once.
+
+**The contradiction.** `[models] thinking` was the fallback for every
+`[models.functions.<name>]` entry *and* the level the main agent itself ran at
+(`_configured_thinking` read it directly). So one global value silently
+overrode the one thing per-role config existed to express, and no run could
+say which level it had actually used. Worse, the level was unreachable in
+practice: a phase boundary only fires from a `[function:X]` plan tag, so the
+six specialist entries applied only to tagged phases and `delegate(function=…)`.
+
+**The over-reserve.** `thinking_reaches()` tested `thinking is not None`, so
+`off` (which `parse_thinking` returns as `False`) was indistinguishable from
+`high`: `context_manager_for(thinking_on=True)` raised the answer floor to
+`chain_answer_floor` (8,192 measured live) while the run would spend nothing
+on thinking — 7,168 tokens of history given away for nothing. Fixed by
+`bool(thinking)`, so only a real level reaches the model. Measured: floor
+8,192 with a level, `COMPLETION_FLOOR_TOKENS` (1,024) with `off`/unset.
+
+**The design.** One source of truth per run: the *role*. `main` joins the
+fixed registry (`functions.py`) as the session's own role — the one carve-out
+from the read-only delegation lock, because it is the session, not a child, so
+its `tool_policy` lists `shell`/`edit`/`delegation`. `delegate(function='main')`
+is a `ModelRetry` (the carve-out is role resolution, never a child session).
+`resolve_function_config` no longer falls back to a global level: an unset
+role says `None` (provider default) rather than inheriting a decision made for
+everyone. Resolution stays one seam: `[models.functions.<name>]` entry →
+subagent slot → main slot, model and thinking from the same entry so they
+cannot disagree; `_resolve_run_model(role=…)` takes an untagged run's model
+from the role too. `[models] thinking` is retired and **fails fast at load**
+naming the replacement — silence is how the main agent ended up with a setting
+no role could explain. A session's role is operator-chosen and persisted
+(`sessions.role`, additive PRAGMA-guarded ALTER; `POST/GET
+/sessions/{id}/role`, validated against the registry → 422 naming it), so the
+same session can run as `coder` without a plan tag.
+
+Impact: `ModelLineup.thinking` removed (both serialization sites, the parse
+site, the template comment); `_configured_thinking(session_id)` and
+`_prepare_history`'s phase branch take the role; `review_diff` resolves the
+`evaluator` role instead of the retired global; `PhaseTransition.thinking`
+still wins for its own run (the plan tag is the more specific fact).
+`SessionInfo` gains `role`.
+
+Evidence: `uv run pytest -q` → **1949 passed, 1 skipped**, exit 0 (838.44s);
+`uv run ruff check src tests` clean; `uv run mypy` clean (91 source files).
+New pins in `tests/test_thinking_roles.py` (14: `main` is a registry role with
+the session capabilities, thinking resolves only from the role entry, `off`/
+`none`/`false`/`disabled`/unset reach nothing, a real level does, the floor
+delta) and `tests/test_session_role_api.py` (default None = main, round-trip,
+unknown role 422 naming the registry). Updated to the new contract:
+`test_functions.py` (registry is main + six; no global fallback; `main` role
+accepted by `ModelLineupIn`), `test_config.py` (+ the retired-key fail-fast),
+`test_config_api.py` / `test_config_secrets.py` / `test_project_models.py`
+(thinking rides on the role).
+
+Two things found and repaired on the way in, not part of R114: `tools.py` had
+lost eight imports and had `build_ci_toolset`'s def line spliced over by a
+stray `build_partition_toolset` — the file did not parse, so nothing imported;
+and three untracked placeholder modules (all `# TODO: Implement` stubs) were
+left `SyntaxError`-truncated and broke the AST-scan guards in
+`test_agent_caps.py` / `test_tracing.py`. Both removed; nothing referenced
+them.
+
+**The panel still offered the retired knob** (found on the live dev server, not
+by a test). `ModelsConfig.jsx` section 4 rendered a `thinking` select bound to
+`model.thinking` and the per-role select's empty option read `(global setting)`;
+the payload no longer carries the key, so touching that dropdown and pressing
+Save hit `save_models`' unknown-key guard — proven against a throwaway config
+home, not the operator's: `SAVE with thinking: REFUSED -> unknown model
+settings: ['thinking']`. The select is gone, section 4 is now "Advanced —
+limits", and the empty option reads `(provider default)` — the honest meaning
+of an unset role. Bundle rebuilt: `/health` reports `ui.stale: false` with sha
+`19e79d3-dirty`. Evidence: vitest 351/351, `npm run build` exit 0, full
+`uv run pytest -q` → 1949 passed, 1 skipped, exit 0.

@@ -59,7 +59,6 @@ def test_put_roundtrip_writes_valid_toml(tmp_path):
     c = client(tmp_path)
     lineup = c.get("/config/models").json()["models"]
     lineup["main"] = "zai:glm-5.3"
-    lineup["thinking"] = "low"
     lineup["pricing"] = {"glm-5.3": {"input": 0.5, "output": 2.0}}
     r = c.put("/config/models", json={"models": lineup})
     assert r.status_code == 200, r.text
@@ -68,11 +67,13 @@ def test_put_roundtrip_writes_valid_toml(tmp_path):
     cfg_path = config_home() / "config.toml"
     raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     assert raw["models"]["main"] == "zai:glm-5.3"
-    assert raw["models"]["thinking"] == "low"
     assert raw["models"]["pricing"]["glm-5.3"]["output"] == 2.0
 
-    # GET reflects the save
-    assert c.get("/config/models").json()["models"]["thinking"] == "low"
+    # R114: thinking is per role - it rides on functions, not the lineup.
+    lineup["functions"] = {"main": {"thinking": "low"}}
+    r = c.put("/config/models", json={"models": lineup})
+    assert r.status_code == 200, r.text
+    assert c.get("/config/models").json()["functions"]["main"]["thinking"] == "low"
 
 
 def test_put_preserves_other_sections(tmp_path):
@@ -97,7 +98,7 @@ def test_put_preserves_other_sections(tmp_path):
 def test_put_rejects_bad_thinking(tmp_path):
     c = client(tmp_path)
     lineup = c.get("/config/models").json()["models"]
-    lineup["thinking"] = "ultra"
+    lineup["functions"] = {"main": {"thinking": "ultra"}}
     r = c.put("/config/models", json={"models": lineup})
     assert r.status_code == 422
     assert "thinking" in r.json()["detail"]
@@ -142,7 +143,7 @@ def seed_coding_plan(cfg_path):
         '[models]\nmain = "deepseek:deepseek-v4-pro"\n'
         'fallback = "zai:glm-5.3"\n'
         f'fallback_base_url = "{CODING_PLAN_URL}"\n'
-        'thinking = "low"\n',
+        '[models.functions.main]\nthinking = "low"\n',
         encoding="utf-8",
     )
 
@@ -161,7 +162,7 @@ def test_put_partial_save_keeps_coding_plan_endpoint(tmp_path):
     assert r.status_code == 200, r.text
     raw = tomllib.loads(cfg.read_text(encoding="utf-8"))
     assert raw["models"]["fallback_base_url"] == CODING_PLAN_URL
-    assert raw["models"]["thinking"] == "low"
+    assert raw["models"]["functions"]["main"]["thinking"] == "low"
     assert raw["models"]["fallback"] == "zai:glm-5.3"
     assert r.json()["effective"]["models"]["fallback_base_url"] == CODING_PLAN_URL
 

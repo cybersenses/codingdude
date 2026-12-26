@@ -2200,3 +2200,38 @@ is `git pull --ff-only` in the live tree (plus a frontend rebuild when the UI
 changed) and a bounce.
 
 **Ticket:** #490.
+
+## R114 — Thinking is a per-role setting; `off` reserves nothing
+**Status:** in_progress
+
+## Problem
+
+Two defects that are one defect seen twice: a knob that decided for every role
+at once.
+
+1. `[models] thinking` was the fallback for every `[models.functions.<name>]`
+   entry *and* the level the main agent ran at, so one global value silently
+   overrode the per-role config, and no run could say which level it used.
+2. `thinking_reaches()` tested `thinking is not None`, so `off` was
+   indistinguishable from `high`: the context manager raised the answer floor
+   to `chain_answer_floor` (8,192 measured live) while the run spent nothing on
+   thinking — 7,168 tokens of history given away for nothing.
+
+## Direction
+
+- `main` joins the function registry as the session's own role (the one
+  carve-out from the read-only delegation lock: it is the session, not a
+  child), so thinking resolves from the role and nothing else.
+- `[models] thinking` is retired and fails fast at load, naming the replacement.
+- `resolve_function_config` no longer falls back to a global level; an unset
+  role means the provider default.
+- `thinking_reaches` collapses the level with `bool()`, so only a real level
+  is charged an answer floor.
+- A session's role is operator-chosen and persisted (`sessions.role`,
+  `POST/GET /sessions/{id}/role`).
+- The config panel drops the retired global select; an unset role reads
+  `(provider default)`.
+
+Design record: `code-design.md` (R114).
+
+**Ticket:** #493.

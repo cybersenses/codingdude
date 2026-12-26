@@ -392,7 +392,7 @@ export function ModelsConfig({ data, setData }) {
                 value={model.functions?.[spec.name]?.thinking ?? ''}
                 onChange={(e) => setFunction(spec.name, 'thinking', e.target.value || null)}
               >
-                <option value="">(global setting)</option>
+                <option value="">(provider default)</option>
                 <option value="off">off</option>
                 {(cfg.thinking_levels || []).map((lvl) => (
                   <option key={lvl} value={lvl}>{lvl}</option>
@@ -406,23 +406,9 @@ export function ModelsConfig({ data, setData }) {
 
       <details className="rounded border border-line bg-surface p-3">
         <summary className="cursor-pointer text-[10px] uppercase tracking-wide text-ink-muted">
-          4 · Advanced — thinking &amp; limits
+          4 · Advanced — limits
         </summary>
         <div className="mt-2 space-y-1.5">
-          <label className="flex items-center gap-2 text-[11px]">
-            <span className="w-32 shrink-0 text-neutral-500">thinking</span>
-            <select
-              className="min-w-0 flex-1 rounded border border-line bg-surface px-1 py-0.5 font-mono text-[11px] text-ink"
-              value={model.thinking ?? ''}
-              onChange={(e) => set('thinking', e.target.value || null)}
-            >
-              <option value="">(provider default)</option>
-              <option value="off">off</option>
-              {(cfg.thinking_levels || []).map((lvl) => (
-                <option key={lvl} value={lvl}>{lvl}</option>
-              ))}
-            </select>
-          </label>
           {numField('max tokens', 'max_tokens')}
           {numField('context limit', 'context_limit')}
           {numField('request limit', 'request_limit')}

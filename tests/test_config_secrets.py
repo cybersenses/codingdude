@@ -38,7 +38,8 @@ def client(tmp_path):
 def seed_coding_plan(cfg):
     cfg.write_text(
         '[models]\nmain = "deepseek:deepseek-v4-pro"\nfallback = "zai:glm-5.3"\n'
-        f'fallback_base_url = "{CODING_PLAN_URL}"\nthinking = "low"\n',
+        f'fallback_base_url = "{CODING_PLAN_URL}"\n'
+        '[models.functions.main]\nthinking = "low"\n',
         encoding="utf-8")
 
 
