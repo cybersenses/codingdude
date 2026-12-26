@@ -1346,14 +1346,22 @@ def build_delegation_toolset(
         overlay: str | None = None
         extra_toolsets: list = []
         if function is not None:
-            from .functions import function_spec, resolve_function_config
+            from .functions import FUNCTIONS, function_spec, resolve_function_config
 
             spec = function_spec(function)
             if spec is None or config is None:
                 raise ModelRetry(
                     f'unknown function {function!r}; the fixed registry is '
-                    'designer, architect, coder, debugger, evaluator, '
-                    'researcher'
+                    + ', '.join(sorted(FUNCTIONS))
+                    + ' (main is the session owner, not a delegation role)'
+                )
+            # R114: `main` is the session's own role, never a child's. Its
+            # registry entry lists shell/edit/delegation, so a delegate that
+            # could name it would route around the read-only contract (R13).
+            if function == 'main':
+                raise ModelRetry(
+                    "function 'main' is the session's own role and cannot be "
+                    'delegated; choose a specialist role instead'
                 )
             resolved = resolve_function_config(config, function)
             if resolved is None:  # pragma: no cover - spec exists => resolves

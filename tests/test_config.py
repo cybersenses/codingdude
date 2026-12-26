@@ -76,11 +76,25 @@ def test_thinking_level_round_trip(home):
     (home / 'config.toml').write_text(
         '[models]\nmain = "deepseek:deepseek-flash"\n'
         'subagent = "deepseek:deepseek-flash"\nfallback = "zai:glm-5.3-flash"\n'
-        'thinking = "low"\n'
+        '[models.functions.main]\nthinking = "low"\n'
     )
     config = load_config()
-    assert config.models.thinking == 'low'
+    assert config.models.functions['main'].thinking == 'low'
     assert config.models.main == 'deepseek:deepseek-flash'
+
+
+def test_global_thinking_key_is_retired(home):
+    """R114: [models] thinking is per role now; the old key fails fast."""
+    import pytest
+
+    home.mkdir(parents=True)
+    (home / 'config.toml').write_text(
+        '[models]\nmain = "deepseek:deepseek-flash"\n'
+        'subagent = "deepseek:deepseek-flash"\nfallback = "zai:glm-5.3-flash"\n'
+        'thinking = "low"\n'
+    )
+    with pytest.raises(ValueError, match=r'\[models\] thinking was retired'):
+        load_config()
 
 
 def test_context_limit_round_trip(home):
@@ -112,12 +126,12 @@ def test_save_models_preserves_other_sections(home):
         '[delegation]\nmax_cost_usd = 5.0\n',
         encoding='utf-8',
     )
-    save_models(home, {'thinking': 'medium'})
+    save_models(home, {'max_tokens': 4096})
     text = (home / 'config.toml').read_text(encoding='utf-8')
     assert 'real-secret-key' in text
     assert 'default = "bash"' in text
     assert 'max_cost_usd = 5.0' in text
-    assert 'thinking = "medium"' in text
+    assert 'max_tokens = 4096' in text
 
 
 def test_save_models_refuses_corrupt_config(home):

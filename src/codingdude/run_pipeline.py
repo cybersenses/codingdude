@@ -746,8 +746,14 @@ def thinking_reaches(resolved: Model, thinking) -> bool:
     budget reserves a thinking-sized answer floor (`context_manager_for`).
     A configured level the model never sees buys no thinking tokens, so a
     floor sized for it would take room from the history for nothing.
+
+    R114: `off` (parse_thinking -> False) is such a level — it asks for no
+    thinking, so it must not be sent as a setting and must not raise the
+    answer floor. Testing `is not None` made "off" indistinguishable from
+    "high" here: the floor stayed at `chain_answer_floor` (8,192 live)
+    while the run would spend nothing on thinking.
     """
-    return thinking is not None and supports_thinking(resolved)
+    return bool(thinking) and supports_thinking(resolved)
 
 
 class HistoryManager:

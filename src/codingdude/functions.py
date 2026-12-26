@@ -24,6 +24,12 @@ safety property: tuning cost/quality is a config change, changing what a
 function may *do* requires a code change here. Delegation sessions can
 never gain shell/edit/delegation capability through this registry — the
 read-only delegation contract (R13) outranks any entry.
+
+`main` is the one carve-out: it is the role the session itself runs under,
+not a delegated worker, so its policy lists the session's own capabilities
+(`shell`, `edit`, `delegation`). A `delegate` call naming `main` is refused
+by the delegation tool — the carve-out belongs to the session's role
+resolution, never to a child session.
 """
 
 from __future__ import annotations
@@ -43,8 +49,9 @@ class FunctionSpec:
     name: str
     # Locked capability classes. 'read'/'analyze' map to the delegation
     # read-only toolset; 'web' adds the web toolset. 'shell', 'edit' and
-    # 'delegation' are deliberately absent from every entry: a delegate
-    # session must not be able to route around approval tiers (R13).
+    # 'delegation' are absent from every DELEGATED entry: a delegate session
+    # must not be able to route around approval tiers (R13). The `main`
+    # entry is the session's own role and lists them — see the module doc.
     tool_policy: tuple[str, ...]
     # Prompt overlay appended to the session instructions for this function.
     overlay: str
@@ -54,6 +61,19 @@ class FunctionSpec:
 
 
 FUNCTIONS: dict[str, FunctionSpec] = {
+    'main': FunctionSpec(
+        name='main',
+        tool_policy=('read', 'analyze', 'web', 'shell', 'edit', 'delegation'),
+        overlay=(
+            'You are the master generalist: own the session. Work the task '
+            'end to end — read before editing, verify with commands you '
+            'actually ran, and hand depth to a specialist role via delegate '
+            'when the work has a clear owner (designer, architect, coder, '
+            'debugger, evaluator, researcher).'
+        ),
+        recommended='strongest model, whatever thinking the session is for — '
+                    'the role every untagged run uses',
+    ),
     'designer': FunctionSpec(
         name='designer',
         tool_policy=('read', 'analyze'),
@@ -144,18 +164,18 @@ def resolve_function_config(
     Resolution chain (explicit -> subagent -> main): an explicit
     `[models.functions.<name>]` entry wins; otherwise the subagent slot
     (falling back to the main slot when unset — both are required fields in
-    practice, the fallback is defensive). `thinking` comes from the entry
-    when set, else the global lineup thinking. An unknown function returns
-    None — callers turn that into a fail-fast at their own boundary (the
+    practice, the fallback is defensive). `thinking` comes ONLY from the
+    entry: R114 retired the global lineup level, so an unset role thinks at
+    the provider default and says so (None) rather than inheriting a knob
+    that decided for every role at once. An unknown function returns None —
+    callers turn that into a fail-fast at their own boundary (the
     config-load path rejects it outright; the delegate tool raises
     ModelRetry so the agent can correct itself).
     """
     entry = config.models.functions.get(name)
     if entry is not None and entry.model:
-        thinking = (
-            entry.thinking if entry.thinking else config.models.thinking)
-        return entry.model, thinking
+        return entry.model, entry.thinking
     if name not in FUNCTIONS:
         return None
     model = config.models.subagent or config.models.main
-    return model, config.models.thinking
+    return model, entry.thinking if entry is not None else None

@@ -1185,6 +1185,36 @@ def create_app(
         db.set_keep_for_evals(session_id, body.keep)
         return {'ok': True}
 
+    class RoleIn(BaseModel):
+        role: str | None = None
+
+    @app.post('/sessions/{session_id}/role')
+    def set_session_role(
+        session_id: str, body: RoleIn, _: None = Depends(authorize),
+    ) -> dict:
+        """R114: the role this session runs under (None = `main`).
+
+        Validated against the fixed registry: a role the code does not
+        implement would silently run as `main` with someone else's thinking
+        level, so an unknown name is a 422 naming the registry.
+        """
+        from .functions import FUNCTIONS
+
+        if body.role is not None and body.role not in FUNCTIONS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f'unknown role {body.role!r}; the fixed registry is '
+                    f'{sorted(FUNCTIONS)} (functions.py)'
+                ),
+            )
+        db.set_session_role(session_id, body.role)
+        return {'ok': True, 'role': body.role}
+
+    @app.get('/sessions/{session_id}/role')
+    def get_session_role(session_id: str, _: None = Depends(authorize)) -> dict:
+        return {'role': db.session_role(session_id)}
+
     @app.post('/sessions/{session_id}/notes')
     def add_note(session_id: str, body: NoteIn, _: None = Depends(authorize)) -> dict:
         note_id = db.add_session_note(
