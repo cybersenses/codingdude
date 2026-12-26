@@ -1238,6 +1238,12 @@ def build_delegation_toolset(
     from .apply import DelegationLedger
 
     ledger = DelegationLedger()
+    # R111 DE-4 (#481): fan-out plans are run-scoped and in memory, for the
+    # same reason the ledger is - a plan is a decision seconds old, and a
+    # stale plan is worse than an absent one (tech design #8 §4.3).
+    from .partition import PlanRegistry
+
+    registry = PlanRegistry()
 
     def _emit(event: dict) -> None:
         if emitter is not None:
@@ -1675,7 +1681,36 @@ def build_delegation_toolset(
         })
         return render_verdict(verdict)
 
-    return FunctionToolset([delegate, apply_delegation])
+    async def plan_fanout(task: str, files: list[str] | None = None) -> str:
+        '''Price a fan-out before taking it: derive a disjoint partition.
+
+        Read-only and it spends nothing. Returns the plan as JSON carrying the
+        `plan_id` to hand to `delegate_many` - or with no `plan_id` at all
+        when the verdict is `serial` (coupled work, or a fan-out that is not
+        priced cheaper than staying serial). Every token number is an estimate:
+        `chars//4`, tokenizer-free, and labelled as one. `files` defaults to
+        the paths the task text names that exist in the workdir.'''
+        from .partition import (
+            candidate_files,
+            plan_partition,
+            quote_payload,
+            render_plan,
+        )
+
+        targets = list(files or []) or candidate_files(task, workdir)
+        if not targets:
+            return ('plan_fanout needs the files the fan-out would touch: pass '
+                    '`files`, or name the paths in the task')
+        plan = registry.register(plan_partition(task, targets, workdir=workdir))
+        _emit({
+            'type': 'FANOUT_PLANNED',
+            'plan_id': plan.plan_id,
+            'units': [list(unit.files) for unit in plan.units],
+            'quote': quote_payload(plan.quote),
+        })
+        return render_plan(plan)
+
+    return FunctionToolset([delegate, apply_delegation, plan_fanout])
 
 
 def build_web_toolset() -> 'AbstractToolset':

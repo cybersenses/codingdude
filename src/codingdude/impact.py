@@ -231,3 +231,36 @@ def impact_graph(workdir: Path, changed: list[str]) -> dict:
         'edges': [{'path': c, 'dependents': sorted(dependents_of[c])} for c in changed],
         'orphans': [c for c in changed if not dependents_of[c]],
     }
+
+
+def candidate_coupling(workdir: Path, files: list[str]) -> list[tuple[str, str]]:
+    """Pairs of `files` where one imports the other, sorted, each pair `a < b`.
+
+    `impact_graph` skips the changed files themselves when it walks, so two
+    candidates that import each other come back as two orphans — by design,
+    the graph answers "what else breaks", not "do these two move together".
+    A fan-out partition needs exactly the second answer (R111 DE-4), and it
+    must read the same import resolution rather than a second copy of it, so
+    the edge rule lives here, once.
+    """
+    workdir = Path(workdir)
+    names = list(dict.fromkeys(files))
+    py = {name: _module_name(name) for name in names if name.endswith('.py')}
+    js = {name: _js_stems(name) for name in names if name not in py}
+    pairs: set[tuple[str, str]] = set()
+    for name in names:
+        try:
+            text = (workdir / name).read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        if name.endswith('.py'):
+            imported = _py_imports_of(text, _package_of(name))
+            for other, mod in py.items():
+                if other != name and mod in imported:
+                    pairs.add((other, name) if other < name else (name, other))
+        else:
+            targets = _js_targets_of(text)
+            for other, stems in js.items():
+                if other != name and targets & stems:
+                    pairs.add((other, name) if other < name else (name, other))
+    return sorted(pairs)
