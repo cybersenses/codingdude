@@ -3315,8 +3315,8 @@ override because an apply's command text is a description, not a command with a
 derivable pattern. `--yolo` and `unattended` keep full-off semantics;
 `assisted` auto-approves like every other gate.
 
-**The tool.** `build_delegation_toolset` returns `[delegate, apply_delegation]`;
-`delegate` records a returned write diff on the shared ledger, and
+**The tool.** `build_delegation_toolset` returns `[delegate, apply_delegation]`
+(`plan_fanout` joins it in DE-4, #481); `delegate` records a returned write diff on the shared ledger, and
 `apply_delegation(delegation_id, plan_id='')` traces `APPLY_STARTED` /
 `APPLY_COMPLETED` (verdict, reason, author, files, units) and returns
 `render_verdict(...)` - line-oriented, because the reader is a model.
@@ -3358,6 +3358,82 @@ them.
 `uv run pytest -q` 1913 passed / 1 skipped, exit 0; `ruff check src tests`
 clean; `mypy` clean (91 source files); `arch_lint` 104 findings, none in the
 files this ticket touched.
+
+## R111 #481 - partition derivation and the fan-out quote (DE-4, REQ-7 + REQ-8)
+
+**Problem.** `delegate` spawns one child per call, so the parent could fan out
+over anything at all - two files that import each other included - and it was
+never priced: nothing derived a boundary, and nothing said what staying serial
+would have cost.
+
+**Design** (tech design #8 §4.3 + §4.8, §6 "fan-out theatre").
+`src/codingdude/partition.py` is the whole derivation and the whole price:
+
+- `plan_partition(task, files, *, workdir)` -> `PartitionPlan{basis, units,
+  quote, refusals}`. Candidates are union-found into units over the pairs where
+  one imports the other (`impact.candidate_coupling`, new), so transitively
+  coupled files collapse into ONE unit. One unit is not a fan-out: verdict
+  `serial`, reason `single-unit`, refusal naming the coupling.
+- `impact.candidate_coupling(workdir, files)` is new public API in `impact.py`
+  for one reason: `impact_graph` skips the changed files themselves when it
+  walks, so two candidates that import each other come back as two orphans. The
+  import resolution is reused, not re-derived.
+- `basis='frozen-contract'` is the only legal fan-out where derivation cannot
+  reach (a non-source candidate has no import edges). Each unit carries the
+  `## Contract` section `delegation.find_contract` bound to its own symbols,
+  plus `contract_source`. No contract -> `serial` with reason `coupled`. ONE
+  contract covering more than one unit is `collision_risk='likely'` - both
+  children would be editing against the same frozen interface.
+- `FanoutQuote` is priced by `_priced`, and `take` needs BOTH halves of the
+  guard: `briefs + returns + reentry < serial_tokens`, and a collision risk
+  that is not `likely`. Coupling derives risk: `none` (disjoint, no shared
+  dependent), `possible` (a file outside the partition depends on more than one
+  unit, or the boundary is a contract rather than a derivation), `likely`.
+- The numbers are ESTIMATES and say so in every rendering (`quote.estimate`,
+  `ESTIMATE_NOTE`): `CHARS_PER_TOKEN` reused from `context.py` (the one
+  constant the budget maths already uses), `SERIAL_CONTEXT_FACTOR = 2` (a
+  serial agent reads a unit and carries it while editing),
+  `RETURN_PER_BRIEF = 1` (a child returns an envelope, not its files),
+  `REENTRY_CHARS_PER_UNIT = 400`. A quote that pretends to be a measurement is
+  the defect the claim checker exists for.
+- `PlanRegistry` is in-memory and run-scoped (the per-toolset instance): a plan
+  is a decision seconds old, and a stale plan is worse than an absent one.
+  `register` mints a `plan_id` ONLY for `verdict='take'`; `take(plan_id,
+  tasks)` refuses `unknown-plan`, `stale-plan` (a newer plan has been
+  registered since) and `task-count-mismatch`. DE-7 (`delegate_many`) is the
+  caller this seam exists for.
+
+**The tool.** `plan_fanout(task, files=None)` is read-only and spends nothing:
+it derives, registers, emits `FANOUT_PLANNED{plan_id, units, quote}` and
+returns the plan as JSON (indented, `render_plan`). `files` defaults to the
+paths the task text names that exist in the workdir (`candidate_files`). A
+`serial` verdict returns the plan with `plan_id` empty - the tool never mints
+an id it could not honour.
+
+**Impact.** `build_delegation_toolset` now returns `[delegate,
+apply_delegation, plan_fanout]`; no test pinned the count, and `delegate`'s
+schema and return are unchanged (the prompt-level migration the design
+forbids is not taken). Additive elsewhere: one new module, one new public
+function in `impact.py`, one new tool, one new event. `partition` imports
+`context.CHARS_PER_TOKEN`, `delegation.find_contract`/`verify_symbols` and
+`impact.impact_graph`/`candidate_coupling` - all existing seams.
+
+**Known limit, stated rather than papered over.** Coupling is transitive over
+the candidates only: `a -> x -> b` with `x` outside the partition reads as two
+units, because the graph yields direct importers, not paths. That is what
+`collision_risk='possible'` and `apply.detect_collision` are there to catch.
+
+**Evidence.** `tests/test_partition.py` 12 passed, exit 0 (disjoint -> `take`
+with two units; coupled -> one unit, `serial`; frozen contract with
+`contract_source`; one contract over two units -> `likely` -> `serial`; a
+long task -> not cheaper -> `serial`; the three registry refusals; `plan_fanout`
+mints no id on `serial`). Regression net `tests/test_delegation.py`,
+`test_apply.py`, `test_delegation_brief.py`, `test_delegation_budget.py`,
+`test_spend_ceiling.py`, `test_impact.py` 153 passed; with `test_context.py`
+104 passed; `ruff check src tests` clean; `mypy` clean (92 source files);
+`arch_lint` 103 findings, none introduced here (the two this ticket created -
+a duplicated `_tokens` body and a duplicated `_run` test helper - were fixed,
+not waived).
 
 ## R112 #489 - the answer room: a thinking model is given what it will spend
 
