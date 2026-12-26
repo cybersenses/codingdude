@@ -1176,6 +1176,14 @@ def _usage_delta(before: _UsageTotals, after) -> _UsageTotals:
     )
 
 
+#: R111 DE-3 (REQ-12): how many delegation hops a run may take, counted from
+#: the main agent (depth 0). One hop — a subagent that calls `delegate` is
+#: refused with a named reason. A module constant, not a config value: the
+#: one-hop rule is a control, so a config edit cannot silently make depth
+#: unbounded.
+MAX_DEPTH = 1
+
+
 def build_delegation_toolset(
     workdir: Path,
     subagent_model,
@@ -1189,6 +1197,7 @@ def build_delegation_toolset(
     config=None,
     model_resolver=None,
     spend_ledger=None,
+    depth: int = 0,
 ) -> FunctionToolset:
     """The `delegate` tool: spawn a read-only Subagent on the cheap model.
 
@@ -1282,6 +1291,20 @@ def build_delegation_toolset(
         git worktree whose diff comes back for review - it must name
         files_in_scope (or state the partition its boundary derives from), and
         acceptance is the command that proves the work.'''
+        # R111 DE-3 (REQ-12): one hop, as a control. A child that gets this
+        # toolset at depth >= MAX_DEPTH is refused by name instead of running
+        # - the rule no longer rests on nobody handing the child the tool.
+        if depth >= MAX_DEPTH:
+            _emit({'type': 'DELEGATION_REFUSED', 'reason': 'depth',
+                   'depth': depth, 'max_depth': MAX_DEPTH,
+                   'task': task[:200], 'function': function})
+            return (
+                f'Refused: delegation depth {depth} is at the one-hop limit '
+                f'(MAX_DEPTH={MAX_DEPTH}). A subagent may not delegate - do '
+                'the work with the tools you have, or return what you found '
+                'so the parent can split it.'
+            )
+
         import uuid as _uuid
 
         from pydantic_ai import Agent
@@ -1436,6 +1459,21 @@ def build_delegation_toolset(
 
         toolsets: list = [build_toolset(agent_workdir, read_only=True)]
         toolsets.extend(extra_toolsets)
+        # DE-3 (REQ-12): the child's own toolset assembly runs one hop deeper.
+        # With MAX_DEPTH = 1 nothing is appended here - the one-hop rule holds
+        # by the refusal guard at the top of `delegate`, not by the omission
+        # of the tool. Raising MAX_DEPTH makes the child's delegation toolset
+        # appear at `depth + 1`, so depth propagates instead of silently
+        # resetting to 0.
+        if depth + 1 < MAX_DEPTH:
+            toolsets.append(build_delegation_toolset(
+                workdir, subagent_model, thinking=thinking,
+                delegation_config=delegation_config,
+                emitter=emitter, db=db, session_id=session_id,
+                approvals=approvals, config=config,
+                model_resolver=model_resolver,
+                spend_ledger=spend_ledger, depth=depth + 1,
+            ))
         if write:
             from pydantic_ai.toolsets import FunctionToolset as _FTS
 

@@ -26,7 +26,7 @@ from pydantic_ai.messages import (
 )
 
 from codingdude.config import DelegationConfig
-from codingdude.tools import build_delegation_toolset
+from codingdude.tools import MAX_DEPTH, build_delegation_toolset
 
 
 def _ctx(requests: int = 0):
@@ -432,4 +432,40 @@ async def test_delegate_without_function_is_unchanged(workdir):
     assert out.startswith('done\n') and 'function: (none)' in out
     assert events[0]['function'] is None
     assert events[-1]['function'] is None
+
+
+async def test_a_child_at_max_depth_is_refused_by_name(workdir):
+    # R111 DE-3 (REQ-12): one hop as a control, not by omission. A child
+    # handed this toolset does not spawn: it is refused, with the reason in
+    # both the return and the trace.
+    events = []
+    toolset = build_delegation_toolset(
+        workdir, _stub_model('done'), emitter=events.append,
+        session_id='s1', depth=MAX_DEPTH,
+    )
+    delegate = toolset.tools['delegate']
+    out = await delegate.function(_ctx(), task='go deeper')
+    assert out.startswith('Refused:')
+    assert 'one-hop limit' in out
+    refused = [e for e in events if e['type'] == 'DELEGATION_REFUSED']
+    assert len(refused) == 1 and refused[0]['reason'] == 'depth'
+    assert refused[0]['depth'] == MAX_DEPTH
+    # nothing was spent: no child run started
+    assert not [e for e in events if e['type'] == 'DELEGATION_STARTED']
+
+
+async def test_the_plugin_context_hands_the_delegation_depth_over(workdir):
+    # Deterministic wiring check: dropping `depth=ctx.delegation_depth` from
+    # plugins.build_all would leave every child at depth 0 and make the
+    # one-hop rule the omission it was before DE-3.
+    import inspect
+
+    from codingdude import plugins
+
+    src = inspect.getsource(plugins.build_all)
+    assert 'depth=ctx.delegation_depth' in src
+    assert plugins.PluginContext(  # the field exists, default 0 (main agent)
+        workdir=workdir, config=None, db=None, session_id='s1', home=workdir,
+    ).delegation_depth == 0
+
 

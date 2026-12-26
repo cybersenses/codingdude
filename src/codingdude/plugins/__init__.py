@@ -112,6 +112,10 @@ class PluginContext:
     # R93-A: per-run delegated-spend ledger, so the run's own usage row is
     # charged the remainder (see delegation.DelegatedSpend). None = unwired.
     spend_ledger: object | None = None
+    # R111 DE-3 (REQ-12): how many delegation hops deep this assembly is.
+    # 0 for a main-agent run; `delegate` refuses at MAX_DEPTH rather than
+    # relying on the delegation toolset never being handed to a child.
+    delegation_depth: int = 0
     # #296 DE-2: the resolved main run model — the evaluator's fallback slot
     # (chain: subagent → main; the registry re-points in #299).
     main_model: Model | None = None
@@ -188,6 +192,7 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             # DE-7a (#298): function profiles staff delegate sessions
             config=ctx.config,
             spend_ledger=ctx.spend_ledger,
+            depth=ctx.delegation_depth,
         ))
 
     toolsets.append(build_web_toolset())
