@@ -2202,7 +2202,7 @@ changed) and a bounce.
 **Ticket:** #490.
 
 ## R114 — Thinking is a per-role setting; `off` reserves nothing
-**Status:** in_progress
+**Status:** done
 
 ## Problem
 
@@ -2235,3 +2235,24 @@ at once.
 Design record: `code-design.md` (R114).
 
 **Ticket:** #493.
+
+## R115 — Windows process-tree kill in run_captured is not deterministic
+**Status:** open
+
+## Problem
+
+`tests/test_run_captured.py` fails 2 of 8 on this machine, at both the merge base `19e79d3` and the merged `27599da` (measured: `uv run pytest -q tests/test_run_captured.py` → 2 failed, 6 passed):
+
+- `test_run_captured_cancellation_kills_child` — `assert not any(_alive(p) for p in pids)` fails; the child is still alive after cancellation.
+- `test_run_captured_timeout_kills_grandchild_tree`
+
+The same file passed in the full-suite run minutes earlier (1949 passed, 1 skipped), so it is load/timing dependent, not a straight regression. It is pre-existing: the module under test is `run_captured` in `src/codingdude/tools.py`, and neither it nor the test has changed since R51/#213.
+
+## Consequence
+
+`uv run pytest -q` cannot be used as a green gate on a busy machine: the suite reports 1–2 failures unrelated to the change under test. A failure at the merge of R114 cost a full-suite re-run plus a worktree bisect to clear.
+
+## Why it stays open
+
+Out of scope for R114 (nothing in that diff touches run_captured), and the repair is a process-kill problem on Windows: the kill needs to cover the whole tree and be observable — the test asserts immediately after cancellation, so a kill that is asynchronous or partial shows as "alive". Needs diagnosis, not a guess.
+
