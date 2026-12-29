@@ -3788,3 +3788,25 @@ The probe changed one decision of #484. `delegate_many` takes one `acceptance`
 for the whole plan, and it was re-run after every unit. That cannot be right for
 a command about the plan as a whole, so it now briefs the children and only the
 gate judges an application. It still is the gate when the project declares none.
+
+## R111 - a stuck answer costs a child one answer
+
+**What it does.** `child_run.run_child` runs a delegated agent and the reviewer
+of a fan-out. An answer past `ANSWER_DEADLINE_S`, or a thinking model that spent
+its allowance and said nothing (`errors.output_token_limit_from`, the main run's
+own test), is continued once from the unanswered request with thinking off.
+`child_guards` gives a child the main run's context guard, which it lacked, and
+the advertised completion cap.
+
+**Decisions worth stating.**
+
+- *The deadline sits outside the client.* A child is not streamed, so its 300 s
+  timeout covered a whole answer, and the OpenAI client resends a timeout twice
+  without saying so. A test over a real socket holds this: two requests reach the
+  server, not six, and both connections are closed.
+- *The deadline is the old timeout's number.* A model that needs longer than
+  300 s for one answer never got one here before either.
+- *`Engine._run_agent` is left alone.* It recovers from the persisted session,
+  which a child does not have. The test for a runaway is shared, the loop is not.
+- *No `max_tokens` is invented.* A child sends the configured one or the
+  advertised one; for a model with neither the provider decides, as before.

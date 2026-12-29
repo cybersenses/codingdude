@@ -11,6 +11,13 @@
   token estimate is corrected from the prompt size the provider reports, and
   magnitude's overflow wording is parsed for both of its numbers.
 
+- **A stuck subagent no longer holds up its group (R111)**: a subagent answer
+  that takes over 300 s, or thinks until its allowance is gone, is stopped, and
+  the subagent continues once from the same point with thinking off. A second one
+  ends that subagent alone. Before, the OpenAI client resent the timed-out
+  request twice by itself, so one runaway could hold its place for 900 s. The
+  reviewer of a fan-out recovers the same way.
+
 ### Added
 
 - **`tools/fanout_probe.py` measures a fan-out against doing the ticket serially

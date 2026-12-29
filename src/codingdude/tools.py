@@ -1527,6 +1527,7 @@ def build_delegation_toolset(
         from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.settings import ModelSettings
 
+        from .child_run import child_guards, may_think, run_child
         from .delegation import (
             CodingBrief,
             brief_prompt,
@@ -1671,9 +1672,13 @@ def build_delegation_toolset(
             # R91 #338: one-shot cache profile — every delegation re-sends the
             # same long brief/instructions with a different task, so only the
             # prefix is worth caching.
-            delegation_caps = cache_capabilities(
-                getattr(config, 'models', None), ONE_SHOT
-            )
+            models = getattr(config, 'models', None)
+            thinks = may_think(session_model, session_thinking)
+            run_input += '\n\n' + result_block_instruction()
+            delegation_caps = cache_capabilities(models, ONE_SHOT)
+            delegation_caps += await child_guards(
+                models, session_model, toolsets, instructions + run_input,
+                thinking=thinks)
             # R94-A (#345): the span names the function that ran it, so a slow or
             # expensive delegation is identified rather than guessed at. One helper
             # feeds both the Agent name and the DELEGATION_COMPLETED event, so the
@@ -1702,10 +1707,14 @@ def build_delegation_toolset(
             aborted = False
             abort_reason: str | None = None
             try:
-                result = await sub_agent.run(
-                    run_input + '\n\n' + result_block_instruction(),
-                    usage=usage,
-                    usage_limits=limits,
+                result = await run_child(
+                    sub_agent, run_input, usage=usage, usage_limits=limits,
+                    thinking=thinks,
+                    on_retry=lambda exc: _emit({
+                        'type': 'DELEGATION_RETRY',
+                        'delegation_id': delegation_id,
+                        'reason': f'{type(exc).__name__}: {exc}',
+                        'thinking': 'off' if thinks else 'unchanged'}),
                 )
             except UsageLimitExceeded as exc:
                 # The spend of an aborted delegation is still real: fall

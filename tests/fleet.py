@@ -109,7 +109,7 @@ class Fleet:
     """The production toolset over `repo`, with what it emitted and spent."""
 
     def __init__(self, workdir: Path, policy=None, limits=None, grader=None,
-                 db=None, session: str = '', **cfg):
+                 db=None, session: str = '', model=None, thinking=None, **cfg):
         self.workdir = workdir
         self.session = session
         self.events: list[dict] = []
@@ -117,7 +117,8 @@ class Fleet:
         self.ctx = SimpleNamespace(
             usage=RunUsage(), usage_limits=limits or UsageLimits(request_limit=None))
         self.tools = build_delegation_toolset(
-            workdir, child_model(), approvals=policy or ApprovalPolicy(yolo=True),
+            workdir, model or child_model(), thinking=thinking,
+            approvals=policy or ApprovalPolicy(yolo=True),
             emitter=self.events.append, spend_ledger=self.spend, grader=grader,
             db=db, session_id=session,
             delegation_config=DelegationConfig(**cfg),

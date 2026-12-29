@@ -2187,8 +2187,8 @@ uv run python tools/fanout_probe.py --repo COPY --files src/codingdude/ast_tools
 
 - The quote prices the generalist's window, not the children's spend or the time,
   so it says `take` for work that is faster done serially.
-- A child has no cap on one answer's length and no deadline of its own, so one
-  runaway generation holds up the whole fan-out.
+- One answer of a child has a deadline (300 s, then one more try with thinking
+  off), its whole run has none: only `max_requests` bounds many slow answers.
 - The gate has no baseline: on a tree that is already red it blames the first
   change.
 - Children start from `HEAD`. They do not see uncommitted work, including what an

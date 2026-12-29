@@ -173,7 +173,8 @@ _SEAMS = [
     ('run_pipeline.py', 'auditor', 'run'),      # claims audit
     ('run_pipeline.py', 'retry_agent', 'run'),  # claims retry
     ('vision.py', 'agent', 'run'),
-    ('tools.py', 'sub_agent', 'run'),           # delegation: a slice, not the run ceiling
+    ('child_run.py', 'agent', 'run'),           # delegation (a slice, not the run
+    # ceiling) and the fan-out reviewer; `run_child` takes no default for it
 ]
 
 

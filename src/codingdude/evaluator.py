@@ -372,10 +372,9 @@ class WorkEvaluator:
         from pydantic_ai.toolsets import FunctionToolset
         from pydantic_ai.usage import RunUsage
 
+        from .child_run import child_guards, may_think, run_child
         from .limits import spend_limits
-        from .run_pipeline import context_capabilities, one_shot_context_manager
         from .tool_errors import error_feedback_toolset
-        from .tooloverhead import tool_schema_tokens
 
         record: dict = {}
 
@@ -391,24 +390,22 @@ class WorkEvaluator:
             build_toolset(self.workdir, read_only=True),
             FunctionToolset([submit_verdict]),
         ])]
-        context = one_shot_context_manager(self.models, self.model)
-        overhead = await tool_schema_tokens(toolsets, self.model, context)
-        context.reserve(
-            context.estimate_tokens(instructions + prompt) + overhead.tokens)
+        thinks = may_think(self.model, self.thinking)
         agent = Agent(
             name='evaluator.consolidation',
             model=self.model,
             instructions=instructions,
             toolsets=toolsets,
             model_settings=settings,
-            capabilities=self._cache_capabilities + context_capabilities(
-                context, per_request=True, models=None),
+            capabilities=self._cache_capabilities + await child_guards(
+                self.models, self.model, toolsets, instructions + prompt,
+                thinking=thinks),
         )
         # Its own accumulator, billed however the run ends.
         usage = RunUsage()
         try:
-            await agent.run(
-                prompt, usage=usage,
+            await run_child(
+                agent, prompt, usage=usage, thinking=thinks,
                 usage_limits=spend_limits(self.models, self.max_requests))
         except UsageLimitExceeded as exc:
             record.setdefault('summary', f'the grader ran out of budget: {exc}')
