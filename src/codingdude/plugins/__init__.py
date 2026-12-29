@@ -49,6 +49,7 @@ from codingdude.approvals import ApprovalPolicy
 from codingdude.archlint import ArchLint, build_archlint_toolset
 from codingdude.artifacts import ArtifactStore, build_artifacts_toolset
 from codingdude.ast_tools import build_ast_toolset
+from codingdude.check_code import build_check_toolset
 from codingdude.config import Config, ThinkingSetting
 from codingdude.db import Database
 from codingdude.deadcode import build_deadcode_toolset
@@ -262,6 +263,7 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     toolsets.append(build_knip_toolset(ctx.workdir))
     toolsets.append(build_ci_toolset(ctx.workdir))
     toolsets.append(build_audit_toolset(ctx.workdir))
+    toolsets.append(build_check_toolset(ctx.workdir))
     # M11: these were implemented but never attached. rename_symbol is a
     # scripted file edit (same capability class as the edit tools);
     # worktree_merge is gated inside the toolset like other main-tree
