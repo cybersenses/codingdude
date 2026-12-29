@@ -3897,3 +3897,21 @@ that got no answer, with thinking off if it was on.
   off is charged by what had arrived.
 - *Only an exact repeat counts.* A model circling in new words is still left to
   the answer deadline and the token allowance.
+
+## R111 - does it still load, answered without a model
+
+`load_check.py` reads every Python file git knows and lists what cannot load: a
+file that does not parse, and an import of a module or name the project does not
+have. It never imports anything, because importing runs the code. The price is
+that it misses what only fails while running, such as `tools.gone`.
+
+Callers compare before and after, so a project that was already broken, or code
+this misreads, is never blamed on a run. `Engine._repair_load` hands new problems
+back to the agent before the run counts as done: twice at most, and only once
+when the first answer changed nothing. A repair that dies leaves the answer
+standing and names what is broken (`RUN_FINISHED.load_problems`). `consolidate`
+does the same comparison over a fan-out. There it marks the whole change not
+accepted instead of taking one return back out: the broken file is usually one
+that no specialist was given, so the generalist has to repair it.
+
+Not covered: other languages, projects without git, and trees over 5,000 files.

@@ -37,6 +37,7 @@ from .config import Config, ThinkingSetting, parse_thinking
 from .context import ContextManager, _is_loopback
 from .db import Database
 from .failover_fit import FitsOwnWindow
+from .load_check import import_problems, listed, new_problems
 from .operator_files import OperatorHalt
 from .run_pipeline import (
     HistoryManager,
@@ -75,6 +76,9 @@ _OVERFLOW_BIAS_MAX = 4.0
 # repo, commitless HEAD). Stable across calls so before/after equality
 # means "no tracked-file change" (#310).
 _DIFF_UNAVAILABLE = 'unavailable'
+
+#: How often an agent is asked to repair what its run left unable to load.
+_LOAD_REPAIRS = 2
 
 
 def _failover_on(exc: Exception,
@@ -219,6 +223,8 @@ class RunOutcome:
     #: Did the run change files in the workdir? None when nobody can say: no
     #: git, or a long run, whose work is on its own branch.
     files_changed: bool | None = None
+    #: What the run left unable to load, after the agent was asked to repair it.
+    load_problems: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -721,6 +727,53 @@ class Engine:
             self._services.check_budget(session_id)
         return result, usages
 
+    async def _repair_load(
+        self, session_id: str, prepared: PreparedRun, agent_spec: AgentSpec,
+        result, workdir: Path, before: frozenset[str] | None, emit,
+    ) -> tuple[object, list, list[str]]:
+        """Hand back what the run left unable to load, before it counts as done.
+
+        Returns (result, usages of the extra requests, what is still broken).
+        It ends early when a round repaired nothing: asking a third time for
+        what two answers did not give only costs time.
+        """
+        usages: list = []
+        found: list[str] = []
+        for round_ in range(_LOAD_REPAIRS + 1):
+            previous = found
+            found = new_problems(
+                before, await asyncio.to_thread(import_problems, workdir))
+            if found or previous:
+                emit({'type': 'LOAD_CHECK', 'ok': not found, 'problems': found})
+            if not found or found == previous or round_ == _LOAD_REPAIRS:
+                break
+            agent = self._prompts.agent(
+                prepared.resolved, agent_spec.instructions, agent_spec.toolsets,
+                agent_spec.settings, retries=1,
+                capabilities=agent_spec.capabilities, name='load-repair',
+            )
+            ask = (
+                'This is an automatic check, not the user. After your changes '
+                f'these files no longer load:\n{listed(found)}\n'
+                'Repair this now: keep what the user asked for, and update what '
+                'still relies on the old name or file. Then give your final '
+                'summary of the whole task again, this repair included.')
+            try:
+                result = await agent.run(
+                    ask, message_history=result.all_messages(),
+                    usage_limits=self._services.ceiling_limits(),
+                )
+            except Exception as exc:  # noqa: BLE001 - the work itself is done
+                # A dead model or the stop file ends the repair, not the run:
+                # its answer stands, and what is broken is said next to it.
+                emit({'type': 'LOAD_CHECK', 'ok': False, 'problems': found,
+                      'repair_failed': f'{type(exc).__name__}: {exc}'})
+                break
+            usages.append(result.usage)
+            self._history.persist(session_id, result.all_messages())
+            self._services.check_budget(session_id)
+        return result, usages, found
+
     async def run(
         self,
         *,
@@ -816,6 +869,7 @@ class Engine:
         # revert. Off-loop is the win that matters here; overlap is not.
         diff_before = await asyncio.to_thread(self._diff_fingerprint, workdir)
         tree_before = await asyncio.to_thread(tree_state, workdir)
+        load_before = await asyncio.to_thread(import_problems, workdir)
         run_touched: list[str] = []
 
         # #297 DE-3: the long-run lane — one container-tier sandbox when
@@ -943,7 +997,7 @@ class Engine:
             approvals=approvals, fix_loop=fix_loop, test_command=test_command,
             max_test_iterations=max_test_iterations, emit=emit, traced=traced,
             started=started, lane=lane, diff_before=diff_before,
-            tree_before=tree_before,
+            tree_before=tree_before, load_before=load_before,
             run_touched=run_touched, spend_ledger=spend_ledger,
         )
 
@@ -1451,6 +1505,7 @@ class Engine:
         lane=None,
         diff_before: str,
         tree_before: str | None = None,
+        load_before: frozenset[str] | None = None,
         run_touched: list | None = None,
         spend_ledger=None,
     ) -> RunOutcome:
@@ -1480,6 +1535,14 @@ class Engine:
             # #81: the loop returns every request's usage (main + retries);
             # bill the whole sequence exactly once below.
             usages = retry_usages
+
+        # A long run's work is on its own branch, so this tree is not it.
+        load_problems: list[str] = []
+        if lane is None:
+            result, repair_usages, load_problems = await self._repair_load(
+                session_id, prepared, agent_spec, result, workdir, load_before,
+                traced)
+            usages = [*usages, *repair_usages]
 
         from .telemetry import sum_usages
 
@@ -1520,6 +1583,7 @@ class Engine:
             model_name=prepared.model_name,
             lane_note=lane.summary_note() if lane is not None else None,
             files_changed=files_changed,
+            load_problems=tuple(load_problems),
         )
 
     async def _post_run_tail(self, session_id: str, result, workdir, approvals,

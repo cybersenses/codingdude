@@ -41,7 +41,7 @@ function CiteLink({ href, children }) {
 
 // R59 P0: moved verbatim out of App.jsx. Becomes the `chat` panel in P1; the
 // prompt row is a separate panel (Prompt.jsx).
-export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing }) {
+export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing, loadProblems = [] }) {
   // R67 #254: stick-to-bottom autoscroll. The old bottomRef.scrollIntoView()
   // fired on EVERY messages change - i.e. on every streaming delta - and
   // yanked the scroller to the bottom no matter where the user had scrolled
@@ -113,6 +113,14 @@ export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggest
         ))}
         {changedNothing && !streaming && (
           <div className="text-xs text-ink-muted">This run changed no files.</div>
+        )}
+        {loadProblems.length > 0 && !streaming && (
+          <div role="alert" className="rounded border border-danger/60 px-2 py-1 text-xs text-danger">
+            This work is not finished: after it, these files no longer load.
+            <ul className="mt-1 list-disc pl-4 font-mono">
+              {loadProblems.map((problem) => <li key={problem} className="break-words">{problem}</li>)}
+            </ul>
+          </div>
         )}
         {streaming && (
           <button

@@ -22,7 +22,7 @@ import { resolveModelSend } from './modelpick'
 import { clearPendingPrompts } from './askUser'
 import { pendingArtifacts, emittedArtifacts } from './artifacts'
 import { parseRevealArgs } from './citations'
-import { changedNoFiles } from './runs'
+import { changedNoFiles, loadProblems } from './runs'
 
 // Chrome (fixed surfaces) and panels (dockable in P1). App keeps only the
 // session/SSE state machine and the layout; every visible surface lives in
@@ -71,6 +71,8 @@ export default function App() {
   const [status, setStatus] = useState('idle')
   // The session whose last run changed no files, by git's account and not the model's.
   const [unchangedSession, setUnchangedSession] = useState(null)
+  // What the last run left unable to load: { session, problems }.
+  const [broken, setBroken] = useState(null)
   const [srv, setSrv] = useState(null)
   const [theme, setTheme] = useState(() =>
     localStorage.getItem('cd-theme') === 'light' ? 'light' : 'dark'
@@ -541,6 +543,7 @@ export default function App() {
               )
               if (ev.type === 'RUN_ERROR') setError(ev.message || 'run error')
               setUnchangedSession(changedNoFiles(ev) ? activeSession : null)
+              setBroken({ session: activeSession, problems: loadProblems(ev) })
               es.close()
               attachedRunRef.current = null
               setStreaming(false)
@@ -707,6 +710,7 @@ export default function App() {
     onEditRevert,
     runId: runRef.current,
     changedNothing: unchangedSession !== null && unchangedSession === activeSession,
+    loadProblems: broken?.session === activeSession ? broken.problems : [],
   }
   const footerProps = {
     activeSession,

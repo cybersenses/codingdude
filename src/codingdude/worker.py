@@ -174,6 +174,9 @@ async def _finish_run(engine, args, on_event, outcome=None, exc=None) -> int:
         changed = getattr(outcome, 'files_changed', None)
         if changed is not None:
             terminal['files_changed'] = changed
+        broken = getattr(outcome, 'load_problems', ())
+        if broken:
+            terminal['load_problems'] = list(broken)
         end_status, end_code = 'completed', 0
     # R31: durable run end-state — a bounce after this point still leaves a
     # terminal status in the DB, not a phantom 'running' row.

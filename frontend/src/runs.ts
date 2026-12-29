@@ -51,3 +51,10 @@ export function pickRunId(
 export function changedNoFiles(ev: TraceEvent): boolean {
   return ev.type === 'RUN_FINISHED' && ev.files_changed === false
 }
+
+/** What a finished run left unable to load, after the agent tried to repair it. */
+export function loadProblems(ev: TraceEvent): string[] {
+  return ev.type === 'RUN_FINISHED' && Array.isArray(ev.load_problems)
+    ? ev.load_problems.map(String)
+    : []
+}

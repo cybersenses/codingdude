@@ -405,3 +405,35 @@ def test_evaluate_keeps_its_ticket_contract():
 
     assert list(inspect.signature(WorkEvaluator.evaluate).parameters) == [
         'self', 'ticket_id', 'attempt_id', 'trigger', 'step_index']
+
+
+# --- it still loads (R111) --------------------------------------------------
+
+
+async def test_a_fan_out_that_breaks_a_file_nobody_was_given_is_not_accepted(repo):
+    """Ticket 374: every unit did its own edit, and a fifth file stopped loading."""
+    for name, text in {'pkg/__init__.py': '', 'pkg/user.py': 'from src.alpha import ALPHA\n',
+                       'src/__init__.py': ''}.items():
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text(text, encoding='utf-8', newline='\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'a user of alpha')
+
+    class Approves:
+        async def evaluate_consolidation(self, summary):
+            from dataclasses import replace
+
+            self.read = summary.render_markdown(graded=False)
+            return replace(summary, grade={
+                'verdict': 'PASS', 'summary': 'looks right', 'findings': []})
+
+    grader = Approves()
+    fleet = Fleet(repo, grader=grader)
+    rename = f'DO rename\nRUN: {PY} -c "open(\'src/alpha.py\',\'w\').write(\'BETA = 2\')"'
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [rename, set_to('beta', 2)])
+    assert '2 of 2 changes landed' in summary
+    broken = 'pkg/user.py: imports `ALPHA` from `src.alpha`'
+    assert 'NOT ACCEPTED' in summary and broken in summary
+    assert 'The grader said PASS: looks right' in summary
+    assert broken in grader.read

@@ -22,6 +22,7 @@ purpose - they are in the tree, and N diffs in the generalist's window is the
 cost fan-out was meant to avoid (PRD Q1).
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ from .apply import (
     touched_units,
 )
 from .delegation_result import DelegationResult, collapse, patch_files
+from .load_check import import_problems, listed, new_problems
 from .partition import ESTIMATE_NOTE, PartitionPlan
 
 #: What to do about a collision. Merging is not among the options (ADR #201).
@@ -77,6 +79,9 @@ class ConsolidationSummary:
     verdicts: Mapping[str, ApplyVerdict]
     #: The independent grader's record (DE-8); None until something graded it.
     grade: dict | None = None
+    #: What no longer loads now that everything has landed. Usually a file no
+    #: specialist was given, so no single change is taken back out for it.
+    load_problems: tuple[str, ...] = ()
 
     @property
     def assembled_diff(self) -> str:
@@ -84,8 +89,10 @@ class ConsolidationSummary:
 
     @property
     def accepted(self) -> bool:
-        """Something landed, and something that did not build it said PASS."""
-        return bool(self.landed) and (self.grade or {}).get('verdict') == 'PASS'
+        """Something landed, it loads, and something that did not build it said
+        PASS."""
+        return (bool(self.landed) and not self.load_problems
+                and (self.grade or {}).get('verdict') == 'PASS')
 
     @property
     def landed(self) -> list[Return]:
@@ -120,6 +127,8 @@ class ConsolidationSummary:
             lines += [f'  - claim {render_claim(row)}' for row in verdict.claims]
             lines += [f'  - not done, it says: {gap}'
                       for gap in r.result.could_not_do]
+        if self.load_problems:
+            lines += ['', '## No longer loads', listed(list(self.load_problems))]
         if missing:
             lines += ['', '## Not landed']
             lines += [self._missing(r) for r in missing]
@@ -129,6 +138,12 @@ class ConsolidationSummary:
     def _grade(self) -> list[str]:
         if not self.landed:
             return ['NOT ACCEPTED: nothing landed.']
+        if self.load_problems:
+            graded = [f'The grader said {self.grade["verdict"]}: '
+                      f'{self.grade["summary"]}'] if self.grade else []
+            return ['NOT ACCEPTED: after these changes some files no longer load. '
+                    'Repair them yourself now: see "No longer loads".',
+                    *graded, *self._findings()]
         if self.grade is None:
             return ['NOT ACCEPTED: not graded, no grader is configured. Have the '
                     'change reviewed before relying on it.']
@@ -142,7 +157,11 @@ class ConsolidationSummary:
         lines = [f'NOT ACCEPTED (grading-refused): {said}',
                  'The change is still in the tree. Fix what is named here, or '
                  'revert it; do not report it as done.']
-        for finding in self.grade['findings']:
+        return lines + self._findings()
+
+    def _findings(self) -> list[str]:
+        lines = []
+        for finding in (self.grade or {}).get('findings', []):
             where = ':'.join(
                 str(finding[key]) for key in ('file', 'symbol') if finding.get(key))
             note = next((finding[key] for key in _NOTE_KEYS if finding.get(key)), '')
@@ -213,6 +232,7 @@ async def consolidate(
     been taken back out when it answers, so the next starts from the last green
     tree. `refused` hears of the collisions, which never reach `land`.
     """
+    before = await asyncio.to_thread(import_problems, workdir)
     came_back = [r for r in returns if r.result.status == 'returned']
     verdicts = _collisions(came_back, workdir)
     for verdict in verdicts.values():
@@ -220,4 +240,6 @@ async def consolidate(
     for r in came_back:
         if r.id not in verdicts:
             verdicts[r.id] = await land(r.id)
-    return ConsolidationSummary(plan, gate, tuple(returns), verdicts)
+    after = await asyncio.to_thread(import_problems, workdir)
+    return ConsolidationSummary(plan, gate, tuple(returns), verdicts,
+                                load_problems=tuple(new_problems(before, after)))

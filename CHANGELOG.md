@@ -19,6 +19,12 @@
 
 ### Fixed
 
+- **A change that leaves other files unable to load is repaired first (R111)**:
+  after every run the project's Python is read, without running it and without a
+  model. An import of something that is gone goes back to the agent, twice at
+  most; what is still broken is shown under the answer. A group of subagents is
+  not accepted while anything it touched off no longer loads. Ticket 374's four
+  correct edits broke a fifth file, and two of four models called it done.
 - **The main agent checks its work with the project's quick check**: it is told
   to run `[fleet].gate`, or the tests that cover what it changed, and to leave
   the whole suite for when a user asks or a push needs it. One measured run had
