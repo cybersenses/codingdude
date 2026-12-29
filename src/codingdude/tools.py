@@ -664,22 +664,28 @@ def build_toolset(
 
         Gate diff-scope: only findings on lines this edit touched block the
         write. Pre-existing findings elsewhere come back as a warning string
-        for the tool result — retrying cannot fix them.
+        for the tool result — retrying cannot fix them. So does a syntax error
+        the edit brings in: a change of several edits may pass through one.
         """
         import tempfile
+
+        from .syntax_check import broken_syntax
+
+        syntax = broken_syntax(path, before, content)
 
         with tempfile.TemporaryDirectory() as td:
             findings = scan_source(path, content, suffix, Path(td))
         if not findings:
-            return ''
+            return syntax
         blocking, preexisting = partition_findings(
             findings, changed_line_numbers(before, content)
         )
         if blocking:
             raise ModelRetry(format_findings(path, blocking))
         if not preexisting:
-            return ''
-        lines = [f'security gate: pre-existing findings in {path} '
+            return syntax
+        lines = [syntax] if syntax else []
+        lines += [f'security gate: pre-existing findings in {path} '
                  '(not introduced by this edit, not blocking):']
         lines.extend(
             f'  - :{f["line"]} [{f["severity"]}] {f["id"]}: {f["message"]}'

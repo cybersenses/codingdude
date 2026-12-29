@@ -27,7 +27,7 @@ from codingdude.tools import run_captured, skip_dir
 # The patterns are matched as plain names or globs in the folder; pyproject.toml
 # is checked for a [tool.X] section instead of a config file.
 CHECKERS: list[tuple[str, list[str], list[str], str]] = [
-    ('ruff', ['ruff', 'check'], ['ruff.toml', '.ruff.toml'], 'ruff'),
+    ('ruff', ['ruff', 'check', '--output-format', 'concise'], ['ruff.toml', '.ruff.toml'], 'ruff'),
     ('mypy', ['mypy'], ['mypy.ini'], 'mypy'),
     ('pyright', ['pyright'], ['pyrightconfig.json'], 'pyright'),
     ('eslint', ['eslint', '.'], ['eslint.config.*', '.eslintrc*'], ''),
