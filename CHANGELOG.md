@@ -4,6 +4,10 @@
 
 ### Added
 
+- **An archived memory says how much its digest kept**: every entry carries a
+  `lossy` flag and a `compaction_ratio`, and `recall` marks the digests that were
+  cut. The original is still kept in full.
+
 - **What became of each delegation is recorded (#486, R111)**: profile, model,
   cost and whether the change survived validation, with every refusal named from a
   closed list of eight reasons. A profile refused three times in a row is called
