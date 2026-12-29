@@ -45,6 +45,28 @@ export function callgraphMermaid(graph: CallGraph | null): string {
   return lines.join('\n')
 }
 
+/** Above this many files the map is one long unreadable row of boxes. */
+export const MAX_FILE_NODES = 40
+
+/** The architecture map as drawn: every file, or for a big project every folder
+ * with how many files it holds, so the shape stays readable. */
+export function archView(graph: CallGraph): CallGraph {
+  if (graph.nodes.length <= MAX_FILE_NODES) return graph
+  const folder = (id: string) => id.split('/').slice(0, -1).join('/') || '(top level)'
+  const files = new Map<string, number>()
+  for (const n of graph.nodes) files.set(folder(n.id), (files.get(folder(n.id)) ?? 0) + 1)
+  const edges = new Map<string, [string, string]>()
+  for (const [a, b] of graph.edges) {
+    if (folder(a) !== folder(b)) edges.set(`${folder(a)}|${folder(b)}`, [folder(a), folder(b)])
+  }
+  return {
+    nodes: [...files].map(([id, count]) => ({
+      id, line: 0, name: `${id} (${count} ${count === 1 ? 'file' : 'files'})`, orphan: false,
+    })),
+    edges: [...edges.values()],
+  }
+}
+
 export type GraphView =
   | { kind: 'graph' }
   | { kind: 'loading' }

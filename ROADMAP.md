@@ -1693,6 +1693,25 @@ the live diff could not be photographed for the verdict above. The handler
 (`src/codingdude/server.py:1024`) runs `git diff HEAD` under a 30s cap and then
 `summarize()` plus `impact_graph()` with none.
 
+**Second look (2026-12-29)**, in a separate copy of the app with a copy of the
+real data: the walk opened all 21 panels with no page error and no 5xx, and the
+chat, editor, call graph, control flow, cost, waterfall, trace, diff and planning
+panels were each looked at. None of the findings above is back, and the live diff
+now loads. Four new defects, all fixed:
+
+- Chat: a wide code block ran out of its bubble and off the window. It scrolls
+  inside the bubble now.
+- Architecture map: it said "No source files yet" while it was still loading.
+- Architecture map: it listed `.venv` and `node_modules` before leaving them out
+  (22 s here with the structure list, now about 6 s), and stopped at 200 files,
+  which dot folders used up before the project's own code.
+- Architecture map: with that many files every box was a few pixels wide. Above
+  40 files it shows folders with their file counts, at a readable size.
+
+The two flaws R97 found in the approval card are fixed in the same change: Revert
+is visible at rest, "Approve all matching" has a clear border, and a long command
+wraps.
+
 ## R99 — Trace viewer: verify the documented collector instead of asserting it
 **Status:** done
 

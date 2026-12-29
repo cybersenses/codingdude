@@ -54,3 +54,24 @@ def test_unparseable_python_yields_no_symbols_not_crash(tmp_path):
     _write(tmp_path, 'bad.py', 'def broken(:\n')
     files = project_structure(tmp_path)['files']
     assert files[0]['symbols'] == []
+
+
+def test_the_overviews_reach_the_projects_own_code_and_skip_the_rest(tmp_path, monkeypatch):
+    import os
+
+    from codingdude.callgraph import build_module_graph
+    from codingdude.repo_map import source_files
+
+    for name in ('.worktrees/copy/a.py', '.venv/lib/b.py', 'node_modules/c.js', 'dist/d.js',
+                 'src/app.py', 'web/ui.ts'):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text('x = 1\n')
+    walked = []
+    walk = os.walk
+    monkeypatch.setattr(os, 'walk', lambda root: (
+        walked.append(entry[0]) or entry for entry in walk(root)))
+    assert [f.name for f in source_files(tmp_path, 9)] == ['app.py', 'ui.ts']
+    assert len(walked) == 3, 'nothing skipped is descended into'
+    assert len(source_files(tmp_path, 1)) == 1
+    assert [f['path'] for f in project_structure(tmp_path)['files']] == ['src/app.py', 'web/ui.ts']
+    assert len(build_module_graph(tmp_path)['nodes']) == 2

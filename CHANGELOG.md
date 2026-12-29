@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- **The architecture map shows your own code (#257)**: folders above 40 files,
+  readable, and in a quarter of the time. It says "Loading…" instead of "No
+  source files yet" while it works.
+- **Chat and approval cards (#256, #257)**: wide code scrolls inside its message,
+  "Revert" and "Approve all matching" are easy to see, and long commands wrap.
 - **Archived memories get a summary written by a model (#338)**: what a chain of
   thought concluded, whether a tool call worked and what came out. Only a model
   on this computer writes them, right after a run while it is still loaded, and

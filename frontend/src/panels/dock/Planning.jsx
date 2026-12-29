@@ -263,7 +263,7 @@ export function Planning({ workdir }) {
             <div role="alert" className="rounded border border-warning/50 px-2 py-1 text-xs text-ink">
               <div>Ticket #{t.id} is still open, because the evaluator did not pass it.</div>
               <div className="my-1 break-words text-ink-muted">{closing.why}</div>
-              <button className="mr-2 rounded border border-neutral-700 px-2 py-0.5" onClick={() => setClosing(null)}>
+              <button className="mr-2 rounded border border-ink-muted px-2 py-0.5" onClick={() => setClosing(null)}>
                 Keep open
               </button>
               <button className="rounded border border-warning/60 px-2 py-0.5 text-warning" onClick={() => setTicket(t.id, 'done', true)}>

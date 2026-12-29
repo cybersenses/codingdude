@@ -92,7 +92,7 @@ export function EditBlock({ edit, sessionId, onRevert }) {
         <span className="font-mono text-[10px] text-accent">{edit.path}</span>
         {state === 'applied' ? (
           <button
-            className="rounded bg-danger px-2 py-0.5 text-[10px] text-danger-fg"
+            className="rounded border border-danger/50 px-2 py-0.5 text-[10px] text-danger hover:bg-danger/10"
             onClick={() => {
               call(`/sessions/${sessionId}/file`, {
                 method: 'PUT',
@@ -331,23 +331,26 @@ export function EmittedArtifactCard({ items, onResponded }) {
   )
 }
 
-export function ApprovalCard({ command, onDecide }) {  return (
+export function ApprovalCard({ command, onDecide }) {
+  // A decision about one ticket has no matching ones to approve with it.
+  const single = command.startsWith('CLOSE TICKET ')
+  return (
     <div className="my-2 overflow-hidden rounded-lg border border-warning/50 bg-surface">
       <div className="flex items-center gap-2 border-b border-line bg-warning/10 px-3 py-2">
         <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warning"></span>
         <span className="text-xs font-semibold text-warning">Approval needed</span>
         <span className="ml-auto text-[11px] text-ink-muted">nothing runs until you decide</span>
       </div>
-      <pre className="overflow-x-auto border-b border-line bg-canvas px-3 py-2 font-mono text-xs text-ink">{command}</pre>
+      <pre className="overflow-x-auto whitespace-pre-wrap break-words border-b border-line bg-canvas px-3 py-2 font-mono text-xs text-ink">{command}</pre>
       <div className="flex items-center gap-2 px-3 py-2">
         <button
           className="rounded bg-brand px-3 py-1.5 text-xs font-medium text-brand-fg hover:bg-brand-hover"
           onClick={() => onDecide('approve')}
         >Approve once</button>
-        <button
-          className="rounded border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink"
+        {!single && <button
+          className="rounded border border-ink-muted px-3 py-1.5 text-xs text-ink hover:bg-ink/10"
           onClick={() => onDecide('pattern')}
-        >Approve all matching</button>
+        >Approve all matching</button>}
         <button
           className="ml-auto rounded border border-danger/50 px-3 py-1.5 text-xs text-danger hover:bg-danger/10"
           onClick={() => onDecide('deny')}

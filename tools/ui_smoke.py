@@ -106,7 +106,7 @@ DOCK_PANELS = {
     "cost": "Cost",
     "memory": "Memory",
     "mcp": "MCP",
-    "config": "Config",
+    "config": "Settings",
     "standards": "Standards",
     "processes": "Processes",
     # R103 #377: the architecture map. Homonym warning for the gate: the *Graph*

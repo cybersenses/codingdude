@@ -132,6 +132,27 @@ def js_symbols_source(source: bytes, suffix: str) -> list[Symbol]:
     return symbols
 
 
+def source_files(root: Path, max_files: int) -> list[Path]:
+    """The project's source for an overview, at most `max_files` of them.
+
+    Directories are pruned before descending: listing everything first took 14 s
+    here, nearly all of it inside `.venv` and `node_modules`. Dot directories are
+    no source either: worktrees and skills in them used up the whole allowance
+    before the project's own code was reached. Nor is build output.
+    """
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if not skip_dir(d) and not d.startswith('.')
+            and d not in ('dist', 'build'))
+        for name in sorted(filenames):
+            if Path(name).suffix in SOURCE_EXTENSIONS:
+                files.append(Path(dirpath, name))
+                if len(files) >= max_files:
+                    return files
+    return files
+
+
 def build_repo_map(workdir: Path, budget: int = DEFAULT_BUDGET,
                    extensions: set[str] | None = None) -> str:
     """Compact map: source file tree + signatures, within budget chars.

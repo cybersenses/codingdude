@@ -70,7 +70,7 @@ export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggest
         {messages.map((m, i) => (
           <div key={i} className={m.role === 'user' ? 'text-right' : ''}>
             <div
-              className={`inline-block max-w-[85%] whitespace-pre-wrap rounded-lg px-3 py-2 text-base ${
+              className={`inline-block max-w-[85%] whitespace-pre-wrap break-words [&_pre]:overflow-x-auto rounded-lg px-3 py-2 text-base ${
                 m.role === 'user' ? 'bg-brand-700 text-brand-fg' : 'bg-neutral-800 text-neutral-200'
               }`}
             >

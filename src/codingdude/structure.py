@@ -25,21 +25,15 @@ from pathlib import Path
 
 from codingdude.pyparse import parse_python
 
-from .tools import skip_parts
-
-SOURCE_EXTENSIONS = {'.py', '.js', '.jsx', '.mjs', '.ts', '.tsx'}
+from .repo_map import source_files
 
 
-def project_structure(workdir: Path, max_files: int = 200) -> dict:
+def project_structure(workdir: Path, max_files: int = 1000) -> dict:
     """Per-file symbol outlines (kind/name/size) for the project tree."""
     root = Path(workdir)
     files: list[dict] = []
-    for f in sorted(root.rglob('*')):
-        if not f.is_file() or f.suffix not in SOURCE_EXTENSIONS:
-            continue
+    for f in source_files(root, max_files):
         rel = f.relative_to(root).as_posix()
-        if skip_parts(f.relative_to(root)):
-            continue
         try:
             lines = f.read_text(encoding='utf-8', errors='replace').count('\n') + 1
         except OSError:
@@ -49,8 +43,6 @@ def project_structure(workdir: Path, max_files: int = 200) -> dict:
             'lines': lines,
             'symbols': _python_symbols(f) if f.suffix == '.py' else _js_symbols(f),
         })
-        if len(files) >= max_files:
-            break
     return {'files': files}
 
 

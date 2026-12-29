@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import { describe, expect, it } from 'vitest'
 
-import { callgraphMermaid, graphView, hasGraphFor } from './callgraph'
+import { archView, callgraphMermaid, graphView, hasGraphFor } from './callgraph'
 
 describe('callgraphMermaid', () => {
   it('renders nodes and edges', () => {
@@ -91,5 +91,22 @@ describe('hasGraphFor', () => {
 
   it('false with no graph yet', () => {
     expect(hasGraphFor(undefined, undefined, 'm.py')).toBe(false)
+  })
+})
+
+describe('archView', () => {
+  const file = (id: string) => ({ id, name: id, line: 0, orphan: true })
+  it('leaves a small project as its files', () => {
+    const graph = { nodes: [file('a.py')], edges: [] }
+    expect(archView(graph)).toBe(graph)
+  })
+  it('draws a big one as folders, with one edge between two of them', () => {
+    const many = Array.from({ length: 41 }, (_, i) => file(`src/f${i}.py`))
+    const view = archView({
+      nodes: [...many, file('main.py')],
+      edges: [['main.py', 'src/f1.py'], ['main.py', 'src/f2.py'], ['src/f1.py', 'src/f2.py']],
+    })
+    expect(view.nodes.map((n) => n.name)).toEqual(['src (41 files)', '(top level) (1 file)'])
+    expect(view.edges).toEqual([['(top level)', 'src']])
   })
 })

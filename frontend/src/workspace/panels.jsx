@@ -29,7 +29,7 @@ import { groupEventsByRun, pickRunId } from '../runs'
 import { buildSpans } from '../waterfall'
 import { buildTour } from '../tour'
 import { buildDesignDocPrompt } from '../designdoc'
-import { callgraphMermaid, graphView, hasGraphFor } from '../callgraph'
+import { archView, callgraphMermaid, graphView, hasGraphFor } from '../callgraph'
 import { cfgMermaid } from '../cfgView'
 import { buildRepoQuestionPrompt } from '../repoqa'
 import { structureRows } from '../structure'
@@ -911,8 +911,8 @@ export function GraphPanel() {
           <div className="border-b border-line px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-ink-muted">architecture map</div>
           <div className="max-h-[40vh] overflow-auto p-2">
             {data.archmap && data.archmap.nodes.length > 0
-              ? <Mermaid code={callgraphMermaid(data.archmap)} />
-              : <div className="text-xs text-ink-muted">No source files yet.</div>}
+              ? <Mermaid code={callgraphMermaid(archView(data.archmap))} />
+              : <div className="text-xs text-ink-muted">{data.archmap ? 'No source files yet.' : 'Loading…'}</div>}
           </div>
           {onAsk && (
             <form
@@ -938,7 +938,7 @@ export function GraphPanel() {
           <div className="max-h-[70vh] overflow-auto p-2 text-[11px]">
             {(() => {
               const rows = structureRows(data.structure)
-              if (rows.length === 0) return <div className="text-xs text-ink-muted">No source files yet.</div>
+              if (rows.length === 0) return <div className="text-xs text-ink-muted">{data.structure ? 'No source files yet.' : 'Loading…'}</div>
               const byPath = new Map()
               for (const r of rows) {
                 if (!byPath.has(r.path)) byPath.set(r.path, { lines: r.lines, symbols: [] })
