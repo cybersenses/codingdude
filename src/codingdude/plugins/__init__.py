@@ -326,7 +326,9 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     toolsets.append(
         build_project_notes_toolset(ProjectNoteStore(ctx.db), str(ctx.workdir))
     )
-    toolsets.append(build_roadmap_toolset(RoadmapStore(ctx.db), str(ctx.workdir), session_id=ctx.session_id))
+    toolsets.append(build_roadmap_toolset(
+        RoadmapStore(ctx.db), str(ctx.workdir), session_id=ctx.session_id,
+        approvals=ctx.approvals))
     toolsets.append(build_references_toolset(ctx.db, ctx.workdir))
 
     from codingdude.research import build_research_toolset
@@ -336,9 +338,6 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     toolsets.append(build_execution_toolset(
         ExecutionStore(ctx.db, str(ctx.workdir)), ctx.session_id,
         evaluator=evaluator,
-        # #300 DE-6: the evaluator blocks release in long-run modes.
-        evaluator_blocking=getattr(
-            ctx.approvals, 'mode', None) is not None,
         approvals=ctx.approvals,
     ))
 

@@ -3900,7 +3900,7 @@ that got no answer, with thinking off if it was on.
 
 ## R111 - does it still load, answered without a model
 
-`load_check.py` reads every Python file git knows and lists what cannot load: a
+`src/codingdude/load_check.py` reads every Python file git knows and lists what cannot load: a
 file that does not parse, and an import of a module or name the project does not
 have. It never imports anything, because importing runs the code. The price is
 that it misses what only fails while running, such as `tools.gone`.
@@ -3915,3 +3915,25 @@ accepted instead of taking one return back out: the broken file is usually one
 that no specialist was given, so the generalist has to repair it.
 
 Not covered: other languages, projects without git, and trees over 5,000 files.
+
+## R111 - who may close a ticket
+
+This replaces DE-6's `evaluator_blocking`, which held a release back in long-run
+modes only. `release_ticket('done')` checks the step evidence, then asks
+`ExecutionStore.close_objection`: the newest verdict about the whole ticket on
+its newest attempt. A milestone's PASS does not count, and a PASS counts for the
+files it graded: `content_tree` is git's tree id over a copy of the index, equal
+before and after a commit. With no valid PASS the evaluator runs. NEEDS_WORK
+returns its findings to the agent. NO_VERDICT, a failure, or a spent cap goes to
+`ask_to_close`, a card only a person answers: `--yolo` does not, and an
+unattended run keeps the ticket open.
+
+The board's `update_ticket` tool and `PUT /planning/tickets/{id}` go through the
+same objection. The endpoint answers 409 with the reason, and the panel sends
+`override` once the user insists. A ticket that nobody claimed is the user's own
+to tick off there. Overrides are kept as an evaluation with verdict OVERRIDDEN.
+
+`ticket_execution.base_sha` is the commit at claim time and the evaluator diffs
+against it. Attempts from before this have none, and are graded on what is not
+committed. Turning subagents off does not turn the evaluator off: it is the check
+on the work, not a helper with it.

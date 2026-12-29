@@ -249,10 +249,10 @@ async def _bound_toolset(home, workdir, tid, **kwargs):
 async def test_release_blocked_without_pass_in_long_run(home, workdir):
     store, tid, attempt_id = _seed_done_attempt(home, workdir)
     store, release_ticket = await _bound_toolset(
-        home, workdir, tid, evaluator=object(), evaluator_blocking=True)
+        home, workdir, tid, evaluator=object())
     out = await release_ticket.function(status='done')
     assert 'release blocked' in out
-    assert 'evaluate_work' in out
+    assert 'Planning panel' in out
     # the attempt is still claimed
     assert store.resume_state(tid)['status'] == 'claimed'
 
@@ -264,7 +264,7 @@ async def test_release_flows_after_pass_in_long_run(home, workdir):
         'summary': 'contract met',
     })
     store, release_ticket = await _bound_toolset(
-        home, workdir, tid, evaluator=object(), evaluator_blocking=True)
+        home, workdir, tid, evaluator=object())
     out = await release_ticket.function(status='done')
     assert 'blocked' not in out
     assert store.resume_state(tid)['status'] == 'done'
@@ -281,7 +281,7 @@ async def test_release_convergence_card_in_assisted(home, workdir):
 
     policy = ApprovalPolicy(mode='assisted', ask=ask)
     store, release_ticket = await _bound_toolset(
-        home, workdir, tid, evaluator_blocking=False, approvals=policy)
+        home, workdir, tid, approvals=policy)
     out = await release_ticket.function(status='done')
     # ONE card, at convergence, with the scope named
     assert len(asked) == 1
@@ -295,7 +295,7 @@ async def test_unattended_convergence_preauthorized(home, workdir):
     store, tid, attempt_id = _seed_done_attempt(home, workdir)
     policy = ApprovalPolicy(mode='unattended')
     store, release_ticket = await _bound_toolset(
-        home, workdir, tid, evaluator_blocking=False, approvals=policy)
+        home, workdir, tid, approvals=policy)
     out = await release_ticket.function(status='done')
     assert 'preauthorized by the flag' in out
     assert policy.publish_authorized is False  # set at run start, not here
@@ -305,7 +305,7 @@ async def test_no_flag_release_has_no_publish_lines(home, workdir):
     store, tid, attempt_id = _seed_done_attempt(home, workdir)
     policy = ApprovalPolicy()
     store, release_ticket = await _bound_toolset(
-        home, workdir, tid, evaluator_blocking=False, approvals=policy)
+        home, workdir, tid, approvals=policy)
     out = await release_ticket.function(status='done')
     assert 'publish' not in out
 

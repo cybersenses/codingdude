@@ -135,6 +135,17 @@ export async function call<T = unknown>(path: string, options: RequestInit = {})
   return res.json()
 }
 
+/** Why the server kept a ticket open (its 409), or null for any other failure. */
+export function keptOpen(error: unknown): string | null {
+  const found = /^409 [^:]*: (.*)$/s.exec(error instanceof Error ? error.message : '')
+  if (!found) return null
+  try {
+    return String(JSON.parse(found[1]).detail)
+  } catch {
+    return found[1]
+  }
+}
+
 export async function login(password: string): Promise<void> {
   const res = await fetch('/api/login', {
     method: 'POST',
@@ -227,9 +238,9 @@ export const api = {
     call(`/planning/roadmap/${id}?workdir=${encodeURIComponent(workdir)}`, {
       method: 'PUT', body: JSON.stringify({ status }),
     }),
-  setTicketStatus: (workdir: string, id: number, status: string): Promise<unknown> =>
+  setTicketStatus: (workdir: string, id: number, status: string, override = false): Promise<unknown> =>
     call(`/planning/tickets/${id}?workdir=${encodeURIComponent(workdir)}`, {
-      method: 'PUT', body: JSON.stringify({ status }),
+      method: 'PUT', body: JSON.stringify({ status, override }),
     }),
   addRoadmapItem: (workdir: string, title: string): Promise<{ id: number }> =>
     call(`/planning/roadmap?workdir=${encodeURIComponent(workdir)}`, {

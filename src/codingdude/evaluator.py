@@ -30,13 +30,14 @@ honest note; evaluation is never fabricated.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .db import Database
-from .execution import CONSOLIDATION_TRIGGER, ExecutionStore
+from .execution import CONSOLIDATION_TRIGGER, NO_VERDICT, ExecutionStore, content_tree
 from .tools import build_toolset, run_captured
 
 if TYPE_CHECKING:
@@ -141,13 +142,18 @@ class WorkEvaluator:
             evidence_lines.append(line)
         return '\n'.join(evidence_lines) or '(no steps recorded)'
 
-    async def _work_diff(self) -> str:
-        """The work the evaluator grades: tracked diff + untracked files
-        (with bounded contents — `git diff HEAD` alone hides new files).
+    async def _work_diff(self, base: str | None = None) -> str:
+        """The work the evaluator grades: everything since `base`, the commit
+        the attempt started from, so committed work is still there to grade.
+        Without one, or when it is gone, what is not committed. Untracked files
+        come with bounded contents: a diff alone hides them.
         Strictly read-only: no `git add -N` index mutation."""
         parts: list[str] = []
         cap = await run_captured(
-            ['git', 'diff', 'HEAD'], cwd=self.workdir, timeout=60)
+            ['git', 'diff', '--stat', '--patch', base or 'HEAD'],
+            cwd=self.workdir, timeout=60)
+        if base and cap is not None and cap.code != 0:
+            return await self._work_diff()
         if cap is None:
             parts.append('(diff unavailable — timed out)')
         elif cap.code != 0:
@@ -156,6 +162,9 @@ class WorkEvaluator:
             parts.append('(no git diff available — grade from repo reads)')
         elif cap.combined.strip():
             parts.append(cap.combined[:12_000])
+            if len(cap.combined) > 12_000:
+                parts.append(f'(cut at 12000 of {len(cap.combined)} characters: '
+                             'read the files for the rest)')
         status = await run_captured(
             ['git', 'ls-files', '--others', '--exclude-standard'],
             cwd=self.workdir, timeout=30)
@@ -206,110 +215,42 @@ class WorkEvaluator:
     ) -> dict:
         """One grading pass; returns the verdict record (the caller
         persists it via ExecutionStore.record_evaluation)."""
-        import uuid as _uuid
-
-        from pydantic_ai import Agent
-        from pydantic_ai.exceptions import UsageLimitExceeded
-        from pydantic_ai.settings import ModelSettings
-        from pydantic_ai.toolsets import FunctionToolset
-
-        from .limits import spend_limits
         from .prompts import load_prompt
-        from .tool_errors import error_feedback_toolset
 
         store = ExecutionStore(self.db, str(self.workdir))
-        contract = _ticket_contract(self.db, str(self.workdir), ticket_id)
-        evidence = self._attempt_summary(store, attempt_id)
-        diff = await self._work_diff()
+        attempt = store._by_id(attempt_id) or {}
+        # The files as graded: taken first, so an edit during a slow pass
+        # makes its PASS stale instead of slipping in under it.
+        tree = await asyncio.to_thread(content_tree, str(self.workdir))
         # The rubric lives in the agent instructions; the prompt carries the
         # graded artifacts (contract, evidence, diff) — stated once each.
         prompt = (
-            f'## Ticket contract\n{contract}\n\n'
-            f'## Claimed plan and step evidence\n{evidence}\n\n'
-            f'## Work diff\n{diff}\n\n'
+            '## Ticket contract\n'
+            f'{_ticket_contract(self.db, str(self.workdir), ticket_id)}\n\n'
+            '## Claimed plan and step evidence\n'
+            f'{self._attempt_summary(store, attempt_id)}\n\n'
+            f'## Work diff\n{await self._work_diff(attempt.get("base_sha"))}\n\n'
             'Grade this work now: explore the repo read-only if you need '
             'more context, then call submit_verdict exactly once.'
         )
-
-        captured: dict = {}
-
-        async def submit_verdict(verdict: str, findings: list[dict],
-                                 summary: str) -> str:
-            captured['record'] = {
-                'trigger': trigger,
-                'step_index': step_index,
-                'verdict': verdict,
-                'findings': findings,
-                'summary': summary,
-            }
-            return 'verdict recorded'
-
-        settings: ModelSettings = ModelSettings(timeout=300)
-        if self.thinking is not None:
-            settings['thinking'] = self.thinking
-        toolsets = [error_feedback_toolset([
-            build_toolset(self.workdir, read_only=True),
-            FunctionToolset([submit_verdict]),
-        ])]
-        # #461 sibling: the evaluator has the reviewer's exact shape — a
-        # one-shot agent with the read-only repo surface and caching-only
-        # capabilities — so it had the same unbounded `read_file` return (256 KB
-        # per call) and the same absent context accounting. Same fix, same
-        # implementations.
-        from .run_pipeline import context_capabilities, one_shot_context_manager
-        from .tooloverhead import tool_schema_tokens
-
-        instructions = load_prompt('evaluator')
-        eval_cm = one_shot_context_manager(
-            self.models, self.model, thinking=self.thinking)
-        overhead = await tool_schema_tokens(toolsets, self.model, eval_cm)
-        eval_cm.reserve(
-            eval_cm.estimate_tokens(instructions + prompt) + overhead.tokens,
-        )
-        agent = Agent(
-            name='evaluator',
-            model=self.model,
-            instructions=instructions,
-            toolsets=toolsets,
-            model_settings=settings,
-            capabilities=self._cache_capabilities + context_capabilities(
-                eval_cm, per_request=True, models=None,
-            ),
-        )
-        eval_id = 'eval-' + _uuid.uuid4().hex[:8]
-        try:
-            result = await agent.run(
-                prompt, usage_limits=spend_limits(self.models, self.max_requests),
-            )
-        except UsageLimitExceeded:
-            captured['record'] = {
-                'trigger': trigger,
-                'step_index': step_index,
-                'verdict': 'NEEDS_WORK',
-                'findings': [],
-                'summary': (
-                    'evaluator session exceeded its request budget before '
-                    'submitting a verdict'
-                ),
-            }
-        else:
-            self._bill(result.usage)
-        record = captured.get('record') or {
+        said = await self._grading_session(
+            'evaluator', load_prompt('evaluator'), prompt)
+        findings = [f for f in said.get('findings') or [] if isinstance(f, dict)]
+        record = {
             'trigger': trigger,
             'step_index': step_index,
-            # Skeptical default: no verdict submitted is never a PASS.
-            'verdict': 'NEEDS_WORK',
-            'findings': [],
-            'summary': 'evaluator session produced no verdict',
+            # Skeptical: silence is never a PASS, and it is not a finding
+            # either, so it goes by its own name.
+            'verdict': said['verdict'] if said.get('verdict') in ('PASS', 'NEEDS_WORK')
+            else 'NEEDS_WORK' if said.get('verdict') else NO_VERDICT,
+            'findings': findings,
+            'summary': said.get('summary') or 'the evaluator gave no verdict',
+            'tree': tree,
         }
-        record.setdefault('verdict', 'NEEDS_WORK')
-        record['verdict'] = (
-            'PASS' if record['verdict'] == 'PASS' else 'NEEDS_WORK'
-        )
         # Findings contract is {file, symbol?, note, severity}; live models
         # use varied prose keys (type/description/expected/...) — fold the
         # first alternative into `note` so resume rendering stays uniform.
-        for f in record.get('findings', []):
+        for f in findings:
             if not f.get('note'):
                 for alt in ('description', 'verdict_detail', 'expected',
                             'type', 'message'):
@@ -318,9 +259,8 @@ class WorkEvaluator:
                         break
         store.record_evaluation(attempt_id, record)
         logger.info(
-            'EVALUATION %s ticket=%s attempt=%s verdict=%s findings=%d',
-            eval_id, ticket_id, attempt_id, record['verdict'],
-            len(record.get('findings', [])),
+            'EVALUATION ticket=%s attempt=%s verdict=%s findings=%d',
+            ticket_id, attempt_id, record['verdict'], len(findings),
         )
         return record
 
@@ -343,8 +283,8 @@ class WorkEvaluator:
                     'characters: read the files for the rest)')
         tasks = '\n'.join(f'- {r.id}: {r.task}' for r in summary.returns)
         try:
-            record = await self._consolidation_session(
-                load_prompt('evaluator-consolidation'),
+            record = await self._grading_session(
+                'evaluator.consolidation', load_prompt('evaluator-consolidation'),
                 f'## What each specialist was asked\n{tasks}\n\n'
                 f'## The assembled change, as reported\n'
                 f'{summary.render_markdown(graded=False)}\n\n'
@@ -365,20 +305,22 @@ class WorkEvaluator:
             store.record_evaluation(attempt_id, grade)
         return replace(summary, grade=grade)
 
-    async def _consolidation_session(self, instructions: str, prompt: str) -> dict:
-        """One read-only grading run; `{}` when it submitted no verdict.
+    async def _grading_session(self, name: str, instructions: str,
+                               prompt: str) -> dict:
+        """One read-only grading run; no `verdict` key when it submitted none.
 
-        The agent is assembled as `evaluate` assembles its own. That method is
-        left as it is on purpose (#485), so the shape is repeated, not shared.
+        A grader that read until its budget was gone, or stopped without
+        submitting, is asked once more with nothing left to call but
+        `submit_verdict`: minutes of reading should not end in silence.
         """
-        from pydantic_ai import Agent
+        from pydantic_ai import Agent, capture_run_messages
         from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.settings import ModelSettings
         from pydantic_ai.toolsets import FunctionToolset
         from pydantic_ai.usage import RunUsage
 
         from .capabilities import will_think
-        from .child_run import child_guards, run_child
+        from .child_run import child_guards, run_child, unanswered
         from .limits import spend_limits
         from .tool_errors import error_feedback_toolset
 
@@ -398,7 +340,7 @@ class WorkEvaluator:
         ])]
         thinks = will_think(self.model, self.thinking)
         agent = Agent(
-            name='evaluator.consolidation',
+            name=name,
             model=self.model,
             instructions=instructions,
             toolsets=toolsets,
@@ -409,12 +351,34 @@ class WorkEvaluator:
         )
         # Its own accumulator, billed however the run ends.
         usage = RunUsage()
+        limits = spend_limits(self.models, self.max_requests)
         try:
-            await run_child(
-                agent, prompt, usage=usage, thinking=thinks,
-                usage_limits=spend_limits(self.models, self.max_requests))
-        except UsageLimitExceeded as exc:
-            record.setdefault('summary', f'the grader ran out of budget: {exc}')
+            with capture_run_messages() as messages:
+                try:
+                    await run_child(agent, prompt, usage=usage, thinking=thinks,
+                                    usage_limits=limits)
+                except UsageLimitExceeded as exc:
+                    record.setdefault(
+                        'summary', f'the grader ran out of budget: {exc}')
+            if 'verdict' not in record:
+                last_call = Agent(
+                    name=name, model=self.model, instructions=instructions,
+                    toolsets=[FunctionToolset([submit_verdict])],
+                    model_settings=settings,
+                    capabilities=self._cache_capabilities + await child_guards(
+                        self.models, self.model, [], instructions + prompt,
+                        thinking=self.thinking),
+                )
+                try:
+                    await last_call.run(
+                        'You cannot look any further. Call submit_verdict now, on '
+                        'what you have seen. What you could not check is a finding.',
+                        message_history=unanswered(messages), usage=usage,
+                        usage_limits=spend_limits(self.models, usage.requests + 2),
+                        model_settings={'thinking': False} if thinks else None)
+                except Exception as exc:  # noqa: BLE001 - silence, by its cause
+                    record.setdefault(
+                        'summary', f'the grader failed: {type(exc).__name__}: {exc}')
         finally:
             if usage.requests:
                 self._bill(usage)

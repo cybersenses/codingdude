@@ -331,8 +331,8 @@ async def test_release_passes_verdict_through_result(home, workdir):
         store, _capturing_evaluator(calls, verdict='NEEDS_WORK'))
     await _call(ts, 'claim_ticket', ticket_id=tid, plan_steps=['step'])
     result = await _call(ts, 'release_ticket', status='done')
-    # non-blocking until the long-run flag lands — but the verdict is loud
-    assert 'NEEDS_WORK' in result
+    assert 'NEEDS_WORK' in result and 'stays open' in result
+    assert store.resume_state(tid)['status'] == 'claimed'
 
 
 # --- WorkEvaluator: read-only delegate with a structured verdict tool
@@ -376,10 +376,10 @@ async def test_work_evaluator_persists_verdict(home, workdir, monkeypatch):
     assert len(persisted) == 1 and persisted[0]['verdict'] == 'NEEDS_WORK'
 
 
-async def test_work_evaluator_without_verdict_is_needs_work(
+async def test_work_evaluator_without_verdict_says_so(
         home, workdir, monkeypatch):
     """Skeptical default: an evaluator session that never submits a verdict
-    is recorded as NEEDS_WORK, never as a silent PASS."""
+    is recorded under its own name, never as a silent PASS."""
     from codingdude.evaluator import WorkEvaluator
 
     store = _store(home, workdir)
@@ -394,7 +394,7 @@ async def test_work_evaluator_without_verdict_is_needs_work(
         model=scripted(silent), db_session='s1',
     )
     record = await evaluator.evaluate(tid, attempt['id'], trigger='release')
-    assert record['verdict'] == 'NEEDS_WORK'
+    assert record['verdict'] == 'NO_VERDICT'
     assert 'no verdict' in record['summary'].lower()
 
 

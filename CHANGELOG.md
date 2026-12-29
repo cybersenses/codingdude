@@ -19,6 +19,16 @@
 
 ### Fixed
 
+- **A ticket closes on the evaluator's PASS or on your word (R111)**: before, the
+  evaluator's "needs work" was shown and the ticket closed anyway, and marking it
+  done on the board skipped the evaluator altogether. Now its findings go back to
+  the agent. When it gives no verdict, or has said no three times, you get a card
+  to close the ticket or keep it open. The Planning panel shows what the
+  evaluator said and offers "Close anyway". No switch, `--yolo` included, answers
+  for you, and an override is kept on the ticket's record.
+- **The evaluator grades the work since the ticket was claimed**: it was shown
+  only uncommitted changes, so committed work looked like no work. A grader that
+  runs out of reads is asked for its verdict instead of ending in silence.
 - **A change that leaves other files unable to load is repaired first (R111)**:
   after every run the project's Python is read, without running it and without a
   model. An import of something that is gone goes back to the agent, twice at

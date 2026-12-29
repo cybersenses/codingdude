@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import React, { useState } from 'react'
-import { api } from '../../api'
+import { api, keptOpen } from '../../api'
 import { useShell } from '../../workspace/shellContext'
 import { useSessionData } from '../../store/sessionData'
 
@@ -56,6 +56,8 @@ export function Planning({ workdir }) {
   // failures — both surface, but a bad mutation must not look like a poll
   // outage, and vice versa.
   const [mutErr, setMutErr] = useState('')
+  // A ticket the evaluator did not pass, waiting for the user's own decision.
+  const [closing, setClosing] = useState(null)
   const [newTitle, setNewTitle] = useState('')
   const [kind, setKind] = useState('ticket')
 
@@ -74,6 +76,18 @@ export function Planning({ workdir }) {
     }
     // Either way: refetch so the row shows persisted truth, never a hopeful
     // local optimistic value.
+    refresh()
+  }
+  async function setTicket(id, status, override = false) {
+    setClosing(null)
+    try {
+      await api.setTicketStatus(workdir, id, status, override)
+      setMutErr('')
+    } catch (e) {
+      const why = keptOpen(e)
+      if (why) setClosing({ workdir, id, why })
+      else setMutErr(`status change failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
     refresh()
   }
   async function add() {
@@ -229,14 +243,15 @@ export function Planning({ workdir }) {
         <div className="text-[10px] uppercase tracking-wide text-ink-muted">Tickets</div>
         {data.tickets.length === 0 && <div className="text-neutral-600">empty</div>}
         {data.tickets.map((t) => (
-          <div key={t.id} className="flex items-center gap-1 rounded bg-neutral-900 p-1">
+          <React.Fragment key={t.id}>
+          <div className="flex items-center gap-1 rounded bg-neutral-900 p-1">
             <span className={`min-w-0 flex-1 truncate text-xs ${statusColor(t.status)}`} title={t.body}>
               #{t.id} {t.title}{t.commit_sha && <span className="ml-1 font-mono text-[10px] text-neutral-500">@{t.commit_sha}</span>}
             </span>
             <select
               className="rounded border border-neutral-700 bg-neutral-900 px-1 text-[10px] text-ink"
               value={t.status}
-              onChange={(e) => setStatus(api.setTicketStatus, t.id, e.target.value)}
+              onChange={(e) => setTicket(t.id, e.target.value)}
               aria-label={`Ticket status for ${t.title}`}
             >
               <option value="todo">todo</option>
@@ -244,6 +259,19 @@ export function Planning({ workdir }) {
               <option value="done">done</option>
             </select>
           </div>
+          {closing?.workdir === workdir && closing.id === t.id && (
+            <div role="alert" className="rounded border border-warning/50 px-2 py-1 text-xs text-ink">
+              <div>Ticket #{t.id} is still open, because the evaluator did not pass it.</div>
+              <div className="my-1 break-words text-ink-muted">{closing.why}</div>
+              <button className="mr-2 rounded border border-neutral-700 px-2 py-0.5" onClick={() => setClosing(null)}>
+                Keep open
+              </button>
+              <button className="rounded border border-warning/60 px-2 py-0.5 text-warning" onClick={() => setTicket(t.id, 'done', true)}>
+                Close anyway
+              </button>
+            </div>
+          )}
+          </React.Fragment>
         ))}
       </div>
 

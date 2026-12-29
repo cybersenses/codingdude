@@ -1835,6 +1835,8 @@ def create_app(
     class TicketUpdate(BaseModel):
         status: str
         body: str | None = None
+        #: The user has read what the evaluator said and closes it anyway.
+        override: bool = False
 
     @app.put('/planning/tickets/{ticket_id}')
     def change_ticket(ticket_id: int, workdir: str, body: TicketUpdate,
@@ -1846,7 +1848,19 @@ def create_app(
         fields: dict = {'status': body.status}
         if body.body is not None:
             fields['body'] = body.body
-        changed = RoadmapStore(db).update_ticket(_workdir_or_404(workdir), ticket_id, **fields)
+        wd = _workdir_or_404(workdir)
+        if body.status == 'done':
+            from .execution import ExecutionStore
+
+            attempts = ExecutionStore(db, wd)
+            # A ticket nobody claimed is the user's own to tick off.
+            why = (attempts.close_objection(ticket_id)
+                   if attempts.resume_state(ticket_id) else None)
+            if why and not body.override:
+                raise HTTPException(status_code=409, detail=why)
+            if why:
+                attempts.record_override(ticket_id, 'the Planning panel')
+        changed = RoadmapStore(db).update_ticket(wd, ticket_id, **fields)
         if not changed:
             raise HTTPException(status_code=404, detail='no such ticket')
         return {'updated': ticket_id}

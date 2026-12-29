@@ -409,7 +409,8 @@ class RoadmapStore:
 
 
 def build_roadmap_toolset(
-    store: RoadmapStore, workdir: str, session_id: str | None = None
+    store: RoadmapStore, workdir: str, session_id: str | None = None,
+    approvals=None,
 ) -> FunctionToolset:
     """Agent tools for planning data. Kept read/update-biased: the roadmap is
     the user's product intent, so the agent updates status/body but the UI
@@ -504,9 +505,24 @@ def build_roadmap_toolset(
         return f'ticket #{tid} created under {rid}: {title}'
 
     async def update_ticket(ticket_id: int, status: str, body: str | None = None) -> str:
-        """Update a ticket's status ('todo'|'in_progress'|'done'). Marking 'done' records the current HEAD commit as closing it."""
+        """Update a ticket's status ('todo'|'in_progress'|'done'). To finish a ticket you worked on use claim_ticket and release_ticket('done'); 'done' here is refused without the evaluator's PASS unless the user approves. 'done' records the current HEAD commit as closing it."""
         if status not in TICKET_STATUSES:
             raise ValueError(f'status must be one of {TICKET_STATUSES}')
+        if status == 'done' and any(
+                t['id'] == ticket_id and t['status'] != 'done'
+                for t in store.list_tickets(workdir)):
+            from .execution import ExecutionStore, ask_to_close
+
+            attempts = ExecutionStore(store.db, workdir)
+            why = attempts.close_objection(ticket_id)
+            if why and not await ask_to_close(approvals, ticket_id, why):
+                return (
+                    f'refused, ticket #{ticket_id} stays open: {why}. Finish it with'
+                    " claim_ticket and release_ticket('done'), which asks the"
+                    ' evaluator. The user can close it without a PASS in the'
+                    ' Planning panel.')
+            if why:
+                attempts.record_override(ticket_id, 'the chat')
         fields: dict = {'status': status}
         if body is not None:
             fields['body'] = body

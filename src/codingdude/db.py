@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS ticket_execution (
     waivers_json TEXT NOT NULL DEFAULT '[]',
     evaluations_json TEXT NOT NULL DEFAULT '[]',
     superseded_attempt_id INTEGER,
+    base_sha TEXT,
     heartbeat_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -612,6 +613,11 @@ class Database:
                 'ALTER TABLE ticket_execution'
                 ' ADD COLUMN superseded_attempt_id INTEGER'
             )
+        if execution_cols and 'base_sha' not in execution_cols:
+            # R111: the commit the work started from, so grading still sees
+            # it once it is committed. Unknown for existing attempts.
+            self._conn.execute(
+                'ALTER TABLE ticket_execution ADD COLUMN base_sha TEXT')
         if execution_cols and 'evaluations_json' not in execution_cols:
             # DE-2 (#296): evaluator verdict records on the attempt —
             # existing attempts start with no evaluations.

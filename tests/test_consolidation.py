@@ -381,7 +381,7 @@ async def test_the_grade_is_recorded_on_the_attempt_but_never_counts_for_it(repo
             return record
 
     tools = build_execution_toolset(
-        store, 's1', evaluator=TicketEvaluator(), evaluator_blocking=True).tools
+        store, 's1', evaluator=TicketEvaluator()).tools
     await tools['claim_ticket'].function(ticket_id=ticket, plan_steps=['step'])
     attempt = store.resume_state(ticket)['id']
 
@@ -395,7 +395,7 @@ async def test_the_grade_is_recorded_on_the_attempt_but_never_counts_for_it(repo
     assert 'release blocked' in await tools['release_ticket'].function(status='done')
     assert EVALUATOR_CAP == 3
     assert 'NEEDS_WORK' in await tools['evaluate_work'].function(ticket)
-    assert passes == ['manual']
+    assert passes == ['release', 'manual']
 
 
 def test_evaluate_keeps_its_ticket_contract():
