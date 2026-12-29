@@ -4,6 +4,11 @@
 
 ### Added
 
+- **A fan-out is graded by a reviewer that built none of it (#485, R111)**: after
+  the changes have landed, a fresh read-only session compares what each subagent
+  claimed with the assembled diff. Its NEEDS_WORK, or its silence, marks the
+  change NOT ACCEPTED and names the findings.
+
 - **One plan, several subagents, one change back (#484, R111)**: `delegate_many`
   runs a `plan_fanout` plan in parallel, each subagent in its own worktree and
   limited to its own files. Their changes then land one at a time behind the

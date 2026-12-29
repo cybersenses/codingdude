@@ -1253,6 +1253,7 @@ def build_delegation_toolset(
     model_resolver=None,
     spend_ledger=None,
     depth: int = 0,
+    grader=None,
 ) -> FunctionToolset:
     """The `delegate` tool: spawn a read-only Subagent on the cheap model.
 
@@ -1283,6 +1284,9 @@ def build_delegation_toolset(
     `spend_ledger` (a `delegation.DelegatedSpend`) records each delegation's
     slice so the run's own usage row can be charged the remainder; without it
     the same spend lands in two rows and `session_usage` double-counts it.
+
+    `grader` (an `evaluator.WorkEvaluator`) grades what `delegate_many`
+    assembled; without one the summary says it was not graded.
     """
     from .config import DelegationConfig
 
@@ -1787,8 +1791,9 @@ def build_delegation_toolset(
         `tasks[i]` is the work for unit i of the plan, whose files that
         subagent alone may touch. They run in parallel, then each return lands
         here one at a time behind the gate; one that turns it red is taken back
-        out and named. The answer is a single summary of what landed, with the
-        evidence and the price. `function` staffs every subagent; `acceptance`
+        out and named. What landed is graded by a reviewer that built none of
+        it. The answer is a single summary with the grade, the evidence and
+        the price. `function` staffs every subagent; `acceptance`
         is the command that proves the work when the project declares no gate.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal('; '.join(tasks), function)
@@ -1887,6 +1892,11 @@ def build_delegation_toolset(
             return await _land(delegation_id, plan_id, gate=gate)
 
         summary = await consolidate(plan, returns, workdir, gate, _next)
+        if grader is not None and summary.landed:
+            summary = await grader.evaluate_consolidation(summary)
+            _emit({'type': 'CONSOLIDATION_GRADED', 'plan_id': plan_id,
+                   'verdict': summary.grade['verdict'],
+                   'findings': len(summary.grade['findings'])})
         return summary.render_markdown()
 
     async def plan_fanout(task: str, files: list[str] | None = None) -> str:

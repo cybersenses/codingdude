@@ -103,6 +103,11 @@ def _drift_flags(steps: list[dict]) -> dict:
 #: surfaces NEEDS_OPERATOR — the convergence alarm against runaway cost.
 EVALUATOR_CAP = 3
 
+#: The trigger of a fan-out's own grade (R111 DE-8). It is kept on the attempt as
+#: history, and is neither the ticket's PASS nor one of its capped passes: it
+#: graded a diff, not the ticket's contract.
+CONSOLIDATION_TRIGGER = 'consolidation'
+
 #: Plan-step marker syntax (DE-2 #296, pinned by test): leading [tag] groups
 #: on a plan step — [milestone] flags a boundary evaluation; [function:name]
 #: carries the DE-7 function tag (#299 consumes it). Recognized only at the
@@ -487,6 +492,21 @@ class ExecutionStore:
         raw = attempt.get('evaluations_json')
         return json.loads(raw) if raw else []
 
+    def ticket_evaluations(self, attempt_id: int) -> list[dict]:
+        """The verdicts that graded the ticket itself: what the cap counts and
+        a release may rest on."""
+        return [e for e in self.evaluations(attempt_id)
+                if e.get('trigger') != CONSOLIDATION_TRIGGER]
+
+    def live_attempt(self, session_id: str) -> int | None:
+        """The attempt this session is working on now, if it claimed one."""
+        row = self.db._conn.execute(
+            "SELECT id FROM ticket_execution WHERE session_id = ?"
+            " AND workdir = ? AND status = 'claimed' ORDER BY id DESC LIMIT 1",
+            (session_id, self.workdir),
+        ).fetchone()
+        return row['id'] if row else None
+
     def render_resume(self, ticket_id: int) -> str:
         """The resume-state render (the get_resume_state tool body): attempt
         line, per-step progress with evidence, drift, waivers, and the
@@ -620,14 +640,14 @@ def build_execution_toolset(
         if evaluator is None:
             return '(evaluation skipped: no evaluator configured)'
         passed = [
-            e for e in store.evaluations(attempt_id)
+            e for e in store.ticket_evaluations(attempt_id)
             if e.get('verdict') == 'PASS'
         ]
         if passed:
             return '(evaluation already PASSED on this attempt)'
-        count = len(store.evaluations(attempt_id))
+        count = len(store.ticket_evaluations(attempt_id))
         if count >= EVALUATOR_CAP:
-            evaluations = store.evaluations(attempt_id)
+            evaluations = store.ticket_evaluations(attempt_id)
             if not evaluations or evaluations[-1].get('verdict') != 'NEEDS_OPERATOR':
                 store.record_evaluation(attempt_id, {
                     'trigger': trigger,
@@ -758,7 +778,7 @@ def build_execution_toolset(
         if status == 'done' and evaluator_blocking and evaluator is not None:
             # DE-6: blocking evaluator in long-run modes — the release
             # boundary is where a PASS is required, not just recorded.
-            evals = store.evaluations(attempt_id)
+            evals = store.ticket_evaluations(attempt_id)
             if not any(e.get('verdict') == 'PASS' for e in evals):
                 latest = evals[-1] if evals else None
                 verdict = latest.get('verdict') if latest else 'none'

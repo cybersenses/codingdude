@@ -110,7 +110,7 @@ def _set(name: str, value: int) -> str:
 class Fleet:
     """The production toolset over `repo`, with what it emitted and spent."""
 
-    def __init__(self, workdir: Path, policy=None, limits=None, **cfg):
+    def __init__(self, workdir: Path, policy=None, limits=None, grader=None, **cfg):
         self.workdir = workdir
         self.events: list[dict] = []
         self.spend = DelegatedSpend()
@@ -118,7 +118,7 @@ class Fleet:
             usage=RunUsage(), usage_limits=limits or UsageLimits(request_limit=None))
         self.tools = build_delegation_toolset(
             workdir, _child(), approvals=policy or ApprovalPolicy(yolo=True),
-            emitter=self.events.append, spend_ledger=self.spend,
+            emitter=self.events.append, spend_ledger=self.spend, grader=grader,
             delegation_config=DelegationConfig(**cfg),
         ).tools
 
@@ -329,3 +329,150 @@ async def test_an_operator_halt_in_a_child_stops_the_run(repo):
         await fleet.run(plan, [_set('alpha', 2), _set('beta', 3)])
     assert fleet.value('alpha') == '1'
     assert _git(repo, 'worktree', 'list').count('\n') == 1
+
+
+# --- graded by something that did not build it (R111 DE-8, #485) -------------
+
+
+@pytest.fixture
+def db(tmp_path):
+    from codingdude.db import Database
+
+    return Database.connect(tmp_path / 'home')
+
+
+def _grader(db, workdir, answer, seen=None, session=''):
+    """The production grader with a scripted model: `answer` is its verdict."""
+    from codingdude.evaluator import WorkEvaluator
+
+    def fn(messages, info):
+        if seen is not None and 'prompt' not in seen:
+            seen['prompt'] = '\n'.join(
+                str(p.content) for p in messages[0].parts)
+            seen['tools'] = sorted(
+                t.name for t in info.model_request_parameters.function_tools)
+        if answer is None or any(isinstance(p, ToolCallPart)
+                                 for m in messages for p in m.parts):
+            return ModelResponse(parts=[TextPart(content='done')])
+        if isinstance(answer, Exception):
+            raise answer
+        return ModelResponse(parts=[ToolCallPart(
+            tool_name='submit_verdict', args=answer)])
+
+    return WorkEvaluator(db=db, workdir=workdir, model=scripted(fn),
+                         db_session=session)
+
+
+PASS = {'verdict': 'PASS', 'findings': [], 'summary': 'does what it says'}
+LIES = {
+    'verdict': 'NEEDS_WORK', 'summary': 'the diff is not what was claimed',
+    'findings': [{'file': 'src/alpha.py', 'symbol': 'ALPHA', 'severity': 'high',
+                  'note': 'claims 5, the diff sets 2'}],
+}
+
+
+async def test_a_green_gate_over_the_wrong_change_is_not_accepted(repo, db):
+    seen: dict = {}
+    fleet = Fleet(repo, grader=_grader(db, repo, LIES, seen))
+    lie = _set('alpha', 2).replace('set alpha to 2', 'set alpha to 5')
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [lie, _set('beta', 3)])
+    assert '12 passed' in summary, 'the gate was green'
+    assert 'NOT ACCEPTED' in summary and 'grading-refused' in summary
+    assert 'src/alpha.py' in summary and 'claims 5, the diff sets 2' in summary
+    assert [e['verdict'] for e in fleet.of('CONSOLIDATION_GRADED')] == ['NEEDS_WORK']
+    # What it was shown: the claims, the evidence and the assembled diff.
+    assert 'set alpha to 5' in seen['prompt'] and '12 passed' in seen['prompt']
+    assert '+ALPHA = 2' in seen['prompt'] and '+BETA = 3' in seen['prompt']
+
+
+async def test_a_pass_accepts_and_the_verdict_chain_survives(repo, db):
+    fleet = Fleet(repo, grader=_grader(db, repo, PASS))
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [_set('alpha', 2), _set('beta', 3)])
+    assert 'NOT ACCEPTED' not in summary
+    assert 'ACCEPTED' in summary and 'does what it says' in summary
+    assert summary.count('- after dlg-') == 2
+
+
+async def test_the_grader_is_read_only_and_sees_only_the_assembled_change(repo, db):
+    (repo / 'edit.py').write_text('# my own unfinished work\n', encoding='utf-8')
+    seen: dict = {}
+    fleet = Fleet(repo, grader=_grader(db, repo, PASS, seen))
+    beta = f'DO set beta to 3\nRUN: {PY} -c "p=\'src/beta.py\';s=open(p).read();open(p,\'w\',newline=\'\').write(s.replace(\'= 1\',\'= 3\'))"'
+    await fleet.run(await fleet.plan('beta', 'gamma'),
+                    [beta, beta.replace('beta', 'gamma')])
+    assert seen['tools'] == [
+        'glob', 'grep', 'list_dir', 'read_file', 'read_tool_result', 'submit_verdict']
+    assert 'unfinished work' not in seen['prompt']
+
+
+@pytest.mark.parametrize('answer', [None, RuntimeError('grader endpoint down')])
+async def test_no_verdict_is_never_a_pass(repo, db, answer):
+    fleet = Fleet(repo, grader=_grader(db, repo, answer))
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [_set('alpha', 2), _set('beta', 3)])
+    assert 'NOT ACCEPTED' in summary
+    assert fleet.value('alpha') == '2', 'the gated work is still there to grade'
+
+
+async def test_without_a_grader_the_summary_says_so(repo):
+    fleet = Fleet(repo)
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [_set('alpha', 2), _set('beta', 3)])
+    assert 'NOT ACCEPTED' in summary and 'not graded' in summary
+
+
+async def test_nothing_landed_is_nothing_to_grade(repo, db):
+    fleet = Fleet(repo, grader=_grader(db, repo, PASS))
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [_set('alpha', 99), _set('beta', 99)])
+    assert 'NOT ACCEPTED' in summary
+    assert not fleet.of('CONSOLIDATION_GRADED')
+
+
+async def test_the_grade_is_recorded_on_the_attempt_but_never_counts_for_it(repo, db):
+    """A consolidation PASS is not the ticket's PASS: it must neither unblock
+    a release nor use up the attempt's three evaluator passes."""
+    from codingdude.execution import EVALUATOR_CAP, ExecutionStore, build_execution_toolset
+
+    db._conn.execute(
+        'INSERT INTO tickets (workdir, title, body, status, created_at, updated_at)'
+        " VALUES (?, 't', '', 'todo', 'x', 'x')", (str(repo),))
+    ticket = db._conn.execute('SELECT max(id) FROM tickets').fetchone()[0]
+    store = ExecutionStore(db, str(repo))
+    passes: list[str] = []
+
+    class TicketEvaluator:
+        async def evaluate(self, ticket_id, attempt_id, trigger, step_index=None):
+            passes.append(trigger)
+            record = {'trigger': trigger, 'verdict': 'NEEDS_WORK',
+                      'findings': [], 'summary': 'no'}
+            store.record_evaluation(attempt_id, record)
+            return record
+
+    tools = build_execution_toolset(
+        store, 's1', evaluator=TicketEvaluator(), evaluator_blocking=True).tools
+    await tools['claim_ticket'].function(ticket_id=ticket, plan_steps=['step'])
+    attempt = store.resume_state(ticket)['id']
+
+    for value in (2, 3, 4):
+        grader = _grader(db, repo, PASS, session='s1')
+        fleet = Fleet(repo, grader=grader)
+        _git(repo, 'checkout', '-q', '.')
+        await fleet.run(await fleet.plan('alpha', 'beta'),
+                        [_set('alpha', value), _set('beta', value)])
+    assert [e['trigger'] for e in store.evaluations(attempt)] == ['consolidation'] * 3
+    assert 'release blocked' in await tools['release_ticket'].function(status='done')
+    assert EVALUATOR_CAP == 3
+    assert 'NEEDS_WORK' in await tools['evaluate_work'].function(ticket)
+    assert passes == ['manual']
+
+
+def test_evaluate_keeps_its_ticket_contract():
+    import inspect
+
+    from codingdude.evaluator import WorkEvaluator
+
+    assert list(inspect.signature(WorkEvaluator.evaluate).parameters) == [
+        'self', 'ticket_id', 'attempt_id', 'trigger', 'step_index']

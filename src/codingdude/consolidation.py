@@ -42,6 +42,10 @@ REPARTITION = ('Nothing was merged. Call plan_fanout again with a boundary that 
                'gives this code to one specialist, then delegate it again.')
 
 
+#: Where live models put a finding's text, the documented key first.
+_NOTE_KEYS = ('note', 'description', 'verdict_detail', 'expected', 'message', 'type')
+
+
 @dataclass(frozen=True)
 class Return:
     """One child's answer to one task of the plan."""
@@ -71,13 +75,25 @@ class ConsolidationSummary:
     #: By delegation id, in the order they were decided. A child that never
     #: returned has none: there was nothing to decide.
     verdicts: Mapping[str, ApplyVerdict]
+    #: The independent grader's record (DE-8); None until something graded it.
+    grade: dict | None = None
+
+    @property
+    def assembled_diff(self) -> str:
+        return ''.join(r.result.diff for r in self.landed)
+
+    @property
+    def accepted(self) -> bool:
+        """Something landed, and something that did not build it said PASS."""
+        return bool(self.landed) and (self.grade or {}).get('verdict') == 'PASS'
 
     @property
     def landed(self) -> list[Return]:
         return [r for r in self.returns
                 if r.id in self.verdicts and self.verdicts[r.id].accepted]
 
-    def render_markdown(self) -> str:
+    def render_markdown(self, graded: bool = True) -> str:
+        """The one artifact. `graded=False` is the copy the grader reads."""
         landed = self.landed
         missing = [r for r in self.returns if r not in landed]
         lines = [
@@ -85,8 +101,11 @@ class ConsolidationSummary:
             f'{len(landed)} of {len(self.returns)} changes landed in the '
             'workdir, uncommitted.',
             f'Why it was split: {self.plan.quote.reason}.',
-            '', '## What changed',
+            '',
         ]
+        if graded:
+            lines += [*self._grade(), '']
+        lines += ['## What changed']
         lines += [f'- {r.title} - {", ".join(self.verdicts[r.id].files_touched)} '
                   f'({self.verdicts[r.id].author}, {r.id})' for r in landed]
         lines += [] if landed else ['- nothing']
@@ -106,6 +125,26 @@ class ConsolidationSummary:
             lines += [self._missing(r) for r in missing]
         lines += ['', '## Cost', self._cost()]
         return '\n'.join(lines)
+
+    def _grade(self) -> list[str]:
+        if not self.landed:
+            return ['NOT ACCEPTED: nothing landed.']
+        if self.grade is None:
+            return ['NOT ACCEPTED: not graded, no grader is configured. Have the '
+                    'change reviewed before relying on it.']
+        said = self.grade['summary']
+        if self.accepted:
+            return [f'ACCEPTED by an independent grader: {said}']
+        lines = [f'NOT ACCEPTED (grading-refused): {said}',
+                 'The change is still in the tree. Fix what is named here, or '
+                 'revert it; do not report it as done.']
+        for finding in self.grade['findings']:
+            where = ':'.join(
+                str(finding[key]) for key in ('file', 'symbol') if finding.get(key))
+            note = next((finding[key] for key in _NOTE_KEYS if finding.get(key)), '')
+            lines.append(f'- {where or "(no file named)"} '
+                         f'[{finding.get("severity", "?")}] {note}')
+        return lines
 
     def _missing(self, r: Return) -> str:
         verdict = self.verdicts.get(r.id)

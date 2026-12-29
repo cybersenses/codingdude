@@ -182,6 +182,34 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             ),
         ])
 
+    # #296 DE-2: the evaluator pass — a read-only fresh-session grader.
+    # DE-7a (#298): the evaluator staffs from its registry profile
+    # ([models.functions.evaluator]) when configured; otherwise the
+    # subagent→main chain (None when neither slot resolves, and every
+    # trigger then skips with an honest note instead of grading).
+    from codingdude.evaluator import (
+        WorkEvaluator,
+        resolve_evaluator_from_config,
+        resolve_evaluator_model,
+    )
+
+    profile_model, profile_thinking = resolve_evaluator_from_config(
+        ctx.config)
+    evaluator_model = profile_model or resolve_evaluator_model(
+        ctx.subagent_model, getattr(ctx, 'main_model', None))
+    evaluator_thinking = (
+        profile_thinking if profile_model is not None else ctx.thinking)
+    evaluator = (
+        WorkEvaluator(
+            db=ctx.db, workdir=ctx.workdir, model=evaluator_model,
+            thinking=evaluator_thinking,
+            delegation_config=ctx.config.delegation,
+            db_session=ctx.session_id,
+            models=ctx.config.models,
+        )
+        if evaluator_model is not None else None
+    )
+
     thinking_setting = ctx.thinking
     if ctx.subagent_model is not None:
         toolsets.append(build_delegation_toolset(
@@ -193,6 +221,9 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             config=ctx.config,
             spend_ledger=ctx.spend_ledger,
             depth=ctx.delegation_depth,
+            # R111 DE-8 (#485): what a fan-out assembled is graded by the same
+            # fresh read-only evaluator that grades tickets.
+            grader=evaluator,
         ))
 
     toolsets.append(build_web_toolset())
@@ -291,33 +322,6 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
 
     toolsets.append(build_research_toolset(ctx.workdir))
     toolsets.append(build_artifacts_toolset(ctx.db, ctx.session_id))
-    # #296 DE-2: the evaluator pass — a read-only fresh-session grader.
-    # DE-7a (#298): the evaluator staffs from its registry profile
-    # ([models.functions.evaluator]) when configured; otherwise the
-    # subagent→main chain (None when neither slot resolves, and every
-    # trigger then skips with an honest note instead of grading).
-    from codingdude.evaluator import (
-        WorkEvaluator,
-        resolve_evaluator_from_config,
-        resolve_evaluator_model,
-    )
-
-    profile_model, profile_thinking = resolve_evaluator_from_config(
-        ctx.config)
-    evaluator_model = profile_model or resolve_evaluator_model(
-        ctx.subagent_model, getattr(ctx, 'main_model', None))
-    evaluator_thinking = (
-        profile_thinking if profile_model is not None else ctx.thinking)
-    evaluator = (
-        WorkEvaluator(
-            db=ctx.db, workdir=ctx.workdir, model=evaluator_model,
-            thinking=evaluator_thinking,
-            delegation_config=ctx.config.delegation,
-            db_session=ctx.session_id,
-            models=ctx.config.models,
-        )
-        if evaluator_model is not None else None
-    )
     toolsets.append(build_execution_toolset(
         ExecutionStore(ctx.db, str(ctx.workdir)), ctx.session_id,
         evaluator=evaluator,

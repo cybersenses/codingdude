@@ -3727,3 +3727,30 @@ the default subagent model's name; it is billed under the model that ran.
 in the main tree, including changes an earlier consolidation just landed there.
 And the gate has no baseline: a tree that was already red blames the first
 return.
+
+## R111 #485 - the consolidation is graded by something that did not build it (DE-8)
+
+**What it does.** After the last application `delegate_many` hands the summary to
+`WorkEvaluator.evaluate_consolidation`: a fresh, read-only session that sees each
+specialist's task, its claim, the gate evidence, what did not land, and the
+assembled diff. Its record becomes `ConsolidationSummary.grade`, and
+`ConsolidationSummary.accepted` is true only when something landed and that grade
+is PASS. The event is `CONSOLIDATION_GRADED{verdict}`.
+
+**Decisions worth stating.**
+
+- *Only the assembled diff is graded*, not `git diff HEAD`: the workdir may hold
+  the user's own unfinished work.
+- *No verdict is NEEDS_WORK*, whatever the cause: silence, a spent budget, a dead
+  endpoint. No grader at all reads NOT ACCEPTED, "not graded".
+- *The grade is kept on the ticket attempt but never counts for it.* Release looks
+  for any PASS on the attempt and the cap counts records, so a consolidation PASS
+  written there would have unblocked a release and three of them would have used
+  up the ticket's own passes. `ExecutionStore.ticket_evaluations` is what both
+  read now; `evaluations` stays the whole history.
+- *A refused change stays in the tree.* Unlike a red gate, NEEDS_WORK is an
+  opinion about work whose gate is green, and the findings are only actionable
+  with the code in front of the reader. The summary says NOT ACCEPTED first and
+  says what to do.
+- *`evaluate` and `EVALUATOR_CAP` are untouched*, as the ticket requires. The
+  price is that the agent assembly is written twice, and the docstring says so.

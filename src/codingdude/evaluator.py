@@ -31,11 +31,16 @@ honest note; evaluation is never fabricated.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .db import Database
-from .execution import ExecutionStore
+from .execution import CONSOLIDATION_TRIGGER, ExecutionStore
 from .tools import build_toolset, run_captured
+
+if TYPE_CHECKING:
+    from .consolidation import ConsolidationSummary
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +317,104 @@ class WorkEvaluator:
             eval_id, ticket_id, attempt_id, record['verdict'],
             len(record.get('findings', [])),
         )
+        return record
+
+    async def evaluate_consolidation(
+        self, summary: ConsolidationSummary,
+    ) -> ConsolidationSummary:
+        """Grade an assembled fan-out; returns it with its `grade` (R111 DE-8).
+
+        Fresh context, read-only tools, and the assembled diff alone - not the
+        workdir's diff, which may hold the user's own unfinished work. Graded
+        once and outside `EVALUATOR_CAP`, which counts passes over one ticket;
+        when this session holds a ticket the record is kept on its attempt.
+        No verdict, whatever the cause, is NEEDS_WORK.
+        """
+        from .prompts import load_prompt
+
+        diff = summary.assembled_diff
+        if len(diff) > _DIFF_CAP:
+            diff = (f'{diff[:_DIFF_CAP]}\n(cut at {_DIFF_CAP} of {len(diff)} '
+                    'characters: read the files for the rest)')
+        tasks = '\n'.join(f'- {r.id}: {r.task}' for r in summary.returns)
+        try:
+            record = await self._consolidation_session(
+                load_prompt('evaluator-consolidation'),
+                f'## What each specialist was asked\n{tasks}\n\n'
+                f'## The assembled change, as reported\n'
+                f'{summary.render_markdown(graded=False)}\n\n'
+                f'## The assembled diff\n{diff}\n\n'
+                'Grade this change now, then call submit_verdict exactly once.')
+        except Exception as exc:  # noqa: BLE001 - a dead grader is not a PASS
+            logger.warning('consolidation grading failed', exc_info=True)
+            record = {'summary': f'the grader failed: {type(exc).__name__}: {exc}'}
+        grade = {
+            'trigger': CONSOLIDATION_TRIGGER,
+            'verdict': 'PASS' if record.get('verdict') == 'PASS' else 'NEEDS_WORK',
+            'findings': record.get('findings') or [],
+            'summary': record.get('summary') or 'the grader gave no verdict',
+        }
+        store = ExecutionStore(self.db, str(self.workdir))
+        attempt_id = store.live_attempt(self.db_session)
+        if attempt_id is not None:
+            store.record_evaluation(attempt_id, grade)
+        return replace(summary, grade=grade)
+
+    async def _consolidation_session(self, instructions: str, prompt: str) -> dict:
+        """One read-only grading run; `{}` when it submitted no verdict.
+
+        The agent is assembled as `evaluate` assembles its own. That method is
+        left as it is on purpose (#485), so the shape is repeated, not shared.
+        """
+        from pydantic_ai import Agent
+        from pydantic_ai.exceptions import UsageLimitExceeded
+        from pydantic_ai.settings import ModelSettings
+        from pydantic_ai.toolsets import FunctionToolset
+        from pydantic_ai.usage import RunUsage
+
+        from .limits import spend_limits
+        from .run_pipeline import context_capabilities, one_shot_context_manager
+        from .tool_errors import error_feedback_toolset
+        from .tooloverhead import tool_schema_tokens
+
+        record: dict = {}
+
+        async def submit_verdict(verdict: str, findings: list[dict],
+                                 summary: str) -> str:
+            record.update(verdict=verdict, findings=findings, summary=summary)
+            return 'verdict recorded'
+
+        settings: ModelSettings = ModelSettings(timeout=300)
+        if self.thinking is not None:
+            settings['thinking'] = self.thinking
+        toolsets = [error_feedback_toolset([
+            build_toolset(self.workdir, read_only=True),
+            FunctionToolset([submit_verdict]),
+        ])]
+        context = one_shot_context_manager(self.models, self.model)
+        overhead = await tool_schema_tokens(toolsets, self.model, context)
+        context.reserve(
+            context.estimate_tokens(instructions + prompt) + overhead.tokens)
+        agent = Agent(
+            name='evaluator.consolidation',
+            model=self.model,
+            instructions=instructions,
+            toolsets=toolsets,
+            model_settings=settings,
+            capabilities=self._cache_capabilities + context_capabilities(
+                context, per_request=True, models=None),
+        )
+        # Its own accumulator, billed however the run ends.
+        usage = RunUsage()
+        try:
+            await agent.run(
+                prompt, usage=usage,
+                usage_limits=spend_limits(self.models, self.max_requests))
+        except UsageLimitExceeded as exc:
+            record.setdefault('summary', f'the grader ran out of budget: {exc}')
+        finally:
+            if usage.requests:
+                self._bill(usage)
         return record
 
 
