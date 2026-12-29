@@ -2256,3 +2256,10 @@ The same file passed in the full-suite run minutes earlier (1949 passed, 1 skipp
 
 Out of scope for R114 (nothing in that diff touches run_captured), and the repair is a process-kill problem on Windows: the kill needs to cover the whole tree and be observable — the test asserts immediately after cancellation, so a kill that is asynchronous or partial shows as "alive". Needs diagnosis, not a guess.
 
+## Diagnosis (#494)
+
+The kill was complete in 128 of 128 measured runs; the test's liveness probe
+misread exited processes whose handle was still open. Two real defects found on
+the way (an unrecorded cancellation, an endless wait when `taskkill` fails) are
+repaired. Design record: `code-design.md` (R115 #494).
+

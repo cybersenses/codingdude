@@ -3608,3 +3608,33 @@ limits", and the empty option reads `(provider default)` — the honest meaning
 of an unset role. Bundle rebuilt: `/health` reports `ui.stale: false` with sha
 `19e79d3-dirty`. Evidence: vitest 351/351, `npm run build` exit 0, full
 `uv run pytest -q` → 1949 passed, 1 skipped, exit 0.
+
+## R115 #494 - the kill was complete; the test's eyesight was not
+
+**Which of the two was it.** The ticket asked not to paper over the flake
+without knowing whether the kill is incomplete. Measured on Windows with a
+probe that ran 64 cancellations and 64 timeouts under eight-way concurrency and
+asked two questions of every killed process: 0 of 128 were still running, and
+the test's own probe called 68 of them alive. The test asked whether
+`OpenProcess` succeeds. It does for a dead process while anyone still holds a
+handle, and asyncio's transport holds one until it is collected.
+`processes._pid_alive` already asked the right question
+(`WaitForSingleObject`), so the tests now use it and the second probe is gone.
+
+**Two defects the investigation did find in `run_captured`.**
+
+- A cancelled command stayed `running` in the `ProcessRegistry` forever: only
+  the timeout path called `finish`.
+- `taskkill` is itself a process with a timeout. When it failed, the timeout
+  path polled for an exit nobody had caused, without end.
+
+**Design.** `_end_tree(proc, registry)` is the one teardown for both paths: kill
+the tree, wait for the exit, close the pipes, record `killed`. If the tree kill
+has not shown up as an exit within `_KILL_GRACE_SECONDS`, the direct child is
+terminated by handle, so the wait always ends. Cancellation awaits it under
+`asyncio.shield`, so the child is reaped before `CancelledError` propagates and
+a test can assert that with no sleep.
+
+**Limit, stated.** The by-handle fallback reaches the direct child only. If
+`taskkill` fails, grandchildren survive; a Windows job object would close that
+and is a larger change than this ticket.

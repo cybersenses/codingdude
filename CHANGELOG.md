@@ -95,6 +95,12 @@
 
 ### Fixed
 
+- **Stopping a command always finishes, and is recorded (#494, R115)**: a
+  cancelled command stayed listed as running forever, and a failed `taskkill`
+  left the timeout path waiting for an exit nobody had caused. Both paths now
+  share one teardown that ends in an observed exit. The flaky kill tests were
+  misreading dead processes as alive; they now ask whether the process exited.
+
 - **The build stamp now speaks about the UI, and a bundle that predates the
   running commit says so (#382, R104)**: `gitSha()` ran `git status --porcelain`
   with no pathspec, so it answered "is the repo clean?" instead of "does this

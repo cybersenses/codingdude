@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """run_captured: shared subprocess capture helper (subprocess-runner dedup)."""
 import asyncio
-import os
+import subprocess
 import sys
 import textwrap
 import time
@@ -23,26 +23,63 @@ from pathlib import Path
 
 import pytest
 
-from codingdude.processes import ProcessRegistry
+from codingdude.processes import ProcessRegistry, _pid_alive
 from codingdude.tools import run_captured
 
 
-def _alive(pid: int) -> bool:
-    """True if `pid` is still a live process (test helper)."""
-    if os.name == 'nt':
-        import ctypes
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, 0, pid)  # QUERY_LIMITED
-        if not handle:
+async def _gone(pid: int, within: float = 10.0) -> bool:
+    """True once `pid` has exited; polls, so it neither races nor guesses.
+
+    `_pid_alive` asks whether the process has *exited*. This file used to ask
+    whether `OpenProcess` succeeds, which stays true for a dead process while
+    anyone (here: asyncio's own transport) still holds a handle to it.
+    """
+    deadline = time.monotonic() + within
+    while _pid_alive(pid):
+        if time.monotonic() >= deadline:
             return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        await asyncio.sleep(0.02)
     return True
+
+
+async def _pid_from(marker: Path, within: float = 20.0) -> int:
+    """The pid a child published at `marker` (written whole, then renamed)."""
+    deadline = time.monotonic() + within
+    while not marker.exists():
+        assert time.monotonic() < deadline, f'{marker.name} was never written'
+        await asyncio.sleep(0.02)
+    return int(marker.read_text())
+
+
+#: A parent whose grandchild publishes its pid at argv[1]; both then sleep.
+TREE_SCRIPT = textwrap.dedent('''
+    import subprocess, sys, time
+    code = (
+        "import os, sys, time, pathlib;"
+        "p = pathlib.Path(sys.argv[1]); t = p.with_suffix('.tmp');"
+        "t.write_text(str(os.getpid())); t.replace(p); time.sleep(60)"
+    )
+    subprocess.Popen([sys.executable, "-c", code, sys.argv[1]])
+    time.sleep(60)
+''')
+
+
+def _tree(tmp_path: Path) -> tuple[list[str], Path]:
+    script = tmp_path / '_tree_parent.py'
+    script.write_text(TREE_SCRIPT)
+    marker = tmp_path / 'gc.pid'
+    return [sys.executable, str(script), str(marker)], marker
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows handle semantics')
+def test_an_exited_process_with_an_open_handle_reads_as_dead():
+    """#494: the probe the kill tests rest on, pinned on the case that fooled
+    the old one - `Popen` still holds the handle of the process it killed."""
+    proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    assert _pid_alive(proc.pid)
+    proc.kill()
+    proc.wait()
+    assert not _pid_alive(proc.pid)
 
 
 @pytest.mark.asyncio
@@ -98,59 +135,64 @@ async def test_run_captured_returns_when_parent_exits_despite_grandchild(
     assert elapsed < 4, f'blocked {elapsed:.1f}s past parent exit'
 
 
-# R30 #61: cancelling run_captured (claims-retry wait_for) must kill the
-# spawned process — otherwise bash + grandchildren survive, hold the pipes,
-# and the worker's Proactor loop can never close (worker exit hang).
-@pytest.mark.asyncio
-async def test_run_captured_cancellation_kills_child(tmp_path: Path):
+# R30 #61 / #494: cancelling run_captured (claims-retry wait_for) must kill the
+# whole tree - otherwise bash + grandchildren survive, hold the pipes, and the
+# worker's Proactor loop can never close (worker exit hang).
+async def test_run_captured_cancellation_kills_the_tree(tmp_path: Path):
     registry = ProcessRegistry(on_event=None)
+    argv, marker = _tree(tmp_path)
     task = asyncio.create_task(run_captured(
-        [sys.executable, '-c', 'import time; time.sleep(30)'],
-        cwd=tmp_path, timeout=60, registry=registry))
-    await asyncio.sleep(0.5)
-    pids = [r['pid'] for r in registry.snapshot()]
-    assert pids, 'child was never registered'
+        argv, cwd=tmp_path, timeout=60, registry=registry))
+    grandchild = await _pid_from(marker)
+    (record,) = registry.snapshot()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.3)
-    assert not any(_alive(p) for p in pids), (
-        'cancelled run_captured left its child alive — this orphans the '
-        'process tree and hangs worker shutdown on Windows')
+    # No wait here: the child is reaped before the cancellation propagates.
+    assert not _pid_alive(record['pid']), 'cancelled command outlived its task'
+    assert await _gone(grandchild), 'cancellation left the grandchild running'
+
+
+async def test_run_captured_cancellation_is_recorded_as_killed(tmp_path: Path):
+    """#494: a cancelled command stayed `running` in the registry forever."""
+    registry = ProcessRegistry(on_event=None)
+    argv, marker = _tree(tmp_path)
+    task = asyncio.create_task(run_captured(
+        argv, cwd=tmp_path, timeout=60, registry=registry))
+    await _pid_from(marker)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (record,) = registry.snapshot()
+    assert record['status'] == 'killed'
 
 
 # R30 #61: the timeout path must kill the whole tree, not just the direct
-# child — a surviving grandchild keeps the pipes open and wedges shutdown.
-@pytest.mark.asyncio
+# child - a surviving grandchild keeps the pipes open and wedges shutdown.
 async def test_run_captured_timeout_kills_grandchild_tree(tmp_path: Path):
-    marker = tmp_path / 'gc.pid'
-    gc_marker = marker.as_posix()  # backslash paths break inside the child's -c source
-    parent = textwrap.dedent(f'''
-        import subprocess, sys, time
-        code = "import os; open({gc_marker!r}, 'w').write(str(os.getpid())); import time; time.sleep(30)"
-        subprocess.Popen([sys.executable, "-c", code])
-
-        def marker_exists():
-            try:
-                open({gc_marker!r})
-                return True
-            except OSError:
-                return False
-
-        deadline = time.time() + 10
-        while not marker_exists() and time.time() < deadline:
-            time.sleep(0.05)
-        time.sleep(30)
-    ''')
-    script = tmp_path / '_tree_parent.py'
-    script.write_text(parent)
-    cap = await run_captured([sys.executable, str(script)],
-                             cwd=tmp_path, timeout=5)
+    argv, marker = _tree(tmp_path)
+    cap = await run_captured(argv, cwd=tmp_path, timeout=5)
     assert cap is None
-    gc_pid = int(marker.read_text().strip())
-    await asyncio.sleep(0.3)
-    assert not _alive(gc_pid), (
+    assert await _gone(await _pid_from(marker)), (
         'timeout killed the direct child but the grandchild tree survived')
+
+
+async def test_run_captured_returns_even_when_the_tree_kill_fails(
+    tmp_path: Path, monkeypatch,
+):
+    """#494: `taskkill` is itself a process with a timeout. When it failed the
+    timeout path waited forever for an exit nobody had caused."""
+    import codingdude.tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, '_kill_tree_sync', lambda pid: None)
+    registry = ProcessRegistry(on_event=None)
+    cap = await asyncio.wait_for(
+        run_captured([sys.executable, '-c', 'import time; time.sleep(60)'],
+                     cwd=tmp_path, timeout=1, registry=registry),
+        timeout=20)
+    assert cap is None
+    (record,) = registry.snapshot()
+    assert await _gone(record['pid'])
 
 
 async def test_run_captured_missing_binary_returns_readable_error(tmp_path: Path):

@@ -200,8 +200,34 @@ def _close_pipes(proc: asyncio.subprocess.Process) -> None:
                 pass
 
 
-async def _kill_tree(pid: int) -> None:
-    await asyncio.to_thread(_kill_tree_sync, pid)
+#: How long a tree kill may take to show up as an exit before the direct child
+#: is terminated by handle instead (#494).
+_KILL_GRACE_SECONDS = 5.0
+
+
+async def _end_tree(
+    proc: asyncio.subprocess.Process, registry: 'ProcessRegistry | None',
+) -> None:
+    """Kill a command's process tree and return once it has exited (#494).
+
+    One teardown for the timeout and the cancellation path, so neither can
+    return with the child unreaped or leave the registry saying `running`.
+    `taskkill` is itself a process that can fail or time out on a loaded
+    machine; the direct child is then terminated by handle, so waiting for its
+    exit always ends.
+    """
+    await asyncio.to_thread(_kill_tree_sync, proc.pid)
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while proc.returncode is None:
+        if time.monotonic() >= deadline:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.sleep(0.05)
+    _close_pipes(proc)
+    if registry is not None:
+        registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
 
 
 class Captured(NamedTuple):
@@ -263,12 +289,7 @@ async def run_captured(
         while proc.returncode is None and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         if proc.returncode is None:
-            await _kill_tree(proc.pid)
-            while proc.returncode is None:
-                await asyncio.sleep(0.05)
-            _close_pipes(proc)
-            if registry is not None:
-                registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
+            await _end_tree(proc, registry)
             return None
 
         # Drain the pipes with a per-read grace window: stop as soon as the
@@ -296,8 +317,7 @@ async def run_captured(
         # the process tree — surviving children hold the pipes and wedge
         # the Windows Proactor loop close, hanging worker shutdown.
         if proc.returncode is None:
-            await asyncio.shield(_kill_tree(proc.pid))
-            _close_pipes(proc)
+            await asyncio.shield(_end_tree(proc, registry))
         raise
 
 
