@@ -90,3 +90,16 @@ async def test_a_review_by_the_backup_says_so(engine, named, monkeypatch):
     text = await engine.review('s')
     assert text.startswith('from spare')
     assert 'spare' in text.splitlines()[-1] and 'broken' in text.splitlines()[-1]
+
+
+def test_a_failure_of_both_models_names_the_causes():
+    """Not "All models from FallbackModel failed (2 sub-exceptions)"."""
+    from pydantic_ai.exceptions import FallbackExceptionGroup
+
+    from codingdude.errors import failure_text
+
+    group = FallbackExceptionGroup('All models from FallbackModel failed', [
+        ConnectionError('server is gone'), ConnectionError('server is gone'),
+        ValueError('no credit')])
+    assert failure_text(group) == 'ConnectionError: server is gone; ValueError: no credit'
+    assert failure_text(ValueError('x')) == 'ValueError: x'

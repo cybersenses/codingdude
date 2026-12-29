@@ -6,15 +6,17 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 31
-commits from `81aa8e6` (`main` and `origin/main`) to `37de080` were written by
+**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 40
+commits from `81aa8e6` (`main` and `origin/main`) to `e193ec1` were written by
 another agent, not by CodingDude. The user wants you to verify the work, close
 the tickets and take it through the push gate. Check it; do not take this
 document's word. It says where to look and what is weak. Measurements and known
 limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
 
 - **Nothing is pushed, merged or closed.** No independent review has been done.
-- 88 files changed, +8,824 / -1,309. Review it per section below, not in one read.
+- About 115 files changed. Review it per section below, not in one read.
+- What is left is yours: the independent review, the push gate, closing. The user
+  decides on merging and pushing.
 - The server you run in may still be `main`. Then your own tools have the old
   behaviour, and `delegate_many` does not exist. Check `git_sha` in `/health`.
 - Three numbers here are **GitHub issues**: 256, 307 and 338. The board tickets
@@ -27,8 +29,8 @@ Run each check as `uv run pytest -q <files>`.
 | Ticket (GitHub) | What changed | Commits | Check | Weak or open |
 | --- | --- | --- | --- | --- |
 | #483 (355) accept on re-run evidence | `acceptance.py`; `apply.py` rolls back on a red gate or a false claim | `9398dd7`, `6553fbd` | `tests/test_acceptance.py tests/test_apply.py` | Claims that are not safe to re-run are only listed. The gate has no baseline: a tree that was already red blames the first change. |
-| #484 (356) one plan, several subagents, one change | `consolidation.py`, `delegate_many` in `tools.py` | `57b6051`, `e6864ff`, `e02e4f2` | `tests/test_consolidation.py` | Children start from `HEAD` and miss uncommitted work. Plans do not survive a restart. |
-| #485 (357) independent grade | `evaluate_consolidation` in `evaluator.py` | `526f80e` | `tests/test_consolidation.py tests/test_evaluator_pass.py` | Depends on the model: Gemma's reviewer missed a broken import. In the Bonsai run the repair after NEEDS_WORK was not graded again. |
+| #484 (356) one plan, several subagents, one change | `consolidation.py`, `delegate_many` in `tools.py` | `57b6051`, `e6864ff`, `e02e4f2` | `tests/test_consolidation.py` | Plans do not survive a restart. Children now start from the tree as it is, uncommitted work included (`c1a291a`). |
+| #485 (357) independent grade | `evaluate_consolidation` in `evaluator.py` | `526f80e` | `tests/test_consolidation.py tests/test_evaluator_pass.py` | Depends on the model: Gemma's reviewer missed a broken import. In the Bonsai run the repair after NEEDS_WORK was not graded again. A grader out of requests lost all it had read until `e193ec1`. |
 | #486 (358) outcomes, refusals, cap | `outcomes.py`, table `delegation_outcomes`, `[delegation] max_parallel` | `963d572`, `53125ce` | `tests/test_delegation_outcomes.py` | The table is new; check that `usage` and its queries are untouched, as the ticket asks. |
 | #487 (359) the probe | `tools/fanout_probe.py`, numbers in ROADMAP R111 and PRD #4 | `7cf248b`, `a6efe56` | Read "The fan-out probe" | **Decide this one yourself.** The window survived (+1,475 tokens against +10,252), but the full comparison is one finished run, with 3 of 4 units landed. The later runs record time and result, not every metric. |
 | #494 (380) kill on Windows | `_end_tree` in `tools.py`; the test helper took an exited process for a live one | `a39c7ae` | `tests/test_run_captured.py`, several times and under load | It was timing dependent, so one green run proves little. |
@@ -36,13 +38,18 @@ Run each check as `uv run pytest -q <files>`.
 ### GitHub issues (open; partly met)
 
 - **256, visual review:** R97 had already done the review. `4d2f63b` only adds a
-  second look at `sample-approval.png`. Two findings stand (faint border, "Revert"
-  too strong). The graphic was not changed. Not ready to close on this alone.
+  second look at `sample-approval.png`. `18c13e2` fixes both findings of that look
+  (faint border, "Revert" too strong) in the screens themselves.
+- **257, architecture and screens:** `18c13e2`. Every panel was opened in a separate
+  copy: 21 panels, no page errors. Four more defects were found and fixed, see R98
+  "Second look". Check: `tools/ui_smoke.py`, and look at the Map and Structure panels.
 - **307, build stamp:** `main` already limited the dirty flag to UI files. `c575eab`
   makes `/health` call the bundle stale only when UI files differ. Nothing
   rebuilds the bundle by itself. Check: `tests/test_ui_stamp.py`.
 - **338, memory archive:** `a835b96` adds the `lossy` flag and `compaction_ratio`
-  (rule 4 only). Check rules 1 to 3 and both tiers against R107 before closing.
+  (rule 4), `18a7dab` the summaries by a model. They run on a model on the user's own PC only, while
+  CodingDude is idle. There is no switch to turn them off. Tried on a copy: 12 of 12
+  real memories got a good summary.
   Check: `tests/test_memory_archive.py`.
 
 ### Changes without a ticket
@@ -62,7 +69,25 @@ Consider tickets for these, so that each has a spec to be reviewed against.
 | **"This run changed no files."** Shown from git's account. No model checks the summary in that case. | `c7a8a80` | `tests/test_post_run_claims.py`, `frontend/src/runs.test.ts` |
 | **Settings screen** replaces the Config panel: a model and thinking level per function, saved at once with Undo. The user approved the design. | `6bc17e6`, `335948f` | `tests/test_config_api.py tests/test_model_catalog.py`, then look at it in the browser |
 
+| **Files that no longer load.** Checked without a model after each run; the agent repairs first. It finds the #374 mistake that two models left behind. | `1ed5c8b` | `tests/test_load_check.py` |
+| **A ticket closes on a PASS or on the user's word**, not on NEEDS_WORK or silence. "Close anyway" is the override. | `1b3aaa1` | `tests/test_ticket_closing.py` |
+| **Backup model for every function.** Only the fallback the user configured, and the chat says when it takes over. | `aa727d0` | `tests/test_function_backup.py` |
+| **What a writing subagent gets.** Edit tools inside its brief, the tree as it is now, its own price on the approval card. | `c1a291a` | `tests/test_delegation_child.py` |
+| **Lookups and ruff for subagents.** `find_definition` and `find_references` for all, also the evaluator and reviewer; new ruff findings go back once. | `a69e3ab` | `tests/test_delegation_child.py tests/test_ast.py` |
+| **A grader out of requests** is asked for its verdict with what it has read, not with nothing. | `e193ec1` | `tests/test_child_recovery.py` |
+
 `31283bf` and `37de080` only repair a test and a line count.
+
+### Good to know
+
+- Turning subagents off does not turn the evaluator off. It is a separate function.
+- The fan-out verdict still weighs only the main agent's window. The subagents'
+  tokens and time are shown beside it and do not decide. That is a choice to discuss.
+- CodeGraph is not given to subagents: from a worktree it answers for the main tree.
+
+### Earlier tickets graded again
+
+@@GRADES@@
 
 ### Evidence
 
@@ -78,8 +103,8 @@ Consider tickets for these, so that each has a spec to be reviewed against.
   left code that does not load.** Three more Gemma runs, on `6553fbd`,
   landed nothing.
 - **Why they broke:** #374's own edits remove a name that `delegation.py` imports,
-  and the targeted gate does not load that module. No check without a model
-  catches this yet. It is the best next improvement.
+  and the targeted gate does not load that module. `load_check.py` (`1ed5c8b`)
+  now finds it.
 - A longer test of `37de080` in a container was being prepared at handover. Ask
   the user for its result.
 
@@ -87,6 +112,8 @@ Consider tickets for these, so that each has a spec to be reviewed against.
 
 Before PRD #4 was updated with the probe numbers, the database was copied to
 `codingdude.db.backup-20261229-083513-before-prd4`, next to the database.
+Before questions 4 and 6 were answered in it, a second copy was made:
+`codingdude.db.backup-20261229-163924-before-prd4-q4-q6`.
 Other backups with that date in the same folder are not from this work.
 
 ### Suggested order

@@ -207,6 +207,16 @@ def failure_roots(exc: BaseException) -> list[BaseException]:
     return roots or [exc]
 
 
+def failure_text(exc: BaseException) -> str:
+    """`Type: message` of what went wrong, each distinct cause once.
+
+    With a backup model armed the group's own message is "All models from
+    FallbackModel failed", which tells the reader nothing.
+    """
+    return '; '.join(dict.fromkeys(
+        f'{type(root).__name__}: {root}' for root in failure_roots(exc)))
+
+
 def output_token_limit_from(exc: BaseException) -> bool:
     """True when the model spent the whole completion allowance and said nothing.
 

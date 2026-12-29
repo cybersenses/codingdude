@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from .ast_tools import reading_tools
 from .db import Database
+from .errors import failure_text
 from .execution import CONSOLIDATION_TRIGGER, NO_VERDICT, ExecutionStore, content_tree
 from .tools import run_captured
 
@@ -293,7 +294,7 @@ class WorkEvaluator:
                 'Grade this change now, then call submit_verdict exactly once.')
         except Exception as exc:  # noqa: BLE001 - a dead grader is not a PASS
             logger.warning('consolidation grading failed', exc_info=True)
-            record = {'summary': f'the grader failed: {type(exc).__name__}: {exc}'}
+            record = {'summary': f'the grader failed: {failure_text(exc)}'}
         grade = {
             'trigger': CONSOLIDATION_TRIGGER,
             'verdict': 'PASS' if record.get('verdict') == 'PASS' else 'NEEDS_WORK',
@@ -380,7 +381,7 @@ class WorkEvaluator:
                 except Exception as exc:  # noqa: BLE001 - silence, by its cause
                     record['summary'] = '; '.join(filter(None, [
                         record.get('summary'),
-                        f'the grader failed: {type(exc).__name__}: {exc}']))
+                        f'the grader failed: {failure_text(exc)}']))
         finally:
             if usage.requests:
                 self._bill(usage)

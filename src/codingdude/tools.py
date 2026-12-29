@@ -1505,11 +1505,12 @@ def build_delegation_toolset(
     def _dead_child(delegation_id: str, function: str | None, exc: Exception,
                     spent) -> DelegationResult:
         from .delegation_result import assemble_result
+        from .errors import failure_text
 
         return assemble_result(
             delegation_id=delegation_id, function=function,
             model=_model_label(_staff(function)[0]), status='aborted',
-            reason=f'{type(exc).__name__}: {exc}',
+            reason=failure_text(exc),
             spend={'requests': spent.requests, 'input_tokens': spent.input_tokens,
                    'output_tokens': spent.output_tokens, 'cost_usd': spent.cost})
 

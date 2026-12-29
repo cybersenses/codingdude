@@ -30,6 +30,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from .config import ThinkingSetting
 from .db import utc_now_iso as _now
+from .errors import failure_text
 from .limits import review_request_limit, spend_limits
 from .review_gate import changed_file_count, collect_review_diff
 
@@ -334,7 +335,7 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
         logger.warning('review pass failed: %s: %s', type(exc).__name__, exc)
         return (
             'REVIEW FAILED — the reviewer did not run '
-            f'({type(exc).__name__}: {exc}). Treat this diff as UNREVIEWED, '
+            f'({failure_text(exc)}). Treat this diff as UNREVIEWED, '
             'never as clean: re-run the review before pushing.'
         )
     output = result.output.strip()

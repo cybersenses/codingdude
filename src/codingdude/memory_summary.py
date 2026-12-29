@@ -118,6 +118,7 @@ async def summarise(model, kind: str, original: str) -> tuple[str, str] | None:
 
     agent = Agent(
         name='memory-summary', model=model, instructions=_INSTRUCTIONS, retries=0,
+        capabilities=[],  # one short request: no history to compact or to cache
         model_settings=ModelSettings(max_tokens=700, timeout=90, thinking=False))
     result = await agent.run(
         f'Kind: {kind}. Keep: {_KEEP[kind]}\n\n<entry>\n'

@@ -36,6 +36,7 @@ from .checkpoints import CheckpointStore
 from .config import Config, ThinkingSetting, parse_thinking
 from .context import ContextManager, _is_loopback
 from .db import Database
+from .errors import failure_text
 from .failover_fit import FitsOwnWindow
 from .load_check import import_problems, listed, new_problems
 from .operator_files import OperatorHalt
@@ -816,7 +817,7 @@ class Engine:
                 # A dead model or the stop file ends the repair, not the run:
                 # its answer stands, and what is broken is said next to it.
                 emit({'type': 'LOAD_CHECK', 'ok': False, 'problems': found,
-                      'repair_failed': f'{type(exc).__name__}: {exc}'})
+                      'repair_failed': failure_text(exc)})
                 break
             usages.append(result.usage)
             self._history.persist(session_id, result.all_messages())
