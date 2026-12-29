@@ -153,9 +153,14 @@ OVERFLOW_PHRASES = (
 )
 
 #: The provider reports the two numbers that make a trim target computable.
-_PROMPT_TOKENS = re.compile(r'prompt \(?(\d+)(?: tokens)?\)?')
+#: Magnitude words it `prompt is too long: 400016 tokens leave no generation
+#: capacity in a 262144-token context`: the window comes before the word.
+_PROMPT_TOKENS = re.compile(
+    r'prompt (?:is too long: )?\(?(\d+)(?: tokens)?\)?'
+)
 _WINDOW_TOKENS = re.compile(
-    r'context(?:\s+(?:window|length))?\s*(?:is|of)?\s*\(?(\d{3,})\)?'
+    r'(?:context(?:\s+(?:window|length))?\s*(?:is|of)?\s*\(?'
+    r'|(?=\d+-token context))(\d{3,})\)?'
 )
 _ANY_TOKENS = re.compile(r'(\d{3,})\s*tokens')
 

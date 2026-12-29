@@ -1598,15 +1598,25 @@ class Engine:
             fraction = min(
                 1.0, max(0.05, cm.history_target / max(1, cm.available)),
             )
-            trimmed, cleared = mechanical_compact(
-                history, cm, keep_budget_fraction=fraction, force=True,
-            )
-            if not cleared:
+            # A thinking run is retried with thinking off (`_run_agent`), which
+            # is a different request whatever the history weighs. So a history
+            # that already fits is left whole: trimming it cannot help. Measured
+            # 2026-12-26: cut to 39,593 real tokens, the retry looped again and
+            # spent 49,256.
+            thinking = cm.answer_floor is not None
+            trimmed, cleared = history, 0
+            if not thinking or estimated_before > cm.history_target:
+                trimmed, cleared = mechanical_compact(
+                    history, cm, keep_budget_fraction=fraction, force=True,
+                )
+            if not cleared and not thinking:
                 return None
-            self._history.persist(session_id, trimmed)
+            if cleared:
+                self._history.persist(session_id, trimmed)
             traced({
                 'type': 'CONTEXT_RETRY',
                 'reason': 'output token limit',
+                **({'thinking': 'off'} if thinking else {}),
                 'target_history': cm.history_target,
                 'answer_floor': cm.completion_floor,
                 'estimated_before': estimated_before,
@@ -1696,6 +1706,15 @@ class Engine:
                 # The overflowing attempt may have opened a text message; close
                 # it so the retry's deltas do not append to a dead one.
                 traced({'type': 'TEXT_MESSAGE_END'})
+            from .errors import output_token_limit_from
+
+            # The model thought until its allowance was gone. Asked the same way
+            # it does so again, so the rest of this run goes without thinking;
+            # the next run is back on the configured level.
+            runaway = (
+                cm is not None and cm.answer_floor is not None
+                and output_token_limit_from(exc)
+            )
             return await self._drive_agent(
                 agent,
                 # A mid-run history already ends with the unanswered request.
@@ -1703,11 +1722,12 @@ class Engine:
                 trimmed or None, traced, cp_holder,
                 persist=persist, stream=stream, usage_limits=usage_limits,
                 usage=usage,
+                model_settings={'thinking': False} if runaway else None,
             )
 
     async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
                            persist=None, stream: bool = True, usage_limits=None,
-                           usage=None):
+                           usage=None, model_settings=None):
         """One pass of the agent loop; `_run_agent` owns retry and events."""
         from pydantic_ai.messages import (
             FunctionToolCallEvent,
@@ -1720,8 +1740,8 @@ class Engine:
 
         emit = traced
         async with agent.iter(prompt, message_history=history or None,
-                              usage_limits=usage_limits,
-                              usage=usage) as run:
+                              usage_limits=usage_limits, usage=usage,
+                              model_settings=model_settings) as run:
             async for node in run:
                 if agent.is_model_request_node(node):
                     if not stream:
