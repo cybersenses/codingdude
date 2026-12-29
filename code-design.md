@@ -3842,3 +3842,25 @@ child and lose at the gate.
   hang that stopped it, so running it again has to stay possible.
 - *Known cost.* The first `uv run` in a child's worktree installs the project
   into its own venv: 26 to 43 s for this repository.
+
+## R111 - an answer that repeats itself is cut off
+
+**What it does.** `RepetitionWatch` sees each part of an answer while it streams.
+When the last 2,000 characters are one fragment of at most 200, it raises
+`RepeatedAnswer`. The main agent and `run_child` ask once more, from the request
+that got no answer, with thinking off if it was on.
+
+**Decisions worth stating.**
+
+- *The text is judged, not the time.* The captured loop was a tool call: nothing
+  was thinking and tokens kept coming, so neither older recovery could see it.
+- *The rule was tried on real output first.* Of 460 logged answer parts it stops
+  the loop, at character 2,200 of 48,721, and nothing else. No tracked file of
+  this repository contains a stretch it would stop.
+- *Real output can still repeat*, a long rule of dashes for one. That costs one
+  more answer, and a second one ends the run with the fragment named.
+- *A child streams now.* `StopRepetition` hooks the event stream, and that makes
+  pydantic-ai stream the run. The spend is unchanged, except that an answer cut
+  off is charged by what had arrived.
+- *Only an exact repeat counts.* A model circling in new words is still left to
+  the answer deadline and the token allowance.

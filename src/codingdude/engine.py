@@ -1694,6 +1694,9 @@ class Engine:
         The retry is deliberately not a loop: a second identical rejection
         means the trim cannot make it fit, and repeating it would spend money
         on a request the provider has already refused.
+
+        An answer that was only repeating itself gets the same one retry, from
+        the request it was answering (`repetition.RepetitionWatch`, R111).
         """
         if stream:
             traced({'type': 'RUN_STARTED'})
@@ -1702,19 +1705,33 @@ class Engine:
         # has already spent requests, so the retry adds to those totals instead
         # of replacing them — otherwise the refused attempt is free in the
         # budget and the per-run ceiling is applied twice.
+        from pydantic_ai import capture_run_messages
         from pydantic_ai.usage import RunUsage
 
+        from .child_run import unanswered
+        from .repetition import RepeatedAnswer
+
         usage = RunUsage()
+        thinking = cm is not None and cm.answer_floor is not None
         try:
-            return await self._drive_agent(
-                agent, prompt, history or None, traced, cp_holder,
-                persist=persist, stream=stream, usage_limits=usage_limits,
-                usage=usage,
-            )
+            with capture_run_messages() as messages:
+                return await self._drive_agent(
+                    agent, prompt, history or None, traced, cp_holder,
+                    persist=persist, stream=stream, usage_limits=usage_limits,
+                    usage=usage,
+                )
         except Exception as exc:
-            if on_overflow is None:
+            repeated = isinstance(exc, RepeatedAnswer)
+            if repeated:
+                # Not the persisted history: that one lacks the results of the
+                # last tools, and they would run a second time.
+                trimmed = unanswered(messages)
+                traced({'type': 'CONTEXT_RETRY', 'reason': str(exc),
+                        **({'thinking': 'off'} if thinking else {})})
+            elif on_overflow is None:
                 raise
-            trimmed = on_overflow(exc)
+            else:
+                trimmed = on_overflow(exc)
             if trimmed is None:
                 raise
             if stream:
@@ -1726,10 +1743,7 @@ class Engine:
             # The model thought until its allowance was gone. Asked the same way
             # it does so again, so the rest of this run goes without thinking;
             # the next run is back on the configured level.
-            runaway = (
-                cm is not None and cm.answer_floor is not None
-                and output_token_limit_from(exc)
-            )
+            runaway = thinking and (repeated or output_token_limit_from(exc))
             return await self._drive_agent(
                 agent,
                 # A mid-run history already ends with the unanswered request.
@@ -1753,6 +1767,8 @@ class Engine:
             TextPartDelta,
         )
 
+        from .repetition import RepetitionWatch
+
         emit = traced
         async with agent.iter(prompt, message_history=history or None,
                               usage_limits=usage_limits, usage=usage,
@@ -1762,8 +1778,10 @@ class Engine:
                     if not stream:
                         continue
                     emit({'type': 'TEXT_MESSAGE_START', 'role': 'assistant'})
+                    watch = RepetitionWatch()
                     async with node.stream(run.ctx) as node_stream:
                         async for event in node_stream:
+                            watch.see(event)
                             if isinstance(event, PartStartEvent) and isinstance(
                                 event.part, TextPart
                             ):

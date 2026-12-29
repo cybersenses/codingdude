@@ -20,6 +20,7 @@ process. Only the children's *model* is scripted: it runs the command its task
 names.
 """
 
+import inspect
 import re
 import subprocess  # nosec B404 - test fixture spawns git only, argv list
 import sys
@@ -98,6 +99,31 @@ def child_model():
                     f'{{"claim": "{re.search("DO (.+)", prompt).group(1)}"}}\n```')])
 
     return scripted(fn)
+
+
+def streamed(respond):
+    """A stream function saying what `respond` returns, async or not. A child always
+    streams, so its loop can be seen while it is still writing."""
+    from pydantic_ai.exceptions import OutputTokenLimitExceeded
+    from pydantic_ai.messages import ThinkingPart
+    from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall
+
+    async def stream(messages, info):
+        response = respond(messages, info)
+        if inspect.isawaitable(response):
+            response = await response
+        for i, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {i: DeltaToolCall(name=part.tool_name,
+                                        json_args=part.args_as_json_str())}
+            elif isinstance(part, ThinkingPart):
+                yield {i: DeltaThinkingPart(content=part.content)}
+            else:
+                yield part.content
+        if response.finish_reason == 'length':
+            raise OutputTokenLimitExceeded('Model token limit exceeded')
+
+    return stream
 
 
 def set_to(name: str, value: int) -> str:

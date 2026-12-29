@@ -27,7 +27,7 @@ import re
 import time
 
 import pytest
-from fleet import Fleet, child_model, make_repo, set_to
+from fleet import Fleet, child_model, make_repo, set_to, streamed
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import OutputTokenLimitExceeded
 from pydantic_ai.messages import (
@@ -59,7 +59,8 @@ def short_deadline(monkeypatch):
 
 
 def runaway() -> ModelResponse:
-    return ModelResponse(parts=[ThinkingPart(content='loop ' * 50)],
+    return ModelResponse(parts=[ThinkingPart(
+        content=' '.join(f'loop{i}' for i in range(700)))],
                          finish_reason='length',
                          usage=RequestUsage(input_tokens=10, output_tokens=700))
 
@@ -87,7 +88,7 @@ class Trouble:
             return good(messages, info)
 
         self.model = FunctionModel(
-            respond, model_name=GEMMA, profile={
+            respond, stream_function=streamed(respond), model_name=GEMMA, profile={
                 'supports_thinking': True, 'thinking_enabled_by_default': True})
 
     def stuck_requests(self):
@@ -165,7 +166,7 @@ async def test_a_child_asks_for_no_more_than_the_model_can_write(
         seen.append((info.model_settings or {}).get('max_tokens'))
         return ModelResponse(parts=[TextPart(content='ok')])
 
-    model = FunctionModel(respond, model_name=GEMMA)
+    model = FunctionModel(respond, stream_function=streamed(respond), model_name=GEMMA)
     models = SimpleNamespace(
         main='x:other', max_tokens=configured, context_limit=None,
         context_limits={}, compact_per_request=True)
@@ -198,7 +199,7 @@ async def test_a_prompt_that_takes_long_to_read_gets_longer(monkeypatch):
         await asyncio.sleep(0.6)
         return ModelResponse(parts=[TextPart(content='ok')])
 
-    model = FunctionModel(respond, model_name=GEMMA)
+    model = FunctionModel(respond, stream_function=streamed(respond), model_name=GEMMA)
     models = SimpleNamespace(
         main='x:other', max_tokens=None, context_limit=None,
         context_limits={}, compact_per_request=True)
@@ -216,7 +217,8 @@ async def test_a_prompt_that_takes_long_to_read_gets_longer(monkeypatch):
 
 
 def _agent(respond, **kw):
-    model = FunctionModel(respond, profile={'supports_thinking': True})
+    model = FunctionModel(respond, stream_function=streamed(respond),
+                          profile={'supports_thinking': True})
     return Agent(model, capabilities=[child_run.AnswerLimits()], **kw)
 
 
@@ -316,7 +318,7 @@ async def test_a_stuck_grader_still_gives_a_grade(repo, db, short_deadline):
 
     grader = WorkEvaluator(
         db=db, workdir=repo, db_session=db.create_session(repo), thinking='low',
-        model=FunctionModel(respond, model_name=GEMMA,
+        model=FunctionModel(respond, stream_function=streamed(respond), model_name=GEMMA,
                             profile={'supports_thinking': True}))
     fleet = Fleet(repo, grader=grader)
     await fleet.run(await fleet.plan('alpha', 'beta'),

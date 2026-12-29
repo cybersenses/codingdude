@@ -34,6 +34,8 @@ from pydantic_ai import capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.settings import ModelSettings
 
+from .repetition import RepeatedAnswer, StopRepetition
+
 logger = logging.getLogger(__name__)
 
 #: Seconds one answer may take, the client's own resends included. The number
@@ -83,7 +85,8 @@ class AnswerLimits(AbstractCapability[Any]):
 
 async def child_guards(models, model, toolsets, prompt: str, *,
                        thinking) -> list:
-    """The main agent's context guard, sized for this child, plus `AnswerLimits`.
+    """The main agent's context guard, sized for this child, plus `AnswerLimits`
+    and `StopRepetition`.
 
     The guard compacts a history that outgrows the child's window and holds an
     answer to the room that is left. The size asked for is the configured one,
@@ -106,40 +109,47 @@ async def child_guards(models, model, toolsets, prompt: str, *,
         AnswerLimits(
             getattr(models, 'max_tokens', None) or completion_limit_for(name),
             cm),
+        StopRepetition(),
         *context_capabilities(
             cm, per_request=getattr(models, 'compact_per_request', True)),
     ]
+
+
+def unanswered(messages) -> list:
+    """What a run had said and done up to the request that got no answer."""
+    from pydantic_ai.messages import ModelResponse
+
+    history = list(messages)
+    while history and isinstance(history[-1], ModelResponse):
+        history.pop()  # the answer that never became one
+    return history
 
 
 async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
                     on_retry: Callable[[Exception], None] | None = None):
     """`agent.run`, continued once when an answer gets stuck.
 
-    Stuck is an answer past its deadline, or a thinking model that spent its
-    whole allowance and said nothing. The run goes on from the request that was
+    Stuck is an answer past its deadline, one that only repeats itself, or a
+    thinking model that spent its whole allowance and said nothing. The run goes on from the request that was
     never answered, so tool calls already made are not made again, and without
     thinking when it was on: asked the same way, a runaway runs away again. One
     accumulator and one set of limits cover both attempts. A second stuck answer
     stands, and so does any other failure.
     """
-    from pydantic_ai.messages import ModelResponse
-
     from .errors import output_token_limit_from
 
     with capture_run_messages() as messages:
         try:
             return await agent.run(prompt, usage=usage, usage_limits=usage_limits)
         except Exception as exc:
-            if not (isinstance(exc, StuckAnswer)
+            if not (isinstance(exc, (StuckAnswer, RepeatedAnswer))
                     or (thinking and output_token_limit_from(exc))):
                 raise
             logger.warning('subagent %s: %s; continuing%s', agent.name, exc,
                            ' with thinking off' if thinking else '')
             if on_retry is not None:
                 on_retry(exc)
-    history = list(messages)
-    while history and isinstance(history[-1], ModelResponse):
-        history.pop()  # the answer that never became one
+    history = unanswered(messages)
     return await agent.run(
         None if history else prompt, message_history=history or None,
         usage=usage, usage_limits=usage_limits,

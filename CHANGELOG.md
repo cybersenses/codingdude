@@ -34,6 +34,11 @@
   the first request, summarises from both ends of the old conversation (48,000
   characters, was the first 8,000), and carries on if the summary fails.
 
+- **An answer that only repeats itself is stopped within seconds (R111)**: once
+  the last 2,000 characters are one short fragment, the answer is cut off and
+  asked for once more, for the main agent and for subagents. Subagents stream
+  their answers now. The local gemma-4-12B wrote ` /c` for 372 s before this.
+
 - **Subagents of a group prove their work with the project's own gate (R111)**:
   the main agent could hand them the whole test suite, which never fitted the
   300 s one command gets. On ticket 374 three quarters of two runs went on
