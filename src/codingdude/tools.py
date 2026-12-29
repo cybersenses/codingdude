@@ -1886,9 +1886,10 @@ def build_delegation_toolset(
         out and named. What landed is graded by a reviewer that built none of
         it. The answer is a single summary with the grade, the evidence and
         the price. `function` (architect, coder, debugger, designer or
-        researcher) staffs every subagent. `acceptance` is a quick command each
-        subagent can run to prove its own unit, not the whole suite; when the project declares no gate
-        it is also the gate, so it must exit 0 after every single change.'''
+        researcher) staffs every subagent. A gate the project
+        declares is what every subagent proves its unit with. Without one that
+        is `acceptance`: a quick command, never the whole suite, that exits 0
+        after every single change.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal('; '.join(tasks), function)
         from pydantic_ai.usage import RunUsage
@@ -1944,7 +1945,9 @@ def build_delegation_toolset(
                     usages[i], share, ids[i], tasks[i] + contract,
                     write=True, function=function,
                     files_in_scope=list(unit.files),
-                    acceptance=acceptance.strip() or gate.command,
+                    # What judges the change when it lands, so the project's own
+                    # check wins here too over a suite the main agent named.
+                    acceptance=gate.command,
                     partition=(f'unit {i + 1} of {len(tasks)}: '
                                + ', '.join(unit.files)
                                + '. Other specialists own the rest.'),

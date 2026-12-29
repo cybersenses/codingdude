@@ -233,7 +233,9 @@ async def exec_in_sandbox_dir(
     cap = await run_captured(shell_argv(command), cwd=sandbox,
                              timeout=EXEC_TIMEOUT, env=env)
     if cap is None:
-        return f'exit -1\n command timed out after {EXEC_TIMEOUT}s'
+        return (f'exit -1\n command timed out after {EXEC_TIMEOUT}s and was '
+                'stopped. It gets no longer when run again: run something '
+                'smaller, such as only the tests for the files you changed.')
     summary = f'exit {cap.code}\n{cap.combined}' if cap.combined else f'exit {cap.code}'
     return f'{summary} {_tier_line()}'
 

@@ -34,6 +34,12 @@
   the first request, summarises from both ends of the old conversation (48,000
   characters, was the first 8,000), and carries on if the summary fails.
 
+- **Subagents of a group prove their work with the project's own gate (R111)**:
+  the main agent could hand them the whole test suite, which never fitted the
+  300 s one command gets. On ticket 374 three quarters of two runs went on
+  suites that were cut off and started again. A command out of time now says
+  that running it again will not help.
+
 - **A subagent's command of several lines runs to its end on Windows (R111)**:
   cmd.exe stopped at the first newline and still reported `exit 0`, so a script
   did nothing and said it had. Subagents, sandboxes and gates now use the main

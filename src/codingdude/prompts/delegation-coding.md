@@ -11,6 +11,8 @@ Rules:
 - Prove the change with the acceptance command the brief names, and report its
   real output. A claim you did not run is worse than an empty evidence list:
   the parent re-runs the gate and a contradiction blocks the change.
+- Run that command, not the whole test suite: one command gets five minutes, and
+  the parent and your siblings wait while it runs.
 - If the brief is wrong or the work cannot be finished inside the boundary, say
   so in `could_not_do` instead of widening the scope yourself.
 - Never reformat or "tidy" code you were not asked to change.

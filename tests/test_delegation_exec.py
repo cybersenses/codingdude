@@ -273,3 +273,16 @@ async def test_a_command_of_several_lines_runs_to_its_last_line(tmp_path):
     assert (box / 'made.txt').read_text() == 'done'
     assert said.split()[:2] == ['exit', '0']
     assert '2' in said and 'single quoted last' in said
+
+
+async def test_a_command_out_of_time_says_what_to_do_instead(tmp_path, monkeypatch):
+    """Told only that it timed out, a child ran the same suite four times."""
+    from codingdude import sandbox
+    from codingdude.worktrees import WORKTREE_DIRNAME
+
+    monkeypatch.setattr(sandbox, 'EXEC_TIMEOUT', 1)
+    (tmp_path / WORKTREE_DIRNAME / 'box').mkdir(parents=True)
+    said = await sandbox.exec_in_sandbox_dir(tmp_path, 'box', 'sleep 20')
+    assert said.startswith('exit -1')
+    assert 'timed out after 1s' in said
+    assert 'again' in said and 'smaller' in said

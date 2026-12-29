@@ -3825,3 +3825,20 @@ the advertised completion cap.
   and in another shell single quotes alone make a true claim false.
 - *Always bash, whatever `[shell].default` says.* Models write bash unasked. Git
   brings it on Windows, and without git there is no worktree to run in.
+
+## R111 - a group's children run the gate they are judged by
+
+**What it does.** `delegate_many` gives each child the command
+`resolve_gate_command` chose: the project's `[fleet].gate`, else the brief's
+`acceptance`, else the project default. The brief's command used to win for the
+child and lose at the gate.
+
+**Decisions worth stating.**
+
+- *Measured before it was changed.* In two runs of ticket 374 the model answered
+  for 22% and 23% of the time. Children running the full suite were 75% and 72%,
+  and ten of those commands ended at the 300 s limit with nothing learned.
+- *A command out of time is told so, not refused.* A child may have fixed the
+  hang that stopped it, so running it again has to stay possible.
+- *Known cost.* The first `uv run` in a child's worktree installs the project
+  into its own venv: 26 to 43 s for this repository.

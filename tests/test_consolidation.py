@@ -234,6 +234,25 @@ async def test_a_plan_wide_acceptance_does_not_judge_one_unit(repo):
     assert (fleet.value('alpha'), fleet.value('beta')) == ('2', '3')
 
 
+async def test_children_prove_their_work_with_the_projects_gate(repo):
+    """Measured on ticket 374: the main agent handed every child the whole test
+    suite. It never fitted the time one command gets, so three quarters of two
+    runs went on suites that were cut off and started again."""
+    prompts = []
+    good = child_model().function
+
+    def seen(messages, info):
+        prompts.append(str(messages[0].parts[-1].content))
+        return good(messages, info)
+
+    fleet = Fleet(repo, model=scripted(seen))
+    await fleet.run(await fleet.plan('alpha', 'beta'),
+                    [set_to('alpha', 2), set_to('beta', 3)],
+                    acceptance='uv run pytest -q')
+    assert prompts and all(GATE in p for p in prompts)
+    assert not any('uv run pytest -q' in p for p in prompts)
+
+
 # --- graded by something that did not build it (R111 DE-8, #485) -------------
 
 
