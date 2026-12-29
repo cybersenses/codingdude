@@ -22,6 +22,7 @@ import { resolveModelSend } from './modelpick'
 import { clearPendingPrompts } from './askUser'
 import { pendingArtifacts, emittedArtifacts } from './artifacts'
 import { parseRevealArgs } from './citations'
+import { changedNoFiles } from './runs'
 
 // Chrome (fixed surfaces) and panels (dockable in P1). App keeps only the
 // session/SSE state machine and the layout; every visible surface lives in
@@ -68,6 +69,8 @@ export default function App() {
   const [artifactsAll, setArtifactsAll] = useState([])
   const [focusDiffTab, setFocusDiffTab] = useState(0)
   const [status, setStatus] = useState('idle')
+  // The session whose last run changed no files, by git's account and not the model's.
+  const [unchangedSession, setUnchangedSession] = useState(null)
   const [srv, setSrv] = useState(null)
   const [theme, setTheme] = useState(() =>
     localStorage.getItem('cd-theme') === 'light' ? 'light' : 'dark'
@@ -537,6 +540,7 @@ export default function App() {
                   : ev.type === 'WORKER_HALTED' ? 'stopped' : 'finished',
               )
               if (ev.type === 'RUN_ERROR') setError(ev.message || 'run error')
+              setUnchangedSession(changedNoFiles(ev) ? activeSession : null)
               es.close()
               attachedRunRef.current = null
               setStreaming(false)
@@ -702,6 +706,7 @@ export default function App() {
     suggestMode,
     onEditRevert,
     runId: runRef.current,
+    changedNothing: unchangedSession !== null && unchangedSession === activeSession,
   }
   const footerProps = {
     activeSession,

@@ -45,3 +45,9 @@ export function pickRunId(
   const keys = Object.keys(groups)
   return keys.length ? keys[0] : null
 }
+
+/** True only when git says the finished run changed nothing; an event that
+ * does not know (no git, a long run on its own branch) is not a no. */
+export function changedNoFiles(ev: TraceEvent): boolean {
+  return ev.type === 'RUN_FINISHED' && ev.files_changed === false
+}

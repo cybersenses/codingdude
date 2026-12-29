@@ -170,6 +170,10 @@ async def _finish_run(engine, args, on_event, outcome=None, exc=None) -> int:
         # Only after persistence: the UI reading messages must see
         # the full exchange when RUN_FINISHED lands.
         terminal = {'type': 'RUN_FINISHED'}
+        # The summary is the model's word; this is git's.
+        changed = getattr(outcome, 'files_changed', None)
+        if changed is not None:
+            terminal['files_changed'] = changed
         end_status, end_code = 'completed', 0
     # R31: durable run end-state — a bounce after this point still leaves a
     # terminal status in the DB, not a phantom 'running' row.

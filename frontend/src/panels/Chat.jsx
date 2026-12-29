@@ -41,7 +41,7 @@ function CiteLink({ href, children }) {
 
 // R59 P0: moved verbatim out of App.jsx. Becomes the `chat` panel in P1; the
 // prompt row is a separate panel (Prompt.jsx).
-export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId }) {
+export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing }) {
   // R67 #254: stick-to-bottom autoscroll. The old bottomRef.scrollIntoView()
   // fired on EVERY messages change - i.e. on every streaming delta - and
   // yanked the scroller to the bottom no matter where the user had scrolled
@@ -111,6 +111,9 @@ export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggest
             )}
           </div>
         ))}
+        {changedNothing && !streaming && (
+          <div className="text-xs text-ink-muted">This run changed no files.</div>
+        )}
         {streaming && (
           <button
             className="rounded border border-danger/60 px-2 py-1 text-xs text-danger hover:bg-danger/20"

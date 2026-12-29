@@ -49,6 +49,10 @@
   the first request, summarises from both ends of the old conversation (48,000
   characters, was the first 8,000), and carries on if the summary fails.
 
+- **The chat says when a run changed no files (R111)**: "This run changed no
+  files." under the answer, by git's account and not the model's. Without git,
+  and for a long run on its own branch, nothing is shown.
+
 - **An answer that only repeats itself is stopped within seconds (R111)**: once
   the last 2,000 characters are one short fragment, the answer is cut off and
   asked for once more, for the main agent and for subagents. Subagents stream

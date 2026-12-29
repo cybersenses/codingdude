@@ -216,6 +216,9 @@ class RunOutcome:
     # #297 DE-3: the degraded-tier summary line (None on container tier —
     # every exec result already carries the tier line).
     lane_note: str | None = None
+    #: Did the run change files in the workdir? None when nobody can say: no
+    #: git, or a long run, whose work is on its own branch.
+    files_changed: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +233,32 @@ class PhaseTransition:
     model: Model | None = None
     thinking: ThinkingSetting | None = None
     overlay: str | None = None
+
+
+def tree_state(workdir: Path) -> str | None:
+    """A fingerprint of every file git does not ignore; None without git.
+
+    Wider than `Engine._diff_fingerprint`, which arms the claims audit: a new
+    file and a commit count here as well, because this one is told to the user.
+    """
+    import hashlib
+    import subprocess
+
+    digest = hashlib.sha256()
+    try:
+        for args in (['rev-parse', 'HEAD'], ['diff', 'HEAD'],
+                     ['ls-files', '-z', '--others', '--exclude-standard']):
+            out = subprocess.run(['git', *args], cwd=workdir, capture_output=True,
+                                 timeout=30)
+            if out.returncode != 0:
+                return None
+            digest.update(out.stdout + b'\0')
+        for name in filter(None, out.stdout.split(b'\0')):
+            stat = (workdir / os.fsdecode(name)).stat()
+            digest.update(f'{stat.st_size} {stat.st_mtime_ns}\n'.encode())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return digest.hexdigest()
 
 
 def _ends_with_pending_request(messages) -> bool:
@@ -786,6 +815,7 @@ class Engine:
         # arm the gate for a turn that changed nothing or miss the tail's
         # revert. Off-loop is the win that matters here; overlap is not.
         diff_before = await asyncio.to_thread(self._diff_fingerprint, workdir)
+        tree_before = await asyncio.to_thread(tree_state, workdir)
         run_touched: list[str] = []
 
         # #297 DE-3: the long-run lane — one container-tier sandbox when
@@ -913,6 +943,7 @@ class Engine:
             approvals=approvals, fix_loop=fix_loop, test_command=test_command,
             max_test_iterations=max_test_iterations, emit=emit, traced=traced,
             started=started, lane=lane, diff_before=diff_before,
+            tree_before=tree_before,
             run_touched=run_touched, spend_ledger=spend_ledger,
         )
 
@@ -1419,6 +1450,7 @@ class Engine:
         started,
         lane=None,
         diff_before: str,
+        tree_before: str | None = None,
         run_touched: list | None = None,
         spend_ledger=None,
     ) -> RunOutcome:
@@ -1469,6 +1501,10 @@ class Engine:
         # thread, not the event loop (review finding on b3817ad).
         diff_after = await asyncio.to_thread(self._diff_fingerprint, workdir)
         run_changed = bool(run_touched) or diff_after != diff_before
+        tree_after = await asyncio.to_thread(tree_state, workdir)
+        files_changed = None
+        if lane is None and tree_before and tree_after:
+            files_changed = bool(run_touched) or tree_after != tree_before
         # Post-run passes (extraction + claims audit) run in the background:
         # RUN_FINISHED must not wait ~90s on them (user friction). The next
         # turn drains them before its prompt is assembled, so extraction
@@ -1483,6 +1519,7 @@ class Engine:
             output=result.output,
             model_name=prepared.model_name,
             lane_note=lane.summary_note() if lane is not None else None,
+            files_changed=files_changed,
         )
 
     async def _post_run_tail(self, session_id: str, result, workdir, approvals,

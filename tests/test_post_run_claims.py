@@ -22,6 +22,7 @@ drain bound + post-run phase markers), and #310 (run-scoped audit gating).
 
 import asyncio
 
+import pytest
 from helpers import scripted
 from pydantic_ai.messages import (
     ModelMessage,
@@ -697,3 +698,54 @@ async def test_audit_evidence_window_is_bounded_and_recent(tmp_path, db, home):
     assert 'marker0' not in prompt, (
         'the cap must actually bound the evidence window'
     )
+
+
+# --- "this run changed no files" (R111) --------------------------------------
+
+
+@pytest.mark.parametrize('make, does, changed', [
+    (git_workdir_clean, None, False),
+    (git_workdir_with_diff, None, False),
+    (git_workdir_clean, {'path': 'made.txt', 'content': 'x\n'}, True),
+])
+async def test_a_run_says_whether_it_changed_files(
+        tmp_path, db, home, make, does, changed):
+    """Seen on ticket 374: a run whose only edit never happened still ended in
+    "the requested changes have been completed"."""
+    model = (tool_run_model('write_file', does) if does
+             else run_model('The requested changes have been completed.'))
+    engine = Engine(config=load_config(), db=db)
+    outcome = await engine.run(prompt='do it', workdir=make(tmp_path), model=model,
+                               emit=lambda e: None)
+    await engine.drain_post_run()
+    assert outcome.files_changed is changed
+
+
+async def test_without_git_a_run_does_not_claim_to_know(tmp_path, db, home):
+    engine = Engine(config=load_config(), db=db)
+    plain = tmp_path / 'plain'
+    plain.mkdir()
+    outcome = await engine.run(prompt='do it', workdir=plain,
+                               model=run_model('done'), emit=lambda e: None)
+    await engine.drain_post_run()
+    assert outcome.files_changed is None
+
+
+@pytest.mark.parametrize('step', ['new', 'again', 'commit'])
+def test_changes_git_diff_does_not_show_still_count(tmp_path, step):
+    """A new file, an untracked one written again, and a commit."""
+    import subprocess
+
+    from codingdude.engine import tree_state
+
+    w = _git_repo(tmp_path)
+    if step != 'new':
+        (w / 'new.txt').write_text('one\n')
+    before = tree_state(w)
+    assert before is not None and tree_state(w) == before
+    if step == 'commit':
+        for args in (['add', '.'], ['commit', '-m', 'more']):
+            subprocess.run(['git', *args], cwd=w, check=True, capture_output=True)
+    else:
+        (w / 'new.txt').write_text('one two\n')
+    assert tree_state(w) != before
