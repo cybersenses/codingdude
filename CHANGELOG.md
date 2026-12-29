@@ -19,6 +19,10 @@
 
 ### Fixed
 
+- **The backup model covers every job**: a helper, specialist, evaluator or
+  reviewer whose model does not answer goes on with the backup you chose in
+  Settings, and the chat names both models. Before, only your main model had one.
+  "No backup" now holds for every job.
 - **The architecture map shows your own code (#257)**: folders above 40 files,
   readable, and in a quarter of the time. It says "Loading…" instead of "No
   source files yet" while it works.

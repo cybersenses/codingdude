@@ -119,6 +119,18 @@ def _failover_on(exc: Exception,
     return True
 
 
+class WithBackup(FallbackModel):
+    """A function's own model, with the configured backup behind it.
+
+    It keeps the name of the function's model: budgets, records and warnings are
+    about that one. Spend is priced by the model that answered.
+    """
+
+    @property
+    def model_name(self) -> str:
+        return self.models[0].model_name
+
+
 def _zai_fallback(model_name: str, base_url: str | None) -> Model:
     """Build the ZAI fallback model, optionally pointed at a custom endpoint."""
     from openai import AsyncOpenAI
@@ -371,9 +383,10 @@ class Engine:
         fallback_name = fallback or self._config.models.fallback
         base_url = self._config.models.fallback_base_url
         providers = self._config.providers
-        if isinstance(primary, str) and primary == fallback_name:
-            # "No backup" in Settings: failing over to the model that just
-            # failed would only repeat the request.
+        if isinstance(primary, str) and (
+                primary == fallback_name or not (fallback or self._has_backup())):
+            # Failing over to the model that just failed would only repeat the
+            # request.
             return _model_from_name(primary, base_url, providers)
         # The fallback is a safety net: build the primary first (its failure
         # is a real error), then the fallback — a fallback that cannot be
@@ -390,16 +403,45 @@ class Engine:
             )
             # The run is budgeted for the primary's window; the fallback trims
             # to its own when it is the one that serves a request.
-            return FallbackModel(
-                primary_model,
-                FitsOwnWindow(
-                    fallback_model, self._config.models, self._note_fitted),
-                fallback_on=lambda exc: _failover_on(exc, self._note_failover),
-            )
+            return self._chain(FallbackModel, primary_model, fallback_model)
         except Exception as exc:  # noqa: BLE001 — any fallback-construction failure
             logger.warning(
                 'fallback model unavailable (%s); running without failover', exc)
             return primary_model
+
+    def _has_backup(self) -> bool:
+        """Settings writes "No backup" as the main model being its own."""
+        return self._config.models.fallback != self._config.models.main
+
+    def _chain(self, kind: type[FallbackModel], primary: Model, backup: Model) -> Model:
+        return kind(
+            primary,
+            FitsOwnWindow(backup, self._config.models, self._note_fitted),
+            fallback_on=lambda exc: _failover_on(
+                exc, lambda e: self._note_failover(
+                    e, primary.model_name, backup.model_name)),
+        )
+
+    def function_model(self, name: str) -> Model:
+        """The model a function names, with the configured backup behind it.
+
+        Only the main chain had one, so a helper or an evaluator whose model was
+        down failed its job while the backup sat idle. The jobs around a run
+        (memory extraction, summaries) keep none: they have a fallback of their
+        own, and must not spend on a paid model with nobody watching.
+        """
+        lineup = self._config.models
+        model = _model_from_name(
+            name, lineup.fallback_base_url, self._config.providers)
+        if not self._has_backup() or name == lineup.fallback:
+            return model
+        try:
+            backup = _model_from_name(
+                lineup.fallback, lineup.fallback_base_url, self._config.providers)
+        except Exception as exc:  # noqa: BLE001 - a missing safety net is no error
+            logger.warning('no backup for %s: %s', name, exc)
+            return model
+        return self._chain(WithBackup, model, backup)
 
     @property
     def extraction_model(self) -> Model | None:
@@ -427,8 +469,18 @@ class Engine:
         from .tracing import configure_tracing
 
         configure_tracing(self._config, session_id=session_id)
-        findings = await self.review_diff(session_id)
-        return findings or 'CLEAN — no findings'
+        takeovers: list[dict] = []
+        self._failover_sink = takeovers.append
+        try:
+            findings = await self.review_diff(session_id)
+        finally:
+            self._failover_sink = None
+        findings = findings or 'CLEAN — no findings'
+        used = next((e for e in takeovers if e['type'] == 'MODEL_FAILOVER'), None)
+        if used:
+            findings += (f"\n\n(Reviewed by the backup model {used['backup']}: "
+                         f"{used['model']} did not answer.)")
+        return findings
 
     def _build_subagent_model(self) -> Model | None:
         """The cheap model Subagents run on; None if its provider isn't configured.
@@ -437,11 +489,7 @@ class Engine:
         the subagent/extraction slots exactly as they do for the main run.
         """
         try:
-            return _model_from_name(
-                self._config.models.subagent,
-                self._config.models.fallback_base_url,
-                self._config.providers,
-            )
+            return self.function_model(self._config.models.subagent)
         except Exception as exc:  # noqa: BLE001 — missing credentials etc.
             logger.warning('subagent model unavailable (%s); delegation disabled', exc)
             return None
@@ -455,9 +503,7 @@ class Engine:
         entry = self._config.models.functions.get('evaluator')
         if entry is not None and entry.model:
             try:
-                return _model_from_name(
-                    entry.model, self._config.models.fallback_base_url,
-                    self._config.providers)
+                return self.function_model(entry.model)
             except Exception as exc:  # noqa: BLE001 — missing credentials etc.
                 logger.warning(
                     'evaluator model unavailable (%s); reviewing on the '
@@ -589,7 +635,8 @@ class Engine:
         if self._failover_sink is not None:
             self._failover_sink(event)
 
-    def _note_failover(self, exc: Exception) -> None:
+    def _note_failover(self, exc: Exception, model: str = 'the model',
+                       backup: str = 'the backup model') -> None:
         """Record that a request went to the fallback, not the primary (R111).
 
         A failover is invisible by construction: `FallbackModel` swallows the
@@ -606,12 +653,14 @@ class Engine:
         from .errors import context_overflow_from, output_token_limit_from
 
         text = str(exc).strip() or type(exc).__name__
-        logger.warning('failed over to the fallback model: %s', text[:400])
+        logger.warning('%s failed, using the backup %s: %s', model, backup, text[:400])
         sink = self._failover_sink
         if sink is None:
             return
         sink({
             'type': 'MODEL_FAILOVER',
+            'model': model,
+            'backup': backup,
             'error': text[:400],
             'error_type': type(exc).__name__,
             # The two spent-window shapes never reach the fallback
@@ -992,14 +1041,18 @@ class Engine:
             if lane is not None:
                 await lane.cleanup()
 
-        return await self._finalize_run(
-            session_id, workdir, result, prepared, agent_spec,
-            approvals=approvals, fix_loop=fix_loop, test_command=test_command,
-            max_test_iterations=max_test_iterations, emit=emit, traced=traced,
-            started=started, lane=lane, diff_before=diff_before,
-            tree_before=tree_before, load_before=load_before,
-            run_touched=run_touched, spend_ledger=spend_ledger,
-        )
+        self._failover_sink = traced  # the repair turns are still this run
+        try:
+            return await self._finalize_run(
+                session_id, workdir, result, prepared, agent_spec,
+                approvals=approvals, fix_loop=fix_loop, test_command=test_command,
+                max_test_iterations=max_test_iterations, emit=emit, traced=traced,
+                started=started, lane=lane, diff_before=diff_before,
+                tree_before=tree_before, load_before=load_before,
+                run_touched=run_touched, spend_ledger=spend_ledger,
+            )
+        finally:
+            self._failover_sink = None
 
     def _detect_phase(
         self, session_id: str, workdir: Path,
@@ -1031,10 +1084,7 @@ class Engine:
         if resolved is None or spec is None:  # pragma: no cover - registry
             return None
         model_name, thinking_str = resolved
-        model = _model_from_name(
-            model_name, self._config.models.fallback_base_url,
-            self._config.providers,
-        )
+        model = self.build_model(main=model_name)
         return PhaseTransition(
             function=target, model=model,
             thinking=thinking_setting(model, thinking_str),
@@ -1306,6 +1356,7 @@ class Engine:
             emitter=traced,
             lane=lane,
             main_model=prepared.resolved,
+            model_resolver=self.function_model,
             spend_ledger=spend_ledger,
             run_id=run_id,
         )

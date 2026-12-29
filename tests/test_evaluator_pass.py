@@ -176,6 +176,24 @@ def test_resume_state_renders_latest_needs_work_findings(home, workdir):
     assert 'NEEDS_WORK' in rendered
 
 
+async def test_a_finding_said_in_other_words_still_reaches_the_agent(home, workdir):
+    """Live models name the text `detail`; the resume only reads `note`."""
+    from codingdude.db import Database
+    from codingdude.evaluator import WorkEvaluator
+
+    store = _store(home, workdir)
+    attempt = store.claim(_ticket(home, workdir), 's1', plan_steps=['step'])
+    grader = WorkEvaluator(Database.connect(home), workdir, model=None)
+
+    async def session(*_):
+        return {'verdict': 'NEEDS_WORK', 'summary': 's',
+                'findings': [{'file': 'a.py', 'detail': 'returns the wrong sum'}]}
+
+    grader._grading_session = session
+    await grader.evaluate(attempt['ticket_id'], attempt['id'], 'release')
+    assert 'returns the wrong sum' in store.render_resume(attempt['ticket_id'])
+
+
 def store_tool_resume(store, ticket_id: int) -> str:
     """The get_resume_state render — the store-level body the tool prints."""
     return store.render_resume(ticket_id)

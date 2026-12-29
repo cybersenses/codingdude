@@ -3556,7 +3556,16 @@ and the rest under Expert settings. The logic is pure and lives in
   ran on the subagent model. Both now resolve the `evaluator` entry, and an
   entry with only `thinking` keeps the subagent model at that level.
 
-Known residual: a function with its own model has no failover.
+*Every function's model has the backup.* `Engine.function_model(name)` builds a
+helper's, specialist's, evaluator's or reviewer's model as `WithBackup`: the
+configured `fallback` behind it, `FitsOwnWindow` as in the main chain, and the
+function's own model name, so budgets and records stay about that one while spend
+is priced by the model that answered. The run hands it to its tools as
+`PluginContext.model_resolver`. `fallback == main` ("No backup" in Settings) now
+means none anywhere; it only held for the main model itself. `MODEL_FAILOVER`
+carries `model` and `backup`, the chat shows them (`runs.takeover`), and a review
+from the button says it in its last line. Memory extraction and summaries keep
+none: they can be skipped, and run when nobody is watching the spend.
 
 ## R114 — thinking is a per-role setting; `off` reserves nothing
 

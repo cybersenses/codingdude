@@ -316,7 +316,7 @@ export function Settings({ cfg, setCfg, chatModel, clearChatModel }) {
           <JobRow title="Helpers" help="Side tasks that don't belong to one of the functions above" cfg={cfg} listings={listings}
             value={subagent} extras={[same(subagent)]} onOpen={refresh}
             onPick={(v) => apply({ subagent: v }, 'Helpers changed.')} />
-          <JobRow title="Backup" help="Takes over if your model stops answering" cfg={cfg} listings={listings} value={fallback}
+          <JobRow title="Backup" help="Takes over for any job whose model stops answering. The chat says when" cfg={cfg} listings={listings} value={fallback}
             extras={[{ label: 'No backup', value: main, on: fallback === main }]} onOpen={refresh}
             onPick={(v) => apply({ fallback: v }, 'Backup changed.')} />
           <JobRow title="Images" help="Looks at pictures you attach" cfg={cfg} listings={listings} value={vision} needImages

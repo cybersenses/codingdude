@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import { describe, expect, it } from 'vitest'
-import { changedNoFiles, groupEventsByRun, loadProblems, pickRunId, type TraceEvent } from './runs'
+import { changedNoFiles, groupEventsByRun, loadProblems, pickRunId, takeover, type TraceEvent } from './runs'
 
 const ev = (run_id: string | undefined, type: string, ts = '2026-09-19T12:00:00'): TraceEvent => ({
   run_id,
@@ -71,5 +71,16 @@ describe('loadProblems', () => {
     expect(loadProblems({ ...done, load_problems: ['a.py: why'] })).toEqual(['a.py: why'])
     expect(loadProblems(done)).toEqual([])
     expect(loadProblems({ ...ev('a', 'RUN_ERROR'), load_problems: ['a.py: why'] })).toEqual([])
+  })
+})
+
+describe('takeover', () => {
+  it('names both models, and is silent on anything else', () => {
+    const ev = { type: 'MODEL_FAILOVER', model: 'qwen4', backup: 'deepseek-flash' } as TraceEvent
+    const line = takeover(ev)
+    expect(line).toContain('did not answer, so your backup')
+    expect(line?.toLowerCase()).toContain('qwen4')
+    expect(line?.toLowerCase()).toContain('deepseek')
+    expect(takeover({ type: 'RUN_FINISHED' } as TraceEvent)).toBeNull()
   })
 })

@@ -29,7 +29,7 @@ def say(text: str):
     return fn
 
 
-def scripted(fn) -> FunctionModel:
+def scripted(fn, model_name: str = 'scripted') -> FunctionModel:
     """A FunctionModel from a sync responder, with a matching stream function
     (stream paths must be able to express tool calls too)."""
 
@@ -48,7 +48,7 @@ def scripted(fn) -> FunctionModel:
             elif hasattr(part, 'content') and isinstance(part.content, str):
                 yield part.content
 
-    return FunctionModel(fn, stream_function=stream_fn, model_name='scripted')
+    return FunctionModel(fn, stream_function=stream_fn, model_name=model_name)
 
 
 # --- adoption guards -------------------------------------------------------

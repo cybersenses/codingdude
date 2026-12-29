@@ -121,6 +121,8 @@ class PluginContext:
     # #296 DE-2: the resolved main run model — the evaluator's fallback slot
     # (chain: subagent → main; the registry re-points in #299).
     main_model: Model | None = None
+    # A function profile's model by name, with the configured backup behind it.
+    model_resolver: Callable[[str], Model] | None = None
     # Per-server MCP pre-flight results, populated by build_all: the raw
     # material for the engine's `## MCP Status` instructions block.
     mcp_health: list[dict] = field(default_factory=list)
@@ -196,7 +198,7 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     )
 
     profile_model, profile_thinking = resolve_evaluator_from_config(
-        ctx.config)
+        ctx.config, ctx.model_resolver)
     evaluator_model = profile_model or resolve_evaluator_model(
         ctx.subagent_model, getattr(ctx, 'main_model', None))
     evaluator_thinking = (
@@ -221,6 +223,7 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             approvals=ctx.approvals,
             # DE-7a (#298): function profiles staff delegate sessions
             config=ctx.config,
+            model_resolver=ctx.model_resolver,
             spend_ledger=ctx.spend_ledger,
             depth=ctx.delegation_depth,
             # R111 DE-8 (#485): what a fan-out assembled is graded by the same

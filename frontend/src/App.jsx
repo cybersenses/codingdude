@@ -22,7 +22,7 @@ import { resolveModelSend } from './modelpick'
 import { clearPendingPrompts } from './askUser'
 import { pendingArtifacts, emittedArtifacts } from './artifacts'
 import { parseRevealArgs } from './citations'
-import { changedNoFiles, loadProblems } from './runs'
+import { changedNoFiles, loadProblems, takeover } from './runs'
 
 // Chrome (fixed surfaces) and panels (dockable in P1). App keeps only the
 // session/SSE state machine and the layout; every visible surface lives in
@@ -73,6 +73,7 @@ export default function App() {
   const [unchangedSession, setUnchangedSession] = useState(null)
   // What the last run left unable to load: { session, problems }.
   const [broken, setBroken] = useState(null)
+  const [takeovers, setTakeovers] = useState({ run: null, lines: [] })
   const [srv, setSrv] = useState(null)
   const [theme, setTheme] = useState(() =>
     localStorage.getItem('cd-theme') === 'light' ? 'light' : 'dark'
@@ -495,6 +496,13 @@ export default function App() {
         const target = parseRevealArgs(ev.args)
         if (target) window.dispatchEvent(new CustomEvent('cd-open-file', { detail: target }))
       }
+      const took = takeover(ev)
+      if (took) {
+        setTakeovers((t) => {
+          const lines = t.run === run_id ? t.lines : []
+          return lines.includes(took) ? t : { run: run_id, session: activeSession, lines: [...lines, took] }
+        })
+      }
       const askId = ev.type === 'ASK_USER' ? ++askSeqRef.current : null
       setMessages((msgs) => {
             const copy = [...msgs]
@@ -710,6 +718,7 @@ export default function App() {
     onEditRevert,
     runId: runRef.current,
     changedNothing: unchangedSession !== null && unchangedSession === activeSession,
+    takeovers: takeovers.session === activeSession ? takeovers.lines : [],
     loadProblems: broken?.session === activeSession ? broken.problems : [],
   }
   const footerProps = {

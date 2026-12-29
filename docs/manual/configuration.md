@@ -113,7 +113,7 @@ endpoints must be `https://`.
 |---|---|---|
 | `main` | `deepseek:deepseek-v4-pro` | primary agent loop |
 | `subagent` | `deepseek:deepseek-v4-flash` | delegated sub-agents |
-| `fallback` | `zai:glm-5.3` | automatic failover when the main model errors |
+| `fallback` | `zai:glm-5.3` | takes over when a model errors: yours, a helper's, a specialist's or the evaluator's; the chat says when. Memory notes and images have no backup |
 | `fallback_base_url` | *(unset)* | endpoint override — see example 2; applies to all `zai:` bindings |
 | `vision` | *(unset)* | vision-capable model for image input; unset disables image input |
 | `thinking` | *(unset)* | reasoning depth for models that support it: `minimal`–`xhigh`, or `off` |

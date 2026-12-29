@@ -252,7 +252,7 @@ class WorkEvaluator:
         # first alternative into `note` so resume rendering stays uniform.
         for f in findings:
             if not f.get('note'):
-                for alt in ('description', 'verdict_detail', 'expected',
+                for alt in ('detail', 'description', 'verdict_detail', 'expected',
                             'type', 'message'):
                     if f.get(alt):
                         f['note'] = str(f[alt])
