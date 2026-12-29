@@ -3777,3 +3777,14 @@ the quote prices it as `waves`.
 - *The token columns are a copy.* `usage` stays the only home of spend, and
   `session_usage` does not read the new table.
 - *The last verdict wins.* A return refused once may be applied later.
+
+## R111 #487 - the probe, and what it changed (DE-10)
+
+`tools/fanout_probe.py` runs one ticket through the production engine twice, once
+as a fan-out and once serially, and records the size of every request the main
+agent sent. The numbers and their command are in ROADMAP R111.
+
+The probe changed one decision of #484. `delegate_many` takes one `acceptance`
+for the whole plan, and it was re-run after every unit. That cannot be right for
+a command about the plan as a whole, so it now briefs the children and only the
+gate judges an application. It still is the gate when the project declares none.

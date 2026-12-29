@@ -319,6 +319,13 @@ async def test_no_verdict_is_never_a_pass(repo, db, answer):
     assert fleet.value('alpha') == '2', 'the gated work is still there to grade'
 
 
+async def test_a_pass_over_part_of_the_plan_does_not_read_as_done(repo, db):
+    fleet = Fleet(repo, grader=_grader(db, repo, PASS))
+    summary = await fleet.run(await fleet.plan('alpha', 'beta'),
+                              [set_to('alpha', 2), set_to('beta', 99)])
+    assert 'ACCEPTED IN PART (1 of 2)' in summary
+
+
 async def test_without_a_grader_the_summary_says_so(repo):
     fleet = Fleet(repo)
     summary = await fleet.run(await fleet.plan('alpha', 'beta'),

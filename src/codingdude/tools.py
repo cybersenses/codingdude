@@ -1881,8 +1881,8 @@ def build_delegation_toolset(
         out and named. What landed is graded by a reviewer that built none of
         it. The answer is a single summary with the grade, the evidence and
         the price. `function` (architect, coder, debugger, designer or
-        researcher) staffs every subagent. `acceptance` is a command each
-        subagent can run to prove its work; when the project declares no gate
+        researcher) staffs every subagent. `acceptance` is a quick command each
+        subagent can run to prove its own unit, not the whole suite; when the project declares no gate
         it is also the gate, so it must exit 0 after every single change.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal('; '.join(tasks), function)

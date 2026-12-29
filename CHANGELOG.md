@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`tools/fanout_probe.py` measures a fan-out against doing the ticket serially
+  (#487, R111)**. First result, in the roadmap: the main agent's context grew by
+  1,475 tokens instead of 10,252, the work took 494 s instead of 200 s, and two
+  repeats did not finish in 15 minutes on the local model.
+
 - **An archived memory says how much its digest kept**: every entry carries a
   `lossy` flag and a `compaction_ratio`, and `recall` marks the digests that were
   cut. The original is still kept in full.

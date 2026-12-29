@@ -2124,11 +2124,80 @@ Tool surface grows by exactly two: `plan_fanout` and `delegate_many` (fan-out in
 
 **Decisions taken for this item:** apply is gated once per Session then pattern-unlocked (ADR #211 — PRD Q2 answered); a collision is refused, never hand-merged (REQ-6); consolidation is graded by a fresh read-only grader, not by the agent that built it (REQ-9).
 
-**Still unmeasured:** PRD Q1 — does the generalist's window survive real fan-out? Answered by the first real fan-out probe (last ticket), not by a document. No requirement waits on it: REQ-7/REQ-8 are enforced by the quote and the partition check.
+**PRD Q1, measured (#487):** the generalist's window survived the one fan-out that finished. Two of three did not finish in 15 minutes on the local model, where doing the work serially took under four. See "The fan-out probe" below.
 
 ## Sequence
 
 Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 depth control, DE-4 partition + quote, DE-5 apply primitive, DE-6 acceptance, DE-7 consolidation, DE-8 consolidation grading, DE-9 outcomes + config, DE-10 the fan-out probe. DE-3 and DE-5 are independent of the envelope chain; DE-9 and DE-10 branch off DE-7.
+
+## The fan-out probe (#487, 2026-12-29)
+
+Three fan-out runs and one serial run. Only the first fan-out finished, so the
+table is that run against the serial one: a data point, not an average. The work is
+ticket #374 replayed from its starting commit (`8799569`): four files, one small
+edit in each, no unit importing another. Model: local Gemma 4 12B for the
+generalist, the children and the grader, thinking `low`, `max_parallel` 2.
+
+| | Fan-out | Serial |
+| --- | --- | --- |
+| Generalist window, first request | 10,914 | 10,927 |
+| Generalist window before the work | 35,483 | 40,872 |
+| Generalist window right after the work | 36,958 (+1,475) | 51,124 (+10,252) |
+| Generalist peak | 39,938 | 51,319 |
+| Generalist requests | 13 | 31 |
+| Input tokens, everyone | 900,443 | 1,112,810 |
+| Output tokens, everyone | 32,508 | 5,072 |
+| Wall time | 494 s | 200 s |
+| Units right in the tree | 3 of 4 | 4 of 4 |
+
+- **Quote against actual.** The quote said 958 tokens for the fan-out and 15,551
+  serial. The generalist's window grew by 1,475, so as a price for the window it
+  is the right order. The four children sent 516,617 input tokens between them,
+  which the quote does not price at all.
+- **Collisions:** 0. **Artifacts for the human:** 1.
+- **Gate per application (PRD Q6):** 5.6 to 6.5 s with a targeted 43-test gate.
+  This project's default gate is the whole suite, which takes minutes, once per
+  unit.
+- **`_make_venv` (PRD Q4):** 0.1 s per delegation. It is an empty venv: a child
+  cannot run this project's tests in it.
+- **The fourth unit** was correct work, refused. The generalist's one acceptance
+  command was a `grep` for the old pattern over all four files, which exits 1
+  exactly when the last file is done. Repaired: the gate alone judges each
+  application. No complete fan-out has run on the repaired code, so the repair
+  rests on its test.
+- **The two repeats** were stopped at 15 minutes with children still working (in
+  the third, 3 of 4 had come back). In both there is a stretch of four to five
+  minutes in which the GPU was busy and no request completed, which fits one
+  generation running until the 300 s client timeout. In the second the
+  generalist also chose the whole test suite as every child's proof; in the third
+  it named a test file that does not exist.
+- **So**: with this model a fan-out of four small edits is slower and less
+  reliable than serial. It buys context, not time. PRD REQ-7 and REQ-8 should be
+  read with that in mind: the quote said `take` each time.
+
+Command, run once per arm (`--arms fleet`, `--arms serial`) on a throwaway clone:
+
+```
+uv run python tools/fanout_probe.py --repo COPY --files src/codingdude/ast_tools.py \
+  src/codingdude/callgraph.py src/codingdude/deadcode.py src/codingdude/structure.py \
+  --task ticket.md --model magnitude:MODEL --base-url URL --out result.json
+```
+
+## Known limits
+
+- The quote prices the generalist's window, not the children's spend or the time,
+  so it says `take` for work that is faster done serially.
+- A child has no cap on one answer's length and no deadline of its own, so one
+  runaway generation holds up the whole fan-out.
+- The gate has no baseline: on a tree that is already red it blames the first
+  change.
+- Children start from `HEAD`. They do not see uncommitted work, including what an
+  earlier fan-out just landed.
+- Children have no edit tool, only a shell and read-only tools. In two of
+  the probe runs one rewrote the line endings of a whole file.
+- A child's shell is confined by the approval policy, not by the file system.
+- Plans and returned patches live in memory and do not survive a restart.
+- With one local model server, children share it: `max_parallel` buys little.
 
 **Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
 

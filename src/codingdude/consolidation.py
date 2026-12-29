@@ -134,6 +134,10 @@ class ConsolidationSummary:
                     'change reviewed before relying on it.']
         said = self.grade['summary']
         if self.accepted:
+            if len(self.landed) < len(self.returns):
+                return [f'ACCEPTED IN PART ({len(self.landed)} of '
+                        f'{len(self.returns)}) by an independent grader: {said}',
+                        'The rest is still to do: see "Not landed".']
             return [f'ACCEPTED by an independent grader: {said}']
         lines = [f'NOT ACCEPTED (grading-refused): {said}',
                  'The change is still in the tree. Fix what is named here, or '
