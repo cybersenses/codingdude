@@ -6,15 +6,15 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 40
-commits from `81aa8e6` (`main` and `origin/main`) to `e193ec1` were written by
+**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 45
+commits from `81aa8e6` (`main` and `origin/main`) to `50dc08d` were written by
 another agent, not by CodingDude. The user wants you to verify the work, close
 the tickets and take it through the push gate. Check it; do not take this
 document's word. It says where to look and what is weak. Measurements and known
 limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
 
 - **Nothing is pushed, merged or closed.** No independent review has been done.
-- About 115 files changed. Review it per section below, not in one read.
+- About 130 files changed. Review it per section below, not in one read.
 - What is left is yours: the independent review, the push gate, closing. The user
   decides on merging and pushing.
 - The server you run in may still be `main`. Then your own tools have the old
@@ -75,6 +75,11 @@ Consider tickets for these, so that each has a spec to be reviewed against.
 | **What a writing subagent gets.** Edit tools inside its brief, the tree as it is now, its own price on the approval card. | `c1a291a` | `tests/test_delegation_child.py` |
 | **Lookups and ruff for subagents.** `find_definition` and `find_references` for all, also the evaluator and reviewer; new ruff findings go back once. | `a69e3ab` | `tests/test_delegation_child.py tests/test_ast.py` |
 | **A grader out of requests** is asked for its verdict with what it has read, not with nothing. | `e193ec1` | `tests/test_child_recovery.py` |
+| **Failures name their cause**, also behind a backup model. | `42d9339` | `tests/test_function_backup.py` |
+| **Limit on thinking per answer.** 8,000 tokens for a model on this computer, then once more without thinking. | `dbb8d4d` | `tests/test_thinking_limit.py` |
+| **Code tools.** Audit, call graph, impact, definitions and references per language. Partly written by Qwen4. | `de0a286` | `tests/test_audit_finds_tools.py tests/test_agent_graph_tools.py tests/test_definitions_languages.py tests/test_find_references_languages.py tests/test_honest_languages.py` |
+| **`check_code`** runs the project's own linter and type checker. | `c548497` | `tests/test_check_code.py` |
+| **Warning about broken syntax** after an edit. | `50dc08d` | `tests/test_syntax_check.py` |
 
 `31283bf` and `37de080` only repair a test and a line count.
 
@@ -83,20 +88,34 @@ Consider tickets for these, so that each has a spec to be reviewed against.
 - Turning subagents off does not turn the evaluator off. It is a separate function.
 - The fan-out verdict still weighs only the main agent's window. The subagents'
   tokens and time are shown beside it and do not decide. That is a choice to discuss.
+- A subagent's run ends when the same edit fails twice in a row (one retry). Qwen4
+  lost a run to this. It is not changed; discuss it with the user.
 - CodeGraph is not given to subagents: from a worktree it answers for the main tree.
 
 ### Earlier tickets graded again
 
-@@GRADES@@
+Qwen4 graded the work behind issues 297 and 346 again, against today's files.
+376, 378 and 379: PASS. 375, 377, 381 and 475: NEEDS_WORK. Another agent checked
+every complaint in those four and found no defect:
+
+- 375 counted two of our own files as foreign, and later tickets' functions as extra.
+- 377 quoted a typing error that is not in `Map.jsx`. A second run passed it.
+- 381 objects to serving the build page when no export exists. That is the fallback.
+- 475 could not find tech design #11. It is in the database and was rewritten.
+
+The evaluator cannot read the database or run tests. Expect such false alarms.
+
+**Thinking level, Qwen4, small sample:** two small coding tasks failed with
+thinking off and were right on low (84 and 111 s) and high (139 and 379 s). As a
+judge, low and high both caught a planted fault twice in two.
 
 ### Evidence
 
-- **Full Python suite at `3d05539`:** 2,204 passed, 1 skipped, 4 failed. One was a
-  stale line count in `RESCUE.md`, fixed in `37de080`. Two in `test_mcp.py` and
-  one in `test_tools.py` (semgrep over 60 s) failed while the PC was busy and
-  passed alone. The suite has **not** been fully green in one run.
-- **Frontend at `37de080`:** 365 tests pass, eslint clean. `npm run build` was not
-  repeated on that commit. `mypy` was run on changed files, not repeated on all.
+- **Full Python suite at `50dc08d`:** 2,397 passed, 1 failed:
+  `test_mcp.py::test_preflight_verifies_servers_concurrently`. It starts four
+  servers against the clock, failed in earlier full runs too, and passes when
+  `test_mcp.py` runs alone. No single run was fully green. `ruff` and `mypy` clean.
+- **Frontend at `aa727d0`, not changed since:** 370 tests pass, lint clean, build ok.
 - **Live, ticket #374 with subagents, one run each:** Qwen4 35B-A3B left working
   code in 432 s, on code just before `5f7484b`. Bonsai 2.5 27B had it after
   758 s, then hit the 1,500 s limit. **Gemma 4 12B (595 s) and Nemotron (164 s)
@@ -105,8 +124,10 @@ Consider tickets for these, so that each has a spec to be reviewed against.
 - **Why they broke:** #374's own edits remove a name that `delegation.py` imports,
   and the targeted gate does not load that module. `load_check.py` (`1ed5c8b`)
   now finds it.
-- A longer test of `37de080` in a container was being prepared at handover. Ask
-  the user for its result.
+- **`dependency_audit` now reports real findings here:** 37 in 5 Python packages
+  and 6 in npm packages, 2 of them critical. Nothing was upgraded.
+- A longer test of `37de080` in a container was run by another agent. Ask the user
+  for its result.
 
 ### Backup
 
@@ -119,7 +140,7 @@ Other backups with that date in the same folder are not from this work.
 ### Suggested order
 
 1. Wait until no timed test is running. Check out the branch with a clean tree.
-2. Check that every module loads (import each one under `codingdude`), then `ruff` and `mypy`, then the test files
+2. Check that every module loads (`load_check.py`, or import each one), then `ruff` and `mypy`, then the test files
    above, one row at a time, against the ticket text and the commits.
 3. Look hardest at `tools.py`, `engine.py`, `context.py` and `capabilities.py`:
    the most behaviour changed there.

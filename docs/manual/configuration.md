@@ -128,6 +128,7 @@ endpoints must be `https://`.
 | `request_limit` | `500` | max model requests per run (the library default of 50 is too low for agentic sessions) |
 | `max_cost_usd` | *(unset)* | hard USD ceiling applied to **each `agent.run()`** in a run — see [Run ceilings](#run-ceilings) |
 | `max_total_tokens` | *(unset)* | hard token ceiling applied to **each `agent.run()`** in a run |
+| `max_thinking_tokens` | *(unset)* | tokens one answer may think for before it is asked again without thinking. Unset: 8,000 for a model on this computer, no limit for a hosted one. `0` = no limit |
 | `pricing` | *(unset)* | cost rates — see [pricing](#pricing) |
 
 ### Run ceilings

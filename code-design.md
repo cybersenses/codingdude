@@ -3800,7 +3800,8 @@ is PASS. The event is `CONSOLIDATION_GRADED{verdict}`.
   `content_tree`, on no branch, so uncommitted and untracked work is there, a
   second fan-out builds on the first, and the patch holds the child's change
   alone. The user's index and branches are not touched. Ignored files stay out.
-- *Finding its way.* `ast_tools.navigation` (`find_definition`, `find_references`)
+- *Finding its way.* `ast_tools.navigation` (`find_definition`, `find_references`,
+  `call_graph`, `impact`)
   for every child, the evaluator and the reviewer. They read the files, so they
   are right in a child's own worktree. CodeGraph is not given: started inside a
   worktree it answers from the main tree's index and misses the child's edits.

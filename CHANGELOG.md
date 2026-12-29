@@ -19,6 +19,22 @@
 
 ### Fixed
 
+- **Code tools work in every language they list.** `find_definition` finds Go
+  types, code inside C# and C++ namespaces, C typedefs, arrow functions,
+  interfaces and enums; `find_references` covers PHP and shell and no longer
+  lists the definition as a use. The language list and `rename_symbol` say what
+  they leave out.
+- **The dependency audit runs**: it finds npm and pip-audit on Windows, which it
+  called "not installed", and checks your project's packages.
+- **Agents and subagents can ask for a call graph and the impact of a change**,
+  and the main agent has `check_code`, which runs the linter and type checker
+  your project is set up for.
+- **An edit that breaks a file's syntax says so**, in every supported language.
+- **One answer thinks for at most 8,000 tokens on a model on this computer**, then
+  it is asked again without thinking. `[models] max_thinking_tokens` changes the
+  limit, 0 turns it off. Hosted models have none unless you set it.
+- **A search pattern that is no valid expression goes back to the model** instead
+  of ending the run.
 - **Subagents that write code work on your files as they are now**, uncommitted
   changes included, and edit with the same tools as the main agent instead of
   shell scripts that could rewrite a file's line endings. An edit outside their
