@@ -2183,8 +2183,37 @@ uv run python tools/fanout_probe.py --repo COPY --files src/codingdude/ast_tools
   --task ticket.md --model magnitude:MODEL --base-url URL --out result.json
 ```
 
+### The runs after the repairs (2026-12-29)
+
+Same ticket, files and thinking setting, with the targeted 43-test gate. "Before"
+is `6553fbd`; "after" has children running the gate, their packages installed and
+answers that only repeat themselves cut off. One run each unless noted.
+
+| Run | Units landed | Code loads | Wall time | Model answering |
+| --- | --- | --- | --- | --- |
+| Gemma 4 12B, serial, before | 4 of 4 | no | 200 s | not measured |
+| Gemma 4 12B, fan-out, before (3 runs) | 0 of 4 | unchanged | 512 s, 1,508 s, 930 s | 22% and 23% |
+| Gemma 4 12B, fan-out, after | 4 of 4 | no | 595 s | 89% |
+| Qwen4 35B-A3B, serial, before | 4 of 4 | no | 349 s | not measured |
+| Qwen4 35B-A3B, fan-out, before | 4 of 4 | yes | 1,019 s, refused | 76% |
+| Qwen4 35B-A3B, fan-out, after | 4 of 4 | yes | 432 s | 53% |
+
+- **The ticket's own instructions break a fifth file.** `delegation.py` imports
+  `SKIP_DIRS` from `ast_tools.py`. Neither serial run noticed, and "4 of 4" in the
+  table above counts files, not working code. The targeted gate does not import
+  that module. Qwen4's reviewer named it in both fan-outs and the generalist
+  repaired it; Gemma's reviewer missed it.
+- **The refused run** had landed everything. Trimming waited for 80% of the budget
+  and the 32,768-token answer room ended the run at 73%; it now trims first.
+- **The Qwen4 "after" run had no packages in the children's environments**, so
+  they installed test tools by hand: the 53% is from before that repair.
+- **Thinking `low` is not the same setting on both.** Gemma offers off and high
+  only and ran on high.
+
 ## Known limits
 
+- Only a reviewer notices a change that breaks a file outside the gate's tests.
+  Nothing checks without a model that every module still loads.
 - The quote prices the generalist's window, not the children's spend or the time,
   so it says `take` for work that is faster done serially.
 - One answer of a child has a deadline (300 s, then one more try with thinking
