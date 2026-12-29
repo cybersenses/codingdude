@@ -308,6 +308,7 @@ async def test_a_subagents_environment_has_what_the_project_locks(
     sandbox.prepare_child_env(tmp_path)
     assert [argv[0] for argv, _ in calls] == ['venv']
 
+    monkeypatch.setattr(sandbox, 'package_store', lambda *a: None)
     calls.clear()
     (tmp_path / 'uv.lock').write_text('', encoding='utf-8')
     sandbox.prepare_child_env(tmp_path)
@@ -328,3 +329,24 @@ async def test_a_failed_install_does_not_stop_the_subagent(tmp_path, monkeypatch
     monkeypatch.setattr(sandbox.shutil, 'which', lambda name: name)
     monkeypatch.setattr(sandbox.subprocess, 'run', run)
     sandbox.prepare_child_env(tmp_path)
+
+
+async def test_packages_come_from_a_store_on_the_projects_own_drive(
+        workdir, monkeypatch):
+    """uv links from a store on the same drive and copies from any other:
+    9 s and 390 MB per subagent instead of 1.6 s and 8 MB."""
+    from codingdude import sandbox
+
+    _init_repo(workdir)
+    drives = {'far': 2}
+    monkeypatch.setattr(sandbox, '_drive', lambda p: drives.get(p.name, 1))
+
+    monkeypatch.setattr(sandbox, '_uv_store', lambda uv: workdir / 'near')
+    assert sandbox.package_store(workdir, 'uv') is None
+
+    monkeypatch.setattr(sandbox, '_uv_store', lambda uv: workdir / 'far')
+    store = sandbox.package_store(workdir, 'uv')
+    assert store == (workdir / '.git' / 'codingdude-uv').resolve()
+
+    monkeypatch.setattr(sandbox, '_uv_store', lambda uv: None)
+    assert sandbox.package_store(workdir, 'uv') is None

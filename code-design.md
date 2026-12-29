@@ -3866,8 +3866,15 @@ child and lose at the gate.
   and ten of those commands ended at the 300 s limit with nothing learned.
 - *A command out of time is told so, not refused.* A child may have fixed the
   hang that stopped it, so running it again has to stay possible.
-- *Known cost.* The first `uv run` in a child's worktree installs the project
-  into its own venv: 26 to 43 s for this repository.
+- *The environment is installed before the child starts.* The gate may be
+  `uv run --no-sync ...`; in an empty environment children then spent their
+  requests on installing the test tools by hand (`sandbox.prepare_child_env`).
+- *Packages come from the project's own drive* (`sandbox.package_store`). uv
+  links from a store on the same drive and copies from any other: two children
+  at once took 13.3 s from another drive and 3.2 s from this one, and about
+  8 MB each on disk in place of 390 MB. The store costs 400 MB and one slower
+  first install, sits in the git directory, and is not used when uv's own store
+  is on that drive already.
 
 ## R111 - an answer that repeats itself is cut off
 

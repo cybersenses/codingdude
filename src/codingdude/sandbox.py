@@ -162,6 +162,38 @@ def _make_venv(sandbox: Path) -> tuple[bool, str]:
     return False, detail
 
 
+def _drive(path: Path) -> int:
+    """The drive `path` is on, or would be: a store may not exist yet."""
+    path = path.absolute()
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path.stat().st_dev
+
+
+def _uv_store(uv: str) -> Path | None:
+    """Where uv keeps its packages, by its own account."""
+    proc = subprocess.run([uv, 'cache', 'dir'], capture_output=True, text=True,
+                          env=scrubbed_env(), timeout=30)
+    where = proc.stdout.strip()
+    return Path(where) if proc.returncode == 0 and where else None
+
+
+def package_store(sandbox: Path, uv: str) -> Path | None:
+    """A store on the project's drive when uv's own is on another, else None.
+
+    uv links files from a store on the same drive and has to copy them from any
+    other. It sits in the git directory: never committed, never read as project
+    source, gone with the project. Only subagents use it.
+    """
+    store = _uv_store(uv)
+    if store is None or _drive(store) == _drive(sandbox):
+        return None
+    common = _git(sandbox, 'rev-parse', '--git-common-dir')
+    if common.returncode:
+        return None
+    return (sandbox / common.stdout.strip()).resolve() / 'codingdude-uv'
+
+
 def prepare_child_env(sandbox: Path) -> None:
     """A coding subagent's environment: `.venv` plus what the project locks.
 
@@ -173,10 +205,14 @@ def prepare_child_env(sandbox: Path) -> None:
     uv = shutil.which('uv')
     if uv is None or not (sandbox / 'uv.lock').exists():
         return
+    env = scrubbed_env()
     try:
+        store = package_store(sandbox, uv)
+        if store is not None:
+            env['UV_CACHE_DIR'] = str(store)
         proc = subprocess.run([uv, 'sync', '--frozen'], cwd=sandbox,
                               capture_output=True, text=True,
-                              env=scrubbed_env(), timeout=EXEC_TIMEOUT)
+                              env=env, timeout=EXEC_TIMEOUT)
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning('subagent environment not installed: %s', exc)
         return

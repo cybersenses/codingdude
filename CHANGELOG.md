@@ -34,7 +34,9 @@
   that room was gone, 73% into a 131k window. Trimming now starts at whichever
   comes first.
 - **A coding subagent starts with the project's locked packages installed**, so
-  a gate such as `uv run --no-sync pytest` works in its worktree. And its folder
+  a gate such as `uv run --no-sync pytest` works in its worktree. They come
+  from a store on the project's own drive, where uv links instead of copying. Its
+  folder
   goes when it ends: git left 13,550 files behind on a path past 260 characters.
 - **A local request that times out is no longer sent three times**: the OpenAI
   client's own resends are off for loopback endpoints, and the wait grows with
