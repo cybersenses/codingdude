@@ -6,8 +6,8 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 45
-commits from `81aa8e6` (`main` and `origin/main`) to `50dc08d` were written by
+**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 47
+commits from `81aa8e6` (`main` and `origin/main`) to `a386a95` were written by
 another agent, not by CodingDude. The user wants you to verify the work, close
 the tickets and take it through the push gate. Check it; do not take this
 document's word. It says where to look and what is weak. Measurements and known
@@ -111,11 +111,10 @@ judge, low and high both caught a planted fault twice in two.
 
 ### Evidence
 
-- **Full Python suite at `50dc08d`:** 2,397 passed, 1 failed:
-  `test_mcp.py::test_preflight_verifies_servers_concurrently`. It starts four
-  servers against the clock, failed in earlier full runs too, and passes when
-  `test_mcp.py` runs alone. No single run was fully green. `ruff` and `mypy` clean.
-- **Frontend at `aa727d0`, not changed since:** 370 tests pass, lint clean, build ok.
+- **Full Python suite at `a386a95`, on the upgraded packages:** 2,398 passed, none
+  failed. `ruff` and `mypy` clean. `test_mcp.py::test_preflight_verifies_servers_concurrently`
+  works against the clock and can fail on a busy PC; rerun it alone.
+- **Frontend at `a386a95`:** 370 tests pass, lint clean, build ok.
 - **Live, ticket #374 with subagents, one run each:** Qwen4 35B-A3B left working
   code in 432 s, on code just before `5f7484b`. Bonsai 2.5 27B had it after
   758 s, then hit the 1,500 s limit. **Gemma 4 12B (595 s) and Nemotron (164 s)
@@ -124,8 +123,9 @@ judge, low and high both caught a planted fault twice in two.
 - **Why they broke:** #374's own edits remove a name that `delegation.py` imports,
   and the targeted gate does not load that module. `load_check.py` (`1ed5c8b`)
   now finds it.
-- **`dependency_audit` now reports real findings here:** 37 in 5 Python packages
-  and 6 in npm packages, 2 of them critical. Nothing was upgraded.
+- **Known vulnerabilities:** `dependency_audit` found 37 in Python packages and 6 in
+  npm packages. `a386a95` upgrades them, in the lock files only; it finds none now.
+  After merging run `uv sync --inexact`, and `npm ci` plus a build in `frontend`.
 - A longer test of `37de080` in a container was run by another agent. Ask the user
   for its result.
 
