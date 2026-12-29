@@ -1516,11 +1516,13 @@ def build_delegation_toolset(
         forbidden: list[str] | None = None,
         evidence_required: list[str] | None = None,
         bill: bool = True,
+        fanned_out: bool = False,
     ) -> tuple[str, DelegationResult]:
         """One child, from brief to envelope: what the model reads, and the
         same as data. `usage` is the accumulator it spends on - the parent's
         for `delegate`, its own for each child of a fan-out, which then bills
-        them itself (`bill=False`)."""
+        them itself (`bill=False`). The acceptance of a fan-out is written for
+        the whole plan, so it briefs the child but does not judge its unit."""
         from pydantic_ai import Agent
         from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.settings import ModelSettings
@@ -1789,7 +1791,7 @@ def build_delegation_toolset(
                 diff=diff,
                 files_in_scope=files_in_scope if write else None,
                 forbidden=forbidden or (),
-                acceptance=acceptance,
+                acceptance='' if fanned_out else acceptance,
                 commands=returned.commands,
             )
         return output + render_envelope(returned), returned
@@ -1878,8 +1880,10 @@ def build_delegation_toolset(
         here one at a time behind the gate; one that turns it red is taken back
         out and named. What landed is graded by a reviewer that built none of
         it. The answer is a single summary with the grade, the evidence and
-        the price. `function` staffs every subagent; `acceptance`
-        is the command that proves the work when the project declares no gate.'''
+        the price. `function` (architect, coder, debugger, designer or
+        researcher) staffs every subagent. `acceptance` is a command each
+        subagent can run to prove its work; when the project declares no gate
+        it is also the gate, so it must exit 0 after every single change.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal('; '.join(tasks), function)
         from pydantic_ai.usage import RunUsage
@@ -1914,12 +1918,11 @@ def build_delegation_toolset(
                      detail=str(exc))
             raise ModelRetry(f'budget-exhausted: {exc}') from exc
         registry.retire(plan_id)
-        proofs = dict.fromkeys([gate.command, acceptance.strip()])
         await _consent(
             f'delegate_many {plan_id}: {len(tasks)} subagents write in '
             'parallel, then their changes land here: '
             + ', '.join(name for unit in plan.units for name in unit.files),
-            [command for command in proofs if command])
+            [gate.command])
 
         # Its own accumulator each: snapshots of a shared one would charge a
         # child for whatever its siblings spent meanwhile.
@@ -1942,7 +1945,7 @@ def build_delegation_toolset(
                                + '. Other specialists own the rest.'),
                     forbidden=[name for other in plan.units if other != unit
                                for name in other.files],
-                    bill=False)
+                    bill=False, fanned_out=True)
                 return result
 
         try:

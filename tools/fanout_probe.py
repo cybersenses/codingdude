@@ -115,7 +115,9 @@ async def arm(name: str, prompt: str, repo: Path, db, limit: float) -> dict:
         sandbox._make_venv = make_venv
 
     requests = main_requests(db, session)
-    fan = next((i for i, r in enumerate(requests) if 'delegate_many' in r['calls']), None)
+    # The last call: an earlier one may have been refused before it spent.
+    fan = max((i for i, r in enumerate(requests) if 'delegate_many' in r['calls']),
+              default=None)
     usage = db.session_usage(session)
     return {
         'wall_s': round(time.perf_counter() - began, 1), 'error': error,

@@ -223,6 +223,17 @@ async def test_an_operator_halt_in_a_child_stops_the_run(repo):
     assert git(repo, 'worktree', 'list').count('\n') == 1
 
 
+async def test_a_plan_wide_acceptance_does_not_judge_one_unit(repo):
+    """Seen in the #487 probe: `grep OLD_NAME a b c d` exits 1 exactly when the
+    last unit is right, so the shared command took the correct change out. With a
+    project gate, that gate alone judges each application."""
+    fleet = Fleet(repo)
+    whole_plan = 'git grep -q "= 1" -- src/alpha.py src/beta.py'
+    await fleet.run(await fleet.plan('alpha', 'beta'),
+                    [set_to('alpha', 2), set_to('beta', 3)], acceptance=whole_plan)
+    assert (fleet.value('alpha'), fleet.value('beta')) == ('2', '3')
+
+
 # --- graded by something that did not build it (R111 DE-8, #485) -------------
 
 
