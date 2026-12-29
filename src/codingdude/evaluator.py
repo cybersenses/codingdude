@@ -314,7 +314,7 @@ class WorkEvaluator:
         submitting, is asked once more with nothing left to call but
         `submit_verdict`: minutes of reading should not end in silence.
         """
-        from pydantic_ai import Agent, capture_run_messages
+        from pydantic_ai import Agent
         from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.settings import ModelSettings
         from pydantic_ai.toolsets import FunctionToolset
@@ -354,13 +354,13 @@ class WorkEvaluator:
         usage = RunUsage()
         limits = spend_limits(self.models, self.max_requests)
         try:
-            with capture_run_messages() as messages:
-                try:
-                    await run_child(agent, prompt, usage=usage, thinking=thinks,
-                                    usage_limits=limits)
-                except UsageLimitExceeded as exc:
-                    record.setdefault(
-                        'summary', f'the grader ran out of budget: {exc}')
+            seen: list = []
+            try:
+                await run_child(agent, prompt, usage=usage, thinking=thinks,
+                                usage_limits=limits, seen=seen)
+            except UsageLimitExceeded as exc:
+                record.setdefault(
+                    'summary', f'the grader ran out of budget: {exc}')
             if 'verdict' not in record:
                 last_call = Agent(
                     name=name, model=self.model, instructions=instructions,
@@ -374,12 +374,13 @@ class WorkEvaluator:
                     await last_call.run(
                         'You cannot look any further. Call submit_verdict now, on '
                         'what you have seen. What you could not check is a finding.',
-                        message_history=unanswered(messages), usage=usage,
+                        message_history=unanswered(seen), usage=usage,
                         usage_limits=spend_limits(self.models, usage.requests + 2),
                         model_settings={'thinking': False} if thinks else None)
                 except Exception as exc:  # noqa: BLE001 - silence, by its cause
-                    record.setdefault(
-                        'summary', f'the grader failed: {type(exc).__name__}: {exc}')
+                    record['summary'] = '; '.join(filter(None, [
+                        record.get('summary'),
+                        f'the grader failed: {type(exc).__name__}: {exc}']))
         finally:
             if usage.requests:
                 self._bill(usage)

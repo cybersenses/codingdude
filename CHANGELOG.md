@@ -28,6 +28,9 @@
   took 11 to 21 seconds in this project and now take under one.
 - **ruff checks what a subagent changed**, in projects that use ruff. New findings
   go back to it once; what it leaves is named in the result.
+- **An evaluator that ran out of steps judges what it has read.** Its last question
+  went out without the ticket, the change or anything it had looked at, so it
+  answered "needs work, nothing was provided". It now keeps all of that.
 - **The question before a fan-out names its price**: about how many tokens and
   minutes the subagents will take, going by earlier ones on the same model.
 - **The backup model covers every job**: a helper, specialist, evaluator or

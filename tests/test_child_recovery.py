@@ -325,3 +325,35 @@ async def test_a_stuck_grader_still_gives_a_grade(repo, db, short_deadline):
                     [set_to('alpha', 2), set_to('beta', 3)])
     assert [e['verdict'] for e in fleet.of('CONSOLIDATION_GRADED')] == ['PASS']
     assert asked[:2] == ['low', False]
+
+
+@pytest.mark.parametrize('stuck_first', [False, True])
+async def test_a_grader_out_of_budget_is_asked_on_what_it_has_seen(
+        tmp_path, db, stuck_first):
+    """Live, ticket 378: after 30 requests the last question went out alone, and
+    the verdict was "no tool results, diff or ticket were provided"."""
+    from types import SimpleNamespace
+
+    from helpers import scripted
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+    from codingdude.evaluator import WorkEvaluator
+
+    (tmp_path / 'a.py').write_text('SEEN_IN_THE_FILE = 1\n')
+    asked = []
+
+    def fn(messages, info):
+        asked.append(str(messages))
+        if 'read_file' not in [t.name for t in info.function_tools]:
+            return ModelResponse(parts=[ToolCallPart(tool_name='submit_verdict', args={
+                'verdict': 'PASS', 'findings': [], 'summary': 's'})])
+        if stuck_first and len(asked) == 2:
+            raise StuckAnswer('stuck')
+        return ModelResponse(parts=[ToolCallPart(tool_name='read_file', args={'path': 'a.py'})])
+
+    grader = WorkEvaluator(db, tmp_path, scripted(fn),
+                           delegation_config=SimpleNamespace(max_requests=4))
+    record = await grader._grading_session('evaluator', 'i', 'THE TICKET AND THE DIFF')
+    assert record.get('verdict') == 'PASS', record
+    last = next(a for a in asked if 'You cannot look any further' in a)
+    assert 'THE TICKET AND THE DIFF' in last and 'SEEN_IN_THE_FILE' in last

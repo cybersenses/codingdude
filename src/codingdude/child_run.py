@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
 from pydantic_ai import capture_run_messages
@@ -125,9 +126,21 @@ def unanswered(messages) -> list:
     return history
 
 
+@contextmanager
+def _kept(seen: list):
+    """Leave in `seen` what one run said and did, also when it fails."""
+    with capture_run_messages() as messages:
+        try:
+            yield
+        finally:
+            if messages:
+                seen[:] = messages
+
+
 async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
                     on_retry: Callable[[Exception], None] | None = None,
-                    message_history: list | None = None):
+                    message_history: list | None = None,
+                    seen: list | None = None):
     """`agent.run`, continued once when an answer gets stuck.
 
     Stuck is an answer past its deadline, one that only repeats itself, or a
@@ -136,10 +149,14 @@ async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
     thinking when it was on: asked the same way, a runaway runs away again. One
     accumulator and one set of limits cover both attempts. A second stuck answer
     stands, and so does any other failure.
+
+    `seen` receives every message, however the run ends. A caller's own
+    `capture_run_messages` stays empty: only the innermost one is filled.
     """
     from .errors import output_token_limit_from
 
-    with capture_run_messages() as messages:
+    seen = [] if seen is None else seen
+    with _kept(seen):
         try:
             return await agent.run(prompt, message_history=message_history,
                                    usage=usage, usage_limits=usage_limits)
@@ -151,8 +168,9 @@ async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
                            ' with thinking off' if thinking else '')
             if on_retry is not None:
                 on_retry(exc)
-    history = unanswered(messages)
-    return await agent.run(
-        None if history else prompt, message_history=history or None,
-        usage=usage, usage_limits=usage_limits,
-        model_settings={'thinking': False} if thinking else None)
+    history = unanswered(seen)
+    with _kept(seen):
+        return await agent.run(
+            None if history else prompt, message_history=history or None,
+            usage=usage, usage_limits=usage_limits,
+            model_settings={'thinking': False} if thinking else None)
