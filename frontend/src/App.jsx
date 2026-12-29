@@ -130,9 +130,14 @@ export default function App() {
     if (!loggedIn) return
     // #307: no silent catch — the picker must explain itself when the
     // lineup is unavailable.
-    api.listModels()
+    const load = () => api.listModels()
       .then((m) => { setModels(m); setModelsError('') })
       .catch((e) => setModelsError(String(e.message || e)))
+    load()
+    // A menu entry sends the model name it was loaded with, so a change in
+    // Settings must reload the menu or the next message goes to the old model.
+    window.addEventListener('cd-settings-changed', load)
+    return () => window.removeEventListener('cd-settings-changed', load)
   }, [loggedIn])
   useEffect(() => { localStorage.setItem('cd-model', model) }, [model])
   useEffect(() => { localStorage.setItem('cd-yolo', yolo ? '1' : '0') }, [yolo])

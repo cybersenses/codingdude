@@ -218,6 +218,8 @@ def test_provider_models_lists_reachable_models(tmp_path, monkeypatch):
             {"data": [{"id": "deepseek-v4-pro"}, {"id": "deepseek-v4-flash"}]}))
 
     out = list_provider_models(load_config(config_home()), transport=fake_transport)
+    details = out["deepseek"].pop("details")
+    assert sorted(details) == ["deepseek-v4-flash", "deepseek-v4-pro"]
     assert out["deepseek"] == {
         "configured": True, "ok": True, "status": 200, "detail": None,
         "models": ["deepseek-v4-flash", "deepseek-v4-pro"],
@@ -321,7 +323,9 @@ def test_provider_models_keyless_local_provider_fetches_without_auth(
         return (200, json.dumps({"data": [{"id": "llama3:8b"}]}))
 
     out = list_provider_models(load_config(config_home()), transport=fake_transport)
-    assert calls == [("http://localhost:11434/v1/models", None)]
+    # The entry states no window, so the llama.cpp `/props` route is asked too.
+    assert calls == [("http://localhost:11434/v1/models", None),
+                     ("http://localhost:11434/props", None)]
     assert out["ollama"]["models"] == ["llama3:8b"]
     assert out["deepseek"]["configured"] is False
     assert out["deepseek"]["models"] == []

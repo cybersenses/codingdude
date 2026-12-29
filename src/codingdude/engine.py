@@ -336,6 +336,10 @@ class Engine:
         fallback_name = fallback or self._config.models.fallback
         base_url = self._config.models.fallback_base_url
         providers = self._config.providers
+        if isinstance(primary, str) and primary == fallback_name:
+            # "No backup" in Settings: failing over to the model that just
+            # failed would only repeat the request.
+            return _model_from_name(primary, base_url, providers)
         # The fallback is a safety net: build the primary first (its failure
         # is a real error), then the fallback — a fallback that cannot be
         # constructed is dropped with a warning, keeping the primary run.
@@ -407,6 +411,24 @@ class Engine:
             logger.warning('subagent model unavailable (%s); delegation disabled', exc)
             return None
 
+    def _build_review_model(self) -> Model | None:
+        """The model reviews run on: the evaluator's own when one is set.
+
+        Reviews already think at the evaluator's level, but ran on the helpers'
+        model even when the evaluator had been given a different one.
+        """
+        entry = self._config.models.functions.get('evaluator')
+        if entry is not None and entry.model:
+            try:
+                return _model_from_name(
+                    entry.model, self._config.models.fallback_base_url,
+                    self._config.providers)
+            except Exception as exc:  # noqa: BLE001 — missing credentials etc.
+                logger.warning(
+                    'evaluator model unavailable (%s); reviewing on the '
+                    'subagent model', exc)
+        return self._extraction_model
+
     def _config_home(self) -> Path:
         from .config import config_home
 
@@ -419,7 +441,7 @@ class Engine:
 
         return await review_diff_findings(
             self._db, session_id, self._config_home(),
-            self._extraction_model or self._build_subagent_model(),
+            self._build_review_model() or self._build_subagent_model(),
             thinking=parse_thinking(
                 (resolve_function_config(self._config, 'evaluator') or (None, None))[1]),
             models=self._config.models,
@@ -1190,7 +1212,7 @@ class Engine:
             approvals=approvals,
             subagent_model=subagent,
             thinking=thinking,
-            review_model=self._extraction_model,
+            review_model=self._build_review_model(),
             vision_model=vision_model,
             embedder=self.embedder,
             on_edit=on_edit,

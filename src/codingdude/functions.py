@@ -55,7 +55,7 @@ class FunctionSpec:
     tool_policy: tuple[str, ...]
     # Prompt overlay appended to the session instructions for this function.
     overlay: str
-    # Recommended setup, shown in the manual and the ModelsConfig panel —
+    # Recommended setup, shown in the manual —
     # guidance, never hidden switching.
     recommended: str
 

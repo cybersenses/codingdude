@@ -13,12 +13,12 @@ is either a built-in (`deepseek`, `zai`, `openai`, `anthropic`, `google`,
 `github`, `groq`, `mistral`, `ollama`, `bedrock`) or any name you define
 under `[providers.<name>]`.
 
-In the Settings tab's model lineup, **Fetch model list** queries each
-configured OpenAI-compatible provider live and turns its model ids into
-datalist suggestions (`provider:model-id`), so you can pick instead of
-typing from memory. Native providers (anthropic, google) have no
-OpenAI-compatible listing endpoint — their fields stay free-text. The
-fetch is read-only; typing a literal id always still works.
+You rarely need to type one. The **Settings** panel lists the models of every
+connection you have, by plain name, and writes the `provider:model` name for
+you. Model servers on this computer (Ollama, LM Studio, Magnitude, llama.cpp,
+vLLM) are found by **Add a connection** and need no key. Native providers
+(anthropic, google) have no OpenAI-compatible listing endpoint, so for those
+you type the model id.
 
 ## Worked examples
 
@@ -55,8 +55,8 @@ thinking = "low"
 Despite the name, `fallback_base_url` routes **every** `zai:` binding
 (`main`, `subagent` and `fallback`) to that endpoint — so one coding-plan
 key works everywhere. If `fallback` is a `zai:` model and
-`fallback_base_url` is unset, the Config panel warns you; the key
-verification smoke test also uses the endpoint.
+`fallback_base_url` is unset, Settings warns you; the key check also uses
+the endpoint.
 
 ### 3. A custom OpenAI-compatible provider (OpenRouter)
 
@@ -99,8 +99,9 @@ endpoints must be `https://`.
 - Storing a key in `config.toml` is convenient (it is `setdefault`-ed into
   the environment at load); it is displayed back only as *presence*, never
   as text, in the UI and API.
-- **Verify keys** in the Config panel sends one minimal request per
-  provider. For GitHub it checks `api.github.com/user`; for chat providers
+- **Check again** on a connection in Settings tests that connection only, with one
+  minimal request. A keyless server on this computer is asked for its model
+  list instead, so checking it never starts a generation. For GitHub it checks `api.github.com/user`; for chat providers
   any of HTTP 200/400/404 counts as *authenticated* (a 400 just means the
   smoke model name isn't on your plan).
 
@@ -138,7 +139,7 @@ request and raises, so the call is refused rather than narrated afterwards. They
 apply to **every `agent.run()` inside the run** — the main loop, the fix loop, the
 claims retry, the evaluator, the planning reviewer, the summariser, memory
 extraction, the claims auditor and the vision inspector — not just the main loop. Both are unset by
-default, so an unconfigured install behaves exactly as before. The Config panel
+default, so an unconfigured install behaves exactly as before. Settings
 carries both keys through a save unchanged, but has no input for them yet — set
 them in `config.toml`.
 
@@ -511,8 +512,15 @@ model = "zai:glm-5.3"
 thinking = "xhigh"
 ```
 
-The recommended setup (also shown in the Config panel; guidance, not a
-hidden mode):
+In Settings these are the rows under **Functions** (`evaluator` is shown as
+**Reviewer**), each with its own model and thinking level. The evaluator's
+model and level cover work grading, the branch review and the plan review. With
+only `thinking` set, it runs on the `subagent` model at that level.
+
+A level the model does not offer stays saved: the row shows what the model uses
+instead, and the saved level applies again once a model supports it.
+
+The recommended setup (guidance, not a hidden mode):
 
 | Function | Staffs | Recommended setup |
 |---|---|---|
@@ -652,14 +660,20 @@ pricing = { deepseek-v4-pro = { input = 0.27, output = 1.1 } }
 Substring matching means one entry can cover a model family (e.g. key
 `glm-5` matches `glm-5.3` and `glm-5.3-flash`).
 
-## The Config panel's save semantics
+## How Settings saves
 
 Worth knowing because it prevents accidents:
 
-- Saving the lineup is a **merge**: only fields you changed are written; an
+- Every choice saves at once, and **Undo** puts back exactly what was there.
+- "Same as your model" is not a separate setting: a job follows your model when
+  both name the same model. Changing your model moves the jobs that matched it
+  and leaves the others, and every thinking level, alone.
+- "No backup" stores the main model as `fallback`; a fallback equal to the main
+  model is never tried a second time.
+- Saving is a **merge**: only fields you changed are written; an
   explicit clear is required to empty one. A partial save can never wipe
   `fallback_base_url` (the classic way to silently break a coding-plan key).
-- Stored keys round-trip as a sentinel ("set"); saving the panel verbatim
+- Stored keys round-trip as a sentinel ("set"); saving Settings unchanged
   cannot overwrite a real key with the placeholder.
 - A payload that fails validation is rejected before any write — a bad save
   cannot brick the next boot.

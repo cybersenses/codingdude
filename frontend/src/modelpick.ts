@@ -19,6 +19,7 @@
 // `provider:model` string. One function decides what rides on the wire so
 // App.send and the picker's honest labeling can never disagree.
 import type { ModelsInfo } from './api'
+import { friendlyId, splitRef } from './settingsModel'
 
 export interface ModelSend {
   /** The `model` string for POST /runs; null = let the server use its default. */
@@ -83,13 +84,18 @@ export function resolveModelSend(
   }
 }
 
-/** Datalist quick options: every configured slot with an honest
- * `slot — model` label. Null slots are not selectable aliases. */
+/** The slots by the names Settings gives them. */
+const SLOT_NAMES: Record<string, string> = {
+  main: 'Your model', subagent: 'Helpers', fallback: 'Backup', vision: 'Images',
+}
+
+/** Menu options: every configured slot with the model it stands for. Null
+ * slots are not selectable aliases. */
 export function modelOptions(
   models: ModelsInfo | null,
 ): Array<{ value: string; label: string }> {
   if (!models) return []
   return Object.entries(models.models)
     .filter((entry): entry is [string, string] => Boolean(entry[1]))
-    .map(([k, v]) => ({ value: k, label: `${k} — ${v}` }))
+    .map(([k, v]) => ({ value: k, label: `${SLOT_NAMES[k] ?? k}: ${friendlyId(splitRef(v).id)}` }))
 }

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Settings
+
+- **Settings replaces the Config panel**: one line says whether CodingDude is
+  ready and where messages go, models are picked by name from what is connected,
+  and every choice saves at once with Undo. Model servers on this computer are
+  found for you and need no key; they used to be reported as "no key" and never
+  listed their models.
+- **A model and a thinking level for each function**, side by side. Changing a
+  model never rewrites a saved level; when the model does not offer it, the row
+  says what is used instead. Settings warns when the jobs name more than one
+  model on this computer.
+- **The Reviewer uses its own model everywhere**: the branch review and the plan
+  review ran on the helper model whatever `[models.functions.evaluator]` said,
+  and an evaluator with only a thinking level was ignored.
+
 ### Fixed
 
 - **Local context overruns**: `Model token limit (N) exceeded before any
