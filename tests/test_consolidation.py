@@ -325,7 +325,8 @@ async def test_the_grader_is_read_only_and_sees_only_the_assembled_change(repo, 
     await fleet.run(await fleet.plan('beta', 'gamma'),
                     [beta, beta.replace('beta', 'gamma')])
     assert seen['tools'] == [
-        'find_definition', 'find_references', 'glob', 'grep', 'list_dir', 'read_file', 'read_tool_result', 'submit_verdict']
+        'call_graph', 'find_definition', 'find_references', 'glob', 'grep',
+        'impact', 'list_dir', 'read_file', 'read_tool_result', 'submit_verdict']
     assert 'unfinished work' not in seen['prompt']
 
 

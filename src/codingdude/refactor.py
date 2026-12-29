@@ -21,12 +21,14 @@ detection. Files are rewritten with targeted name replacements only.
 """
 
 import ast
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
+from codingdude.langs import PINNED_FULL_SUFFIXES
 from codingdude.pyparse import parse_python
 
 from .tools import skip_parts
@@ -39,6 +41,18 @@ def _iter_source(workdir: Path):
     root = Path(workdir)
     for f in sorted(root.rglob('*')):
         if not f.is_file() or f.suffix not in SOURCE_EXTENSIONS:
+            continue
+        if skip_parts(f.relative_to(root)):
+            continue
+        yield f
+
+
+def _other_full_files(workdir: Path):
+    """Files of full-support languages other than Python/JS/TS."""
+    root = Path(workdir)
+    others = set(PINNED_FULL_SUFFIXES) - SOURCE_EXTENSIONS
+    for f in sorted(root.rglob('*')):
+        if not f.is_file() or f.suffix not in others:
             continue
         if skip_parts(f.relative_to(root)):
             continue
@@ -154,9 +168,23 @@ def build_refactor_toolset(
                 f'No occurrences of {old_name!r} found to rename. '
                 'Check the spelling with grep first.'
             )
-        return (
+        # Files of other full-support languages that mention the old name but
+        # are not changed (no tree-sitter rename support for them).
+        not_changed = []
+        for f in _other_full_files(Path(workdir)):
+            text = f.read_text(encoding='utf-8', errors='replace')
+            if re.search(rf'\b{re.escape(old_name)}\b', text):
+                not_changed.append(f.relative_to(Path(workdir)).as_posix())
+
+        result = (
             f'Renamed {old_name!r} → {new_name!r}: '
             f"{total['python'] + total['js']} replacements."
         )
+        if not_changed:
+            result += (
+                f' Files of other supported languages not changed: '
+                f'{", ".join(sorted(not_changed))}.'
+            )
+        return result
 
     return FunctionToolset([rename_symbol])

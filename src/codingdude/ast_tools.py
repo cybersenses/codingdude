@@ -88,7 +88,9 @@ def reading_tools(workdir: Path) -> list:
 
 def navigation(workdir: Path):
     return build_ast_toolset(workdir).filtered(
-        lambda ctx, tool: tool.name in ('find_definition', 'find_references'))
+        lambda ctx, tool: tool.name in (
+            'find_definition', 'find_references', 'call_graph', 'impact',
+        ))
 
 
 def build_ast_toolset(workdir: Path) -> FunctionToolset:
@@ -103,6 +105,10 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
             'field_identifier',
             'class_name',
             'id_name',
+            # PHP symbol names are plain `name` nodes; bash command names are
+            # `word` nodes (accepted only when they name a command).
+            'name',
+            'word',
         }
     )
 
@@ -214,30 +220,39 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
     def find_references(symbol: str, path: str = '.') -> str:
         """Find usages of a symbol (imports, calls, names) across files."""
         from codingdude.langs import spec_for
-        from codingdude.tsedit import _is_symbol, _node_name
+        from codingdude.tsedit import _is_symbol, _name_node
 
         results: list[str] = []
         for f in _registered_files(path):
             spec = spec_for(f.suffix.lower())
-            if spec is None or spec.navigation_only:
-                continue
+            if spec is None or spec.navigation_only or f.suffix.lower() == '.py':
+                continue  # Python files are handled by the Python loop below
             source = f.read_bytes()
             if symbol.encode() not in source:
                 continue
             rel = f.relative_to(workdir)
             tree = _parse_generic(source, spec)
+            # Byte positions of definition name nodes, so the definition itself
+            # is never reported as a reference (in C/C++ it sits in a
+            # declarator chain, in Odin as the first identifier of the
+            # declaration — `_name_node` finds it in every grammar).
+            def_names = set()
+            for node in _walk(tree.root_node):
+                if _is_symbol(node, spec) or node.type == 'variable_declarator':
+                    name_node = _name_node(node, spec)
+                    if name_node is not None:
+                        def_names.add(name_node.start_byte)
             for node in _walk(tree.root_node):
                 if node.type not in _IDENT_TYPES:
                     continue
-                if node.text != symbol.encode():
+                if node.text is None or node.text != symbol.encode():
                     continue
-                parent = node.parent
-                if (
-                    parent is not None
-                    and _is_symbol(parent, spec)
-                    and _node_name(parent, spec)
-                    == node.text.decode('utf-8', 'replace')
+                # For shell, `word` is a name only as a command's name.
+                if node.type == 'word' and (
+                    node.parent is None or node.parent.type != 'command_name'
                 ):
+                    continue
+                if node.start_byte in def_names:
                     continue  # the definition itself, not a reference
                 line = node.start_point[0] + 1
                 results.append(f'reference: {rel}:{line}')
@@ -261,6 +276,8 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
                 break
 
         for f in _python_files(workdir, path):
+            if f.suffix != '.py':
+                continue
             source = f.read_bytes()
             if symbol.encode() not in source:
                 continue
@@ -302,11 +319,57 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
             + ', '.join(sorted(PINNED_FULL_SUFFIXES)),
             'Navigation-only (find_definition on symbols/keys): '
             + ', '.join(sorted(PINNED_NAV_SUFFIXES)),
-            f'tree-sitter-language-pack: {len(pack)} locally available of '
-            f'{total} in the manifest '
-            + ', '.join(pack)
-            + ' — parse/navigation only, tools degrade gracefully.',
+            f'Further languages ({len(pack)} of {total} in the tree-sitter '
+            'language pack): parseable, no definitions or references.',
         ]
         return '\n'.join(lines)
 
-    return FunctionToolset([find_definition, find_references, list_languages])
+    def call_graph(path: str) -> str:
+        """Call graph of one file: one `caller -> callee` line per edge, then
+        the functions nobody calls. Covers Python, JavaScript and TypeScript."""
+        from .callgraph import build_call_graph
+
+        target = _resolve_contained(workdir, path)
+        if not target.is_file():
+            raise ModelRetry(f'no file at {path!r}')
+        try:
+            graph = build_call_graph(target)
+        except ValueError as exc:
+            raise ModelRetry(f'{path} is not a supported file: {exc}') from None
+
+        names = {node['id']: node['name'] for node in graph['nodes']}
+        lines = [
+            f'{names.get(a, a)} -> {names.get(b, b)}' for a, b in graph['edges']
+        ]
+        orphans = [
+            names.get(node['id'], node['id'])
+            for node in graph['nodes']
+            if node['orphan']
+        ]
+        if orphans:
+            lines.append('nobody in this file calls: ' + ', '.join(orphans))
+        return '\n'.join(lines) or f'no functions in {path}'
+
+    def impact(paths: list[str]) -> str:
+        """Which files use each given file — reverse dependency edges. One
+        line per file, or that none was found. Covers Python, JavaScript and
+        TypeScript."""
+        from .impact import impact_graph
+
+        for p in paths:
+            target = _resolve_contained(workdir, p)
+            if not target.is_file():
+                raise ModelRetry(f'no file at {p!r}')
+
+        graph = impact_graph(workdir, paths)
+        lines = [
+            f'{edge["path"]} is used by: {", ".join(edge["dependents"])}'
+            for edge in graph['edges']
+        ]
+        orphans = graph['orphans']
+        if orphans:
+            lines.append('none found: ' + ', '.join(orphans))
+        return '\n'.join(lines) or 'no dependencies found'
+
+    return FunctionToolset([find_definition, find_references, list_languages,
+                           call_graph, impact])

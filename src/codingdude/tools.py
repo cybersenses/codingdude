@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -596,7 +597,11 @@ def build_toolset(
         target = resolve(path)
         if not target.exists():
             return f'(path not found: {path} — list_dir "." to see what exists)'
-        rx = re.compile(pattern)
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            raise ModelRetry(
+                f'{pattern!r} is not a valid regular expression: {exc}') from None
         results: list[str] = []
         files = [target] if target.is_file() else sorted(target.rglob('*'))
         for f in files:
@@ -2442,41 +2447,82 @@ def build_audit_toolset(workdir: Path) -> FunctionToolset:
     npm audit (JS/TS). Read-only; auto tier. Reports what it finds; missing
     tools are surfaced so the agent can suggest installation."""
 
-    async def _run(cmd: list[str], timeout: int = 300) -> str:
-        cap = await run_captured(cmd, cwd=workdir, timeout=timeout)
+    async def _run(cmd: list[str], timeout: int = 300, env: dict | None = None) -> str:
+        cap = await run_captured(cmd, cwd=workdir, timeout=timeout, env=env)
         if cap is not None and cap.code == -1 and 'spawn failed' in cap.stderr:
-            return f'{cmd[0]} is not installed'
+            return f'{Path(cmd[0]).name} is not installed'
         if cap is None:
             return 'audit timed out'
         return cap.combined
 
+    def _resolve_pip_audit() -> tuple[str | None, str | None]:
+        """(pip-audit exe, project .venv python or None). The project's own
+        .venv first, then PATH, then the folder of sys.executable — where
+        CodingDude's own pip-audit lives on Windows."""
+        venv = workdir / '.venv'
+        venv_python: str | None = None
+        if venv.is_dir():
+            candidate = (venv / 'Scripts' / 'python.exe' if os.name == 'nt'
+                         else venv / 'bin' / 'python')
+            if candidate.exists():
+                venv_python = str(candidate)
+            exe = (venv / 'Scripts' / 'pip-audit.exe' if os.name == 'nt'
+                   else venv / 'bin' / 'pip-audit')
+            if exe.exists():
+                return str(exe), venv_python
+        found = shutil.which('pip-audit')
+        if found:
+            return found, venv_python
+        folder = str(Path(sys.executable).parent)
+        found = shutil.which('pip-audit', path=folder)
+        if found:
+            return found, venv_python
+        return None, venv_python
+
     async def dependency_audit() -> str:
         sections = []
+        env = scrubbed_env()
 
         if (workdir / 'requirements.txt').exists() or (workdir / 'pyproject.toml').exists():
-            pip_result = await _run(['pip-audit', '--progress-spinner', 'off'])
-            if 'No known vulnerabilities found' in pip_result or 'no known vulnerabilities' in pip_result.lower():
-                sections.append('pip-audit: no known vulnerabilities')
-            elif 'is not recognized' in pip_result or 'No module named pip_audit' in pip_result:
-                sections.append('pip-audit: not installed (pip install pip-audit)')
+            pip_exe, venv_python = _resolve_pip_audit()
+            if pip_exe is None:
+                sections.append('pip-audit is not installed')
             else:
-                sections.append(f'pip-audit:\n{pip_result[:3000]}')
+                if venv_python:
+                    env = {**env, 'PIPAPI_PYTHON_LOCATION': venv_python}
+                    what = []
+                elif (workdir / 'requirements.txt').exists():
+                    what = ['-r', 'requirements.txt']
+                else:
+                    what = ['.']  # never the packages of CodingDude itself
+                pip_result = await _run(
+                    [pip_exe, '--progress-spinner', 'off', *what], env=env)
+                if 'No known vulnerabilities found' in pip_result or 'no known vulnerabilities' in pip_result.lower():
+                    sections.append('pip-audit: no known vulnerabilities')
+                elif 'is not recognized' in pip_result or 'No module named pip_audit' in pip_result:
+                    sections.append('pip-audit: not installed (pip install pip-audit)')
+                else:
+                    sections.append(f'pip-audit:\n{pip_result[:3000]}')
 
         if (workdir / 'package.json').exists():
-            npm_result = await _run(['npm', 'audit', '--json'])
-            import json as _json
+            npm = shutil.which('npm')
+            if npm is None:
+                sections.append('npm is not installed')
+            else:
+                npm_result = await _run([npm, 'audit', '--json'])
+                import json as _json
 
-            try:
-                report = _json.loads(npm_result)
-                vulns = report.get('metadata', {}).get('vulnerabilities', {})
-                total = vulns.get('total', 0)
-                sections.append(
-                    f'npm audit: {total} vulnerabilit{"y" if total == 1 else "ies"} '
-                    f'(critical: {vulns.get("critical", 0)}, high: {vulns.get("high", 0)}, '
-                    f'moderate: {vulns.get("moderate", 0)}, low: {vulns.get("low", 0)})'
-                )
-            except _json.JSONDecodeError:
-                sections.append(f'npm audit: {npm_result[:500]}')
+                try:
+                    report = _json.loads(npm_result)
+                    vulns = report.get('metadata', {}).get('vulnerabilities', {})
+                    total = vulns.get('total', 0)
+                    sections.append(
+                        f'npm audit: {total} vulnerabilit{"y" if total == 1 else "ies"} '
+                        f'(critical: {vulns.get("critical", 0)}, high: {vulns.get("high", 0)}, '
+                        f'moderate: {vulns.get("moderate", 0)}, low: {vulns.get("low", 0)})'
+                    )
+                except _json.JSONDecodeError:
+                    sections.append(f'npm audit: {npm_result[:500]}')
 
         return '\n\n'.join(sections) or '(no supported project manifests found)'
 
