@@ -367,7 +367,8 @@ class WorkEvaluator:
         from pydantic_ai.toolsets import FunctionToolset
         from pydantic_ai.usage import RunUsage
 
-        from .child_run import child_guards, may_think, run_child
+        from .capabilities import will_think
+        from .child_run import child_guards, run_child
         from .limits import spend_limits
         from .tool_errors import error_feedback_toolset
 
@@ -385,7 +386,7 @@ class WorkEvaluator:
             build_toolset(self.workdir, read_only=True),
             FunctionToolset([submit_verdict]),
         ])]
-        thinks = may_think(self.model, self.thinking)
+        thinks = will_think(self.model, self.thinking)
         agent = Agent(
             name='evaluator.consolidation',
             model=self.model,
@@ -394,7 +395,7 @@ class WorkEvaluator:
             model_settings=settings,
             capabilities=self._cache_capabilities + await child_guards(
                 self.models, self.model, toolsets, instructions + prompt,
-                thinking=thinks),
+                thinking=self.thinking),
         )
         # Its own accumulator, billed however the run ends.
         usage = RunUsage()

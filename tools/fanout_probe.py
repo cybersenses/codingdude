@@ -86,9 +86,13 @@ async def arm(name: str, prompt: str, repo: Path, db, limit: float) -> dict:
     from codingdude import sandbox
     from codingdude.approvals import ApprovalPolicy
     from codingdude.config import load_config
+    from codingdude.context import prime_context_lengths
     from codingdude.engine import Engine
 
     reset(repo)
+    config = load_config()
+    # As the worker does at boot: the model's window, answer cap and thinking modes.
+    await asyncio.to_thread(prime_context_lengths, config.models, config.providers)
     events: list[dict] = []
     venvs: list[float] = []
     make_venv = sandbox._make_venv
@@ -104,7 +108,7 @@ async def arm(name: str, prompt: str, repo: Path, db, limit: float) -> dict:
     sandbox._make_venv = timed_venv
     began, error, output = time.perf_counter(), None, ''
     try:
-        outcome = await asyncio.wait_for(Engine(config=load_config(), db=db).run(
+        outcome = await asyncio.wait_for(Engine(config=config, db=db).run(
             prompt=prompt, workdir=repo, session_id=session, telemetry=False,
             approvals=ApprovalPolicy(yolo=True),
             emit=lambda e: events.append({**e, 'at': time.perf_counter()})), limit)

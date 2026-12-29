@@ -37,19 +37,9 @@ from pydantic_ai.settings import ModelSettings
 logger = logging.getLogger(__name__)
 
 #: Seconds one answer may take, the client's own resends included. The number
-#: is the request timeout these agents already had.
+#: is the request timeout these agents already had; a prompt that needs longer
+#: just to be read gets that (`run_pipeline.prefill_timeout`).
 ANSWER_DEADLINE_S = 300.0
-
-
-def may_think(model, level) -> bool:
-    """Whether this child's answers can be thinking, so whether off is a change.
-
-    Not `thinking_reaches`: a level left unset is not sent, and gemma sent no
-    level thinks (seen on the wire, 2026-12-29).
-    """
-    from .run_pipeline import supports_thinking
-
-    return level is not False and supports_thinking(model)
 
 
 class StuckAnswer(RuntimeError):
@@ -65,14 +55,22 @@ class AnswerLimits(AbstractCapability[Any]):
 
     id: str | None = 'answer_limits'
 
-    def __init__(self, max_tokens: int | None = None) -> None:
+    def __init__(self, max_tokens: int | None = None, cm=None) -> None:
         self._max_tokens = max_tokens
+        self._cm = cm
 
     def get_model_settings(self):
         return ModelSettings(max_tokens=self._max_tokens) if self._max_tokens else None
 
     async def wrap_model_request(self, ctx, *, request_context, handler):
-        deadline = asyncio.timeout(ANSWER_DEADLINE_S)
+        from .run_pipeline import prefill_timeout
+
+        seconds = ANSWER_DEADLINE_S
+        if self._cm is not None:
+            seconds = max(seconds, prefill_timeout(
+                self._cm.reserved
+                + self._cm.total_tokens(request_context.messages)))
+        deadline = asyncio.timeout(seconds)
         try:
             async with deadline:
                 return await handler(request_context)
@@ -80,18 +78,19 @@ class AnswerLimits(AbstractCapability[Any]):
             if not deadline.expired():
                 raise
             raise StuckAnswer(
-                f'no complete answer within {ANSWER_DEADLINE_S:g} s') from exc
+                f'no complete answer within {seconds:g} s') from exc
 
 
 async def child_guards(models, model, toolsets, prompt: str, *,
-                       thinking: bool) -> list:
+                       thinking) -> list:
     """The main agent's context guard, sized for this child, plus `AnswerLimits`.
 
     The guard compacts a history that outgrows the child's window and holds an
     answer to the room that is left. The size asked for is the configured one,
     or else the cap the model advertises; a model with neither is not told one.
+    `thinking` is the setting the child sends.
     """
-    from .context import chain_answer_floor, completion_limit_for
+    from .context import completion_limit_for
     from .run_pipeline import (
         context_capabilities,
         one_shot_context_manager,
@@ -100,14 +99,13 @@ async def child_guards(models, model, toolsets, prompt: str, *,
     from .tooloverhead import tool_schema_tokens
 
     name = operator_model_name(model)
-    cm = one_shot_context_manager(models, model)
-    if thinking:
-        cm.answer_floor = chain_answer_floor(((name, cm.model_limit),))
+    cm = one_shot_context_manager(models, model, thinking=thinking)
     overhead = await tool_schema_tokens(toolsets, model, cm)
     cm.reserve(cm.estimate_tokens(prompt) + overhead.tokens)
     return [
         AnswerLimits(
-            getattr(models, 'max_tokens', None) or completion_limit_for(name)),
+            getattr(models, 'max_tokens', None) or completion_limit_for(name),
+            cm),
         *context_capabilities(
             cm, per_request=getattr(models, 'compact_per_request', True)),
     ]

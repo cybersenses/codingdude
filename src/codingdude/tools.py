@@ -1522,7 +1522,8 @@ def build_delegation_toolset(
         from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.settings import ModelSettings
 
-        from .child_run import child_guards, may_think, run_child
+        from .capabilities import will_think
+        from .child_run import child_guards, run_child
         from .delegation import (
             CodingBrief,
             brief_prompt,
@@ -1668,12 +1669,12 @@ def build_delegation_toolset(
             # same long brief/instructions with a different task, so only the
             # prefix is worth caching.
             models = getattr(config, 'models', None)
-            thinks = may_think(session_model, session_thinking)
+            thinks = will_think(session_model, session_thinking)
             run_input += '\n\n' + result_block_instruction()
             delegation_caps = cache_capabilities(models, ONE_SHOT)
             delegation_caps += await child_guards(
                 models, session_model, toolsets, instructions + run_input,
-                thinking=thinks)
+                thinking=session_thinking)
             # R94-A (#345): the span names the function that ran it, so a slow or
             # expensive delegation is identified rather than guessed at. One helper
             # feeds both the Agent name and the DELEGATION_COMPLETED event, so the

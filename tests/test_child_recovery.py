@@ -54,6 +54,8 @@ def repo(tmp_path):
 @pytest.fixture
 def short_deadline(monkeypatch):
     monkeypatch.setattr(child_run, 'ANSWER_DEADLINE_S', 0.5)
+    monkeypatch.setattr(
+        'codingdude.run_pipeline.prefill_timeout', lambda tokens: 0)
 
 
 def runaway() -> ModelResponse:
@@ -85,7 +87,8 @@ class Trouble:
             return good(messages, info)
 
         self.model = FunctionModel(
-            respond, model_name=GEMMA, profile={'supports_thinking': True})
+            respond, model_name=GEMMA, profile={
+                'supports_thinking': True, 'thinking_enabled_by_default': True})
 
     def stuck_requests(self):
         return [(thinking, done) for stuck, thinking, done in self.asked if stuck]
@@ -182,6 +185,32 @@ async def test_a_level_left_unset_is_not_thinking_switched_off(
     await fleet.run(await fleet.plan('alpha', 'beta'),
                     [set_to('alpha', 2) + '\nSTUCK', set_to('beta', 3)])
     assert (fleet.value('alpha') == '2') is recovers
+
+async def test_a_prompt_that_takes_long_to_read_gets_longer(monkeypatch):
+    """200,000 tokens took gemma up to 360 s before its first word."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(child_run, 'ANSWER_DEADLINE_S', 0.2)
+    monkeypatch.setattr('codingdude.run_pipeline.prefill_timeout',
+                        lambda tokens: tokens / 10_000)
+
+    async def respond(messages, info):
+        await asyncio.sleep(0.6)
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    model = FunctionModel(respond, model_name=GEMMA)
+    models = SimpleNamespace(
+        main='x:other', max_tokens=None, context_limit=None,
+        context_limits={}, compact_per_request=True)
+    guards = await child_run.child_guards(models, model, [], 'go', thinking=False)
+    agent = Agent(model, capabilities=guards)
+    result = await run_child(agent, 'word ' * 40_000, usage=RunUsage(),
+                             usage_limits=None, thinking=False)
+    assert result.output == 'ok'
+    with pytest.raises(StuckAnswer):
+        await run_child(agent, 'go', usage=RunUsage(), usage_limits=None,
+                        thinking=False)
+
 
 # --- the runner itself ------------------------------------------------------
 
