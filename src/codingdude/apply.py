@@ -62,6 +62,7 @@ ApplyReason = Literal[
     'patch-does-not-apply',
     'partition-collision',
     'forbidden-path',
+    'scope-violation',
     'red-gate',
     'unverified-claim',
     'grading-refused',
@@ -79,6 +80,7 @@ OPEN_REASONS: tuple[str, ...] = (
     'patch-does-not-apply',
     'partition-collision',
     'forbidden-path',
+    'scope-violation',
     'unscoped-brief',
     'red-gate',
     'unverified-claim',
@@ -683,8 +685,12 @@ async def _apply_one(
         )
     violations = scope_violations(files, change.files_in_scope, change.forbidden)
     if violations:
+        # The parent named the path and said no, or never named it at all: the
+        # first is a child ignoring its brief, the second often a brief too
+        # narrow for the work.
+        forbidden = scope_violations(files, None, change.forbidden)
         return _refused(
-            change, 'forbidden-path',
+            change, 'forbidden-path' if forbidden else 'scope-violation',
             'the patch touches paths the brief excluded: '
             + '; '.join(violations),
             units, files,

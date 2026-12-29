@@ -3754,3 +3754,26 @@ is PASS. The event is `CONSOLIDATION_GRADED{verdict}`.
   says what to do.
 - *`evaluate` and `EVALUATOR_CAP` are untouched*, as the ticket requires. The
   price is that the agent assembly is written twice, and the docstring says so.
+
+## R111 #486 - outcomes, refusals and the cap (DE-9)
+
+**What it does.** `delegation_outcomes` gets a row when a child comes back,
+stops on its budget or dies, and its verdict when the return is validated.
+`db.delegation_track_record` reads it per (profile, model); a profile on three or
+more refusals in a row is named at the end of the fan-out's answer. Every
+`DELEGATION_REFUSED` and `APPLY_REFUSED` carries one reason from
+`outcomes.REFUSAL_REASONS`. `[delegation].max_parallel` is 1..4, default 2, and
+the quote prices it as `waves`.
+
+**Decisions worth stating.**
+
+- *Two vocabularies, one mapping.* `ApplyVerdict.reason` tells the agent what to
+  do next and is finer than the ticket's eight reasons; `refusal_reason` folds it
+  onto the closed set and the event carries both.
+- *`scope-violation` is now its own verdict.* A path the brief forbade and one it
+  never named were both `forbidden-path`. The first is a child ignoring its
+  brief, the second often a brief too narrow for the work.
+- *A project with no gate is refused as `red-gate`*: nothing can turn it green.
+- *The token columns are a copy.* `usage` stays the only home of spend, and
+  `session_usage` does not read the new table.
+- *The last verdict wins.* A return refused once may be applied later.

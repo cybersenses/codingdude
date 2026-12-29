@@ -201,15 +201,18 @@ async def consolidate(
     workdir: Path,
     gate: GateChoice,
     land: Callable[[str], Awaitable[ApplyVerdict]],
+    refused: Callable[[ApplyVerdict], None],
 ) -> ConsolidationSummary:
     """Apply one, gate, apply the next, in plan order (REQ-5).
 
     `land` applies one delegation and runs its gate; a refused one has already
     been taken back out when it answers, so the next starts from the last green
-    tree.
+    tree. `refused` hears of the collisions, which never reach `land`.
     """
     came_back = [r for r in returns if r.result.status == 'returned']
     verdicts = _collisions(came_back, workdir)
+    for verdict in verdicts.values():
+        refused(verdict)
     for r in came_back:
         if r.id not in verdicts:
             verdicts[r.id] = await land(r.id)

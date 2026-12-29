@@ -262,6 +262,27 @@ CREATE TABLE IF NOT EXISTS memory_archive (
     compacted_at TEXT NOT NULL,
     UNIQUE (source, source_ref)
 );
+-- R111 DE-9 (#486): what became of each delegation. Spend has one home, `usage`;
+-- the token columns here are the delegation's own slice, for reading beside its
+-- fate, and no budget query looks at them.
+CREATE TABLE IF NOT EXISTS delegation_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    run_id TEXT,
+    attempt_id INTEGER,
+    delegation_id TEXT NOT NULL,
+    function TEXT,
+    model TEXT,
+    brief_kind TEXT,
+    status TEXT NOT NULL,
+    verdict TEXT,
+    survived INTEGER,
+    requests INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cost_usd REAL,
+    created_at TEXT NOT NULL
+);
 """
 
 # R109 (#476), widened in R110 (#475): the archive is searched on every
@@ -1299,6 +1320,76 @@ class Database:
              function_name, utc_now_iso()),
         )
         self._commit()
+
+    def record_delegation_outcome(
+        self,
+        session_id: str,
+        *,
+        delegation_id: str,
+        function: str | None,
+        model: str,
+        brief_kind: str,
+        status: str,
+        run_id: str | None = None,
+        attempt_id: int | None = None,
+        requests: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float | None = None,
+    ) -> None:
+        """One delegation came back, or did not (R111 DE-9). Its verdict is
+        still unknown: `record_delegation_verdict` adds that if it is applied."""
+        self._conn.execute(
+            'INSERT INTO delegation_outcomes (session_id, run_id, attempt_id,'
+            ' delegation_id, function, model, brief_kind, status, requests,'
+            ' input_tokens, output_tokens, cost_usd, created_at)'
+            ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (session_id, run_id, attempt_id, delegation_id, function, model,
+             brief_kind, status, requests, input_tokens, output_tokens, cost_usd,
+             utc_now_iso()),
+        )
+        self._commit()
+
+    def record_delegation_verdict(
+        self, delegation_id: str, verdict: str, survived: bool,
+    ) -> None:
+        """What validation said about a return. The last word wins: a return
+        refused once may be applied later."""
+        self._conn.execute(
+            'UPDATE delegation_outcomes SET verdict = ?, survived = ?'
+            ' WHERE delegation_id = ?', (verdict, int(survived), delegation_id))
+        self._commit()
+
+    def delegation_outcomes(
+        self, session_id: str | None = None, function: str | None = None,
+    ) -> list[dict]:
+        """Outcome rows, oldest first, optionally for one session or profile."""
+        return [dict(r) for r in self._conn.execute(
+            'SELECT * FROM delegation_outcomes'
+            ' WHERE (? IS NULL OR session_id = ?) AND (? IS NULL OR function = ?)'
+            ' ORDER BY id',
+            (session_id, session_id, function, function)).fetchall()]
+
+    def delegation_track_record(self) -> list[dict]:
+        """How each (profile, model) pair's returns fared (PRD #4 metric 6).
+
+        `rejected_in_a_row` counts back from the newest decided return, so a
+        profile that has started failing shows before its average does.
+        """
+        records: dict[tuple, dict] = {}
+        for row in self.delegation_outcomes():
+            key = (row['function'], row['model'])
+            record = records.setdefault(key, {
+                'function': row['function'], 'model': row['model'],
+                'returned': 0, 'decided': 0, 'survived': 0, 'rejected_in_a_row': 0})
+            record['returned'] += row['status'] == 'returned'
+            if row['survived'] is None:
+                continue
+            record['decided'] += 1
+            record['survived'] += row['survived']
+            record['rejected_in_a_row'] = (
+                0 if row['survived'] else record['rejected_in_a_row'] + 1)
+        return list(records.values())
 
     def session_usage(self, session_id: str) -> dict[str, float | None]:
         row = self._conn.execute(

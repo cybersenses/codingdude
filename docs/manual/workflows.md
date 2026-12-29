@@ -117,6 +117,21 @@ The agent can delegate read-only or background work to parallel sub-agents
 (`[delegation] max_requests`, `max_cost_usd`) abort a runaway sub-agent with
 a readable result instead of burning the session budget.
 
+For a change that splits into independent parts, the agent can hand each part to
+its own sub-agent:
+
+1. `plan_fanout` finds parts that share no code and prices them. If the parts
+   are coupled, or splitting costs more, it says to do the work in one piece.
+2. `delegate_many` runs the sub-agents, each in its own copy of the project,
+   `[delegation] max_parallel` at a time.
+3. Their changes are applied one at a time. After each one the project's
+   [gate](configuration.md#the-fleet-gate) runs, along with the checks the
+   sub-agent claimed to have passed. A change that fails is taken back out.
+4. A separate read-only reviewer compares the result with what was claimed.
+
+You get one summary: what landed, the evidence, what did not land and why, and
+the cost. The change is left in your working tree, uncommitted.
+
 ## Memory that survives the session
 
 Facts you state ("in this repo, always run gates via uv") and solutions the

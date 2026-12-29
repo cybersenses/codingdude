@@ -4,6 +4,12 @@
 
 ### Added
 
+- **What became of each delegation is recorded (#486, R111)**: profile, model,
+  cost and whether the change survived validation, with every refusal named from a
+  closed list of eight reasons. A profile refused three times in a row is called
+  out. `[delegation] max_parallel` (1 to 4, default 2) caps a fan-out and is
+  priced into its quote.
+
 - **A fan-out is graded by a reviewer that built none of it (#485, R111)**: after
   the changes have landed, a fresh read-only session compares what each subagent
   claimed with the assembled diff. Its NEEDS_WORK, or its silence, marks the

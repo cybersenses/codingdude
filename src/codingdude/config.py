@@ -1201,6 +1201,20 @@ def validate_optional_cost(value, where: str) -> float | None:
     return float(value)
 
 
+#: The most children one fan-out may run at a time, whatever the config says.
+MAX_PARALLEL_CEILING = 4
+
+
+def validate_max_parallel(value, where: str) -> int:
+    """How many children run at once: a whole number, 1..4 (R111 DE-9)."""
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not 1 <= value <= MAX_PARALLEL_CEILING):
+        raise ValueError(
+            f'{where}: must be a whole number from 1 to '
+            f'{MAX_PARALLEL_CEILING}; got {value!r}')
+    return value
+
+
 def validate_optional_tokens(value, where: str) -> int | None:
     """An optional positive token ceiling for one run (R94-B #346)."""
     if value is None:
@@ -1372,6 +1386,10 @@ def load_config(home: Path | None = None) -> Config:
         max_cost_usd=validate_optional_cost(
             delegation_raw.get('max_cost_usd', defaults.delegation.max_cost_usd),
             where='config.toml [delegation] max_cost_usd',
+        ),
+        max_parallel=validate_max_parallel(
+            delegation_raw.get('max_parallel', defaults.delegation.max_parallel),
+            where='config.toml [delegation] max_parallel',
         ),
     )
     planning_raw = raw.get('planning', {})

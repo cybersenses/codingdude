@@ -249,6 +249,7 @@ default = "bash"        # or "powershell"
 [delegation]            # how much MORE one `delegate` call may spend
 max_requests = 40
 # max_cost_usd = 1.00   # unset = no cost ceiling (a ceiling, enforced, not a note)
+max_parallel = 2        # sub-agents one fan-out runs at a time, 1 to 4
 
 [planning]
 github_mirror = true    # mirror tickets/roadmap items to GitHub issues via gh
@@ -263,6 +264,11 @@ it is a ceiling, not a receipt — the call is refused before the money goes out
 and the abort message names the limit that fired. Delegated requests and tokens
 count against the run that caused them — they appear in the run's usage and its
 limits.
+
+`max_parallel` caps how many sub-agents of one `delegate_many` run at the same
+time. It is priced into the quote as `waves`: four pieces of work at the default
+of 2 take two rounds. With a local model server, set it to the number of
+requests the server can really serve at once.
 
 ### `[trace]`
 
@@ -603,7 +609,7 @@ publish/promotion rules are unchanged.
 
 A `.codingdude.toml` in the project workdir overrides the global config for
 sessions in that project. Currently supported: `shell`, a `[models]`
-overlay, and `[kickoff]` prompts. The models overlay is a **field-wise
+overlay, `[fleet]`, and `[kickoff]` prompts. The models overlay is a **field-wise
 merge** — only keys you set win — and it is validated; an invalid override
 logs a warning and the global lineup is used unchanged.
 
@@ -614,6 +620,9 @@ shell = "powershell"
 [models]
 main = "openrouter:anthropic/claude-sonnet-4"   # this project only
 
+[fleet]
+gate = "uv run pytest -q"   # must pass after each sub-agent's change is applied
+
 [kickoff]
 existing = """
 Our pipeline: plan first, open a GitHub issue, implement, run
@@ -621,6 +630,14 @@ Our pipeline: plan first, open a GitHub issue, implement, run
 Never push without an explicit "push" from me.
 """
 ```
+
+### The fleet gate
+
+`[fleet] gate` is the command that must exit 0 after each delegated change is
+applied; if it does not, that change is taken back out. Without one, CodingDude
+uses the check the delegation itself names, then `gates.bat`, `uv run pytest -q`
+or `npm test`, whichever the project has. A project with none of these cannot
+accept delegated changes.
 
 ### Kickoff prompts
 

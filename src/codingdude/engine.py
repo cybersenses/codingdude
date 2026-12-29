@@ -823,7 +823,7 @@ class Engine:
                 test_command=test_command,
                 on_edit=on_edit_dispatch, capture=capture_for_checkpoints,
                 traced=traced, lane=lane, phase=phase,
-                spend_ledger=spend_ledger, on_event=on_event,
+                spend_ledger=spend_ledger, run_id=run_id, on_event=on_event,
             )
             try:
                 result = await self._run_agent(
@@ -1146,6 +1146,7 @@ class Engine:
         lane=None,
         phase: PhaseTransition | None = None,
         spend_ledger=None,
+        run_id: str | None = None,
         on_event: Callable[[object], None] | None = None,
     ) -> AgentSpec:
         """Toolsets + instructions + the Agent, and the prompt to feed it."""
@@ -1189,6 +1190,7 @@ class Engine:
             lane=lane,
             main_model=prepared.resolved,
             spend_ledger=spend_ledger,
+            run_id=run_id,
         )
         toolsets = await build_all(plugin_ctx)
         # Surface dead MCP servers to the agent: a mandated-but-unavailable

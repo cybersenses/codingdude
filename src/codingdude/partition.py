@@ -42,12 +42,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from .config import DelegationConfig
 from .context import CHARS_PER_TOKEN
 from .delegation import candidate_symbols, find_contract, verify_symbols
 from .impact import SOURCE_EXTS, candidate_coupling, impact_graph
@@ -96,6 +98,9 @@ class FanoutQuote:
     serial_tokens: int
     verdict: Verdict
     reason: str
+    #: Children that run at once, and so how many rounds the plan takes.
+    max_parallel: int
+    waves: int
 
     @property
     def fanout_tokens(self) -> int:
@@ -244,6 +249,7 @@ def _shared_dependents(units: Sequence[Unit], edges: Sequence[dict]) -> list[str
 
 def _priced(
     task: str, units: Sequence[Unit], workdir: Path, basis: Basis, risk: CollisionRisk,
+    max_parallel: int,
 ) -> FanoutQuote:
     """Price the fan-out against staying serial (REQ-8).
 
@@ -288,10 +294,15 @@ def _priced(
         serial_tokens=serial,
         verdict=verdict,
         reason=reason,
+        max_parallel=max_parallel,
+        waves=math.ceil(len(units) / max_parallel),
     )
 
 
-def _by_derivation(task: str, candidates: Sequence[str], workdir: Path) -> PartitionPlan:
+def _by_derivation(
+    task: str, candidates: Sequence[str], workdir: Path,
+    max_parallel: int,
+) -> PartitionPlan:
     """Units from the impact graph: coupled candidates collapse into one unit."""
     graph = impact_graph(workdir, list(candidates))
     pairs = set(candidate_coupling(workdir, list(candidates)))
@@ -313,12 +324,15 @@ def _by_derivation(task: str, candidates: Sequence[str], workdir: Path) -> Parti
         plan_id='',
         basis='impact-derivation',
         units=units,
-        quote=_priced(task, units, workdir, 'impact-derivation', risk),
+        quote=_priced(task, units, workdir, 'impact-derivation', risk, max_parallel),
         refusals=refusals,
     )
 
 
-def _by_contract(task: str, candidates: Sequence[str], workdir: Path) -> PartitionPlan:
+def _by_contract(
+    task: str, candidates: Sequence[str], workdir: Path,
+    max_parallel: int,
+) -> PartitionPlan:
     """Units held by a `## Contract` section where derivation cannot reach.
 
     A non-source candidate has no import edges, so the coupling graph is not
@@ -347,7 +361,7 @@ def _by_contract(task: str, candidates: Sequence[str], workdir: Path) -> Partiti
             plan_id='',
             basis='frozen-contract',
             units=tuple(units),
-            quote=_priced(task, units, workdir, 'frozen-contract', 'likely'),
+            quote=_priced(task, units, workdir, 'frozen-contract', 'likely', max_parallel),
             refusals=(f'coupled: no ## Contract section holds the boundary for {quoted}',),
         )
     sources = [unit.contract_source for unit in units]
@@ -363,12 +377,15 @@ def _by_contract(task: str, candidates: Sequence[str], workdir: Path) -> Partiti
         plan_id='',
         basis='frozen-contract',
         units=tuple(units),
-        quote=_priced(task, units, workdir, 'frozen-contract', risk),
+        quote=_priced(task, units, workdir, 'frozen-contract', risk, max_parallel),
         refusals=refusals,
     )
 
 
-def plan_partition(task: str, files: Sequence[str], *, workdir: Path) -> PartitionPlan:
+def plan_partition(
+    task: str, files: Sequence[str], *, workdir: Path,
+    max_parallel: int = DelegationConfig.max_parallel,
+) -> PartitionPlan:
     """Derive a partition for `files` in `workdir`, and price taking it (REQ-7/REQ-8).
 
     Returns the plan with `plan_id=''`: minting an id is the registry's job,
@@ -384,13 +401,13 @@ def plan_partition(task: str, files: Sequence[str], *, workdir: Path) -> Partiti
             plan_id='',
             basis='impact-derivation',
             units=units,
-            quote=_priced(task, units, workdir, 'impact-derivation', 'none'),
+            quote=_priced(task, units, workdir, 'impact-derivation', 'none', max_parallel),
             refusals=('single-unit: fewer than two candidate files',),
         )
     derivable = all(Path(name).suffix in SOURCE_EXTS for name in candidates)
     if derivable:
-        return _by_derivation(task, candidates, workdir)
-    return _by_contract(task, candidates, workdir)
+        return _by_derivation(task, candidates, workdir, max_parallel)
+    return _by_contract(task, candidates, workdir, max_parallel)
 
 
 def quote_payload(quote: FanoutQuote) -> dict:

@@ -365,13 +365,15 @@ def test_a_forbidden_path_is_refused_before_any_gate_and_leaves_a_green_tree(
     assert _git(workdir, 'status', '--porcelain') == ''
 
 
-def test_a_patch_outside_the_briefs_scope_is_refused_the_same_way(tmp_path):
+def test_a_patch_outside_the_briefs_scope_is_refused_by_its_own_name(tmp_path):
+    """R111 DE-9: a path the brief forbade and one it never named are different
+    failures, and the closed refusal set keeps them apart."""
     workdir = _repo(tmp_path)
     ledger = DelegationLedger()
     ledger.record('dlg-1', function='coder', diff=_greet_patch(workdir),
                   files_in_scope=['src/elsewhere.py'])
     verdict = _run(apply_delegation(ledger, workdir, 'dlg-1'))
-    assert verdict.reason == 'forbidden-path'
+    assert verdict.reason == 'scope-violation'
     assert 'src/app.py' in verdict.detail
     assert _git(workdir, 'status', '--porcelain') == ''
 

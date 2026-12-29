@@ -18,6 +18,7 @@
 import ast
 import asyncio
 import functools
+import logging
 import os
 import re
 import shutil
@@ -47,6 +48,7 @@ from .security import format_findings, scan_source
 
 if TYPE_CHECKING:
     from .apply import ApplyVerdict
+    from .outcomes import RefusalReason
 
 MAX_READ_BYTES = 256 * 1024
 MAX_GREP_RESULTS = 50
@@ -1204,6 +1206,10 @@ def _new_delegation_id() -> str:
     return 'dlg-' + uuid.uuid4().hex[:8]
 
 
+#: Refusals in a row before a profile is called out (PRD #4 metric 6).
+_LOSING_STREAK = 3
+
+
 def _model_label(model) -> str:
     return str(getattr(model, 'model_name', model))
 
@@ -1254,6 +1260,7 @@ def build_delegation_toolset(
     spend_ledger=None,
     depth: int = 0,
     grader=None,
+    run_id: str | None = None,
 ) -> FunctionToolset:
     """The `delegate` tool: spawn a read-only Subagent on the cheap model.
 
@@ -1335,6 +1342,59 @@ def build_delegation_toolset(
                 session_id, exc_info=True,
             )
 
+    def _refused(event: str, reason: 'RefusalReason', **facts) -> None:
+        """Every refusal is named from the one closed set (REQ-14)."""
+        _emit({'type': event, 'reason': reason, **facts})
+
+    def _record_outcome(result: DelegationResult, write: bool) -> None:
+        """REQ-11: which profile and model, and did it come back at all."""
+        if db is None or not session_id:
+            return
+        from .execution import ExecutionStore
+
+        try:
+            db.record_delegation_outcome(
+                session_id, delegation_id=result.delegation_id,
+                function=result.function, model=result.model,
+                brief_kind='coding' if write else 'research',
+                status=result.status, run_id=run_id,
+                attempt_id=ExecutionStore(
+                    db, str(workdir)).live_attempt(session_id),
+                **result.spend)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a run
+            logging.getLogger(__name__).warning(
+                'delegation outcome not recorded for %s', result.delegation_id,
+                exc_info=True)
+
+    def _decided(verdict: 'ApplyVerdict') -> None:
+        """A return was validated: record its fate, and name a refusal."""
+        from .outcomes import refusal_reason
+
+        if db is not None:
+            try:
+                db.record_delegation_verdict(
+                    verdict.delegation_id, verdict.reason, verdict.accepted)
+            except Exception:  # noqa: BLE001 - as above
+                logging.getLogger(__name__).warning(
+                    'delegation verdict not recorded for %s',
+                    verdict.delegation_id, exc_info=True)
+        if not verdict.accepted:
+            _refused('APPLY_REFUSED', refusal_reason(verdict.reason),
+                     delegation_id=verdict.delegation_id,
+                     verdict=verdict.reason, detail=verdict.detail)
+
+    def _losing_streak(function: str | None, models: set[str]) -> str:
+        """A profile whose returns keep being refused, said out loud (REQ-11)."""
+        if db is None:
+            return ''
+        return ''.join(
+            f"\n\nWarning: the last {r['rejected_in_a_row']} returns in a row "
+            f"were refused from {function or 'the default subagent'} on "
+            f"{r['model']}. Consider another profile, or do this work yourself."
+            for r in db.delegation_track_record()
+            if r['function'] == function and r['model'] in models
+            and r['rejected_in_a_row'] >= _LOSING_STREAK)
+
     def _resolve_profile_model(name: str):
         if model_resolver is not None:
             return model_resolver(name)
@@ -1394,9 +1454,8 @@ def build_delegation_toolset(
         """R111 DE-3 (REQ-12): one hop, as a control. A child that gets this
         toolset at depth >= MAX_DEPTH is refused by name instead of running -
         the rule does not rest on nobody handing the child the tool."""
-        _emit({'type': 'DELEGATION_REFUSED', 'reason': 'depth',
-               'depth': depth, 'max_depth': MAX_DEPTH,
-               'task': task[:200], 'function': function})
+        _refused('DELEGATION_REFUSED', 'depth', depth=depth,
+                 max_depth=MAX_DEPTH, task=task[:200], function=function)
         return (
             f'Refused: delegation depth {depth} is at the one-hop limit '
             f'(MAX_DEPTH={MAX_DEPTH}). A subagent may not delegate - do '
@@ -1490,6 +1549,9 @@ def build_delegation_toolset(
         # brief with no boundary is refused before any spend. Checked here,
         # ahead of the worktree and the run, so a refusal costs nothing.
         if write and not coding_brief_is_scoped(files_in_scope or [], partition):
+            _refused('DELEGATION_REFUSED', 'unscoped-brief',
+                     delegation_id=delegation_id, task=task[:200],
+                     function=function)
             return _refusal(
                 'unscoped-brief: a write delegation must name files_in_scope '
                 '(the files this specialist may touch) or state a partition '
@@ -1689,10 +1751,12 @@ def build_delegation_toolset(
                 abort_reason, limits, used_requests, cfg.max_requests
             )
             stopped = _result(status='budget', reason=message)
+            _record_outcome(stopped, write)
             return message + render_envelope(stopped), stopped
         output = str(result.output)
         diff = (sandbox_diff or '') if (write and isolated) else ''
         returned = _result(status='returned', child_output=output, diff=diff)
+        _record_outcome(returned, write)
         if write:
             # R111 DE-5 (#482): the returned patch is what `apply_delegation`
             # can land. Recorded with the brief's boundary so the boundary can
@@ -1757,6 +1821,7 @@ def build_delegation_toolset(
             'files': verdict.files_touched,
             'units': verdict.units,
         })
+        _decided(verdict)
         return verdict
 
     async def apply_delegation(delegation_id: str, plan_id: str = '') -> str:
@@ -1819,12 +1884,15 @@ def build_delegation_toolset(
         model_label = _model_label(_staff(function)[0])
         gate = resolve_gate_command(workdir, acceptance)
         if gate is None:
+            _refused('DELEGATION_REFUSED', 'red-gate', plan_id=plan_id)
             raise ModelRetry(
                 'red-gate: nothing can prove this work. Pass `acceptance`, or '
                 'declare [fleet].gate in .codingdude.toml')
         try:
             share = fanout_share(ctx.usage_limits, ctx.usage, len(tasks))
         except ValueError as exc:
+            _refused('DELEGATION_REFUSED', 'budget-exhausted', plan_id=plan_id,
+                     detail=str(exc))
             raise ModelRetry(f'budget-exhausted: {exc}') from exc
         registry.retire(plan_id)
         proofs = dict.fromkeys([gate.command, acceptance.strip()])
@@ -1884,6 +1952,7 @@ def build_delegation_toolset(
                            'input_tokens': usages[i].input_tokens,
                            'output_tokens': usages[i].output_tokens,
                            'cost_usd': usages[i].cost})
+                _record_outcome(outcome, write=True)
             returns.append(Return(tasks[i], outcome))
 
         async def _next(delegation_id: str) -> 'ApplyVerdict':
@@ -1891,13 +1960,14 @@ def build_delegation_toolset(
                 raise OperatorHalt('AGENT_STOP: consolidation stopped')
             return await _land(delegation_id, plan_id, gate=gate)
 
-        summary = await consolidate(plan, returns, workdir, gate, _next)
+        summary = await consolidate(plan, returns, workdir, gate, _next, _decided)
         if grader is not None and summary.landed:
             summary = await grader.evaluate_consolidation(summary)
             _emit({'type': 'CONSOLIDATION_GRADED', 'plan_id': plan_id,
                    'verdict': summary.grade['verdict'],
                    'findings': len(summary.grade['findings'])})
-        return summary.render_markdown()
+        return summary.render_markdown() + _losing_streak(
+            function, {r.result.model for r in returns if r.result is not None})
 
     async def plan_fanout(task: str, files: list[str] | None = None) -> str:
         '''Price a fan-out before taking it: derive a disjoint partition.
@@ -1919,7 +1989,8 @@ def build_delegation_toolset(
         if not targets:
             return ('plan_fanout needs the files the fan-out would touch: pass '
                     '`files`, or name the paths in the task')
-        plan = registry.register(plan_partition(task, targets, workdir=workdir))
+        plan = registry.register(plan_partition(
+            task, targets, workdir=workdir, max_parallel=cfg.max_parallel))
         _emit({
             'type': 'FANOUT_PLANNED',
             'plan_id': plan.plan_id,

@@ -112,6 +112,8 @@ class PluginContext:
     # R93-A: per-run delegated-spend ledger, so the run's own usage row is
     # charged the remainder (see delegation.DelegatedSpend). None = unwired.
     spend_ledger: object | None = None
+    # R111 DE-9 (#486): the run a delegation outcome belongs to.
+    run_id: str | None = None
     # R111 DE-3 (REQ-12): how many delegation hops deep this assembly is.
     # 0 for a main-agent run; `delegate` refuses at MAX_DEPTH rather than
     # relying on the delegation toolset never being handed to a child.
@@ -224,6 +226,7 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             # R111 DE-8 (#485): what a fan-out assembled is graded by the same
             # fresh read-only evaluator that grades tickets.
             grader=evaluator,
+            run_id=ctx.run_id,
         ))
 
     toolsets.append(build_web_toolset())
