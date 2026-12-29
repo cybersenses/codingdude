@@ -23,6 +23,8 @@ Layout: `<repo>/.codingdude-worktrees/<name>/` with branch
 
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic_ai.toolsets import FunctionToolset
@@ -86,6 +88,24 @@ def remove_worktree(workdir: Path, name: str) -> None:
         _git(workdir, 'worktree', 'remove', '--force', str(path), check=False)
         _git(workdir, 'worktree', 'prune', check=False)
     _git(workdir, 'branch', '-D', f'{BRANCH_PREFIX}{name}', check=False)
+
+
+@contextmanager
+def delegation_worktree(workdir: Path, name: str) -> Iterator[tuple[Path, bool]]:
+    """A worktree for one delegation: `(where to work, is it isolated)`.
+
+    Torn down however the block ends, cancellation included. When git cannot
+    provide one, the workdir itself and False.
+    """
+    try:
+        path = create_worktree(workdir, name)
+    except WorktreeError:
+        yield workdir, False
+        return
+    try:
+        yield path, True
+    finally:
+        remove_worktree(workdir, name)
 
 
 def build_worktree_toolset(workdir: Path, approvals=None) -> FunctionToolset:

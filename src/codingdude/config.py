@@ -1068,6 +1068,8 @@ class DelegationConfig:
 
     max_requests: int = 40
     max_cost_usd: float | None = None
+    #: How many children one fan-out runs at a time (R111 DE-9, 1..4).
+    max_parallel: int = 2
 
 
 @dataclass(frozen=True)

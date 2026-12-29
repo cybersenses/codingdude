@@ -3685,3 +3685,45 @@ to the patch, lost work the child had staged or committed, and carried bytecode
 in as unappliable binary files. `_worktree_patch` returns git's stdout untouched,
 measured against the commit the worktree started from. The new tests go through
 the production tools, from the child's edit to the verdict.
+
+## R111 #484 - consolidated fan-out: apply one, gate, apply the next (DE-7)
+
+**What it does.** `delegate_many(plan_id, tasks)` runs one child per unit of a
+`plan_fanout` plan inside one tool call, then lands the returns in plan order,
+each behind its own gate, and answers with ONE summary
+(`consolidation.ConsolidationSummary`). `consolidation.py` owns the order, the
+collision verdicts and the rendering; `tools.py` owns consent, the children and
+the spend.
+
+**Decisions worth stating.**
+
+- *Everything that can refuse for free refuses first*: depth, plan id, task
+  count, approval policy, function profile, gate, budget share, then consent.
+  Consent is one card naming the files, asked before any child spends.
+- *A plan is taken once* (`PlanRegistry.retire`). Its units have landed or been
+  refused; running it again pays for the same answer.
+- *Collisions are decided over the untouched tree.* Once one of the two has
+  landed, "neither" is no longer available. `detect_collision` now honours what
+  its docstring always said: `file:*` contains every unit of that file and a
+  class contains its methods. It used to compare strings, so a module-level
+  change and a function change in one file slipped past each other.
+- *Each child spends on its own accumulator*, folded into the run's in list
+  order. Snapshots of a shared one would charge a child for what its siblings
+  spent meanwhile. The price is that no child can see the session's ceiling
+  being approached, so `delegation.fanout_share` splits what is left between
+  them up front.
+- *One child's failure is its own.* A dead endpoint becomes an `aborted` return;
+  an operator halt or a cancellation still stops everything, with the spend
+  billed and the worktrees gone (`worktrees.delegation_worktree`).
+- *The gate is chosen once per consolidation*, so an early change cannot
+  redefine the gate the later ones face.
+- *The diffs are not in the summary.* They are in the tree; N diffs in the
+  generalist's window is the cost fan-out exists to avoid (PRD Q1).
+
+**Fixed on the way.** A delegation staffed by a function profile was billed under
+the default subagent model's name; it is billed under the model that ran.
+
+**Limits, stated.** Children branch from `HEAD`: they do not see uncommitted work
+in the main tree, including changes an earlier consolidation just landed there.
+And the gate has no baseline: a tree that was already red blames the first
+return.

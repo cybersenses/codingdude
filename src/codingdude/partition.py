@@ -153,6 +153,12 @@ class PlanRegistry:
             return None, 'task-count-mismatch'
         return plan, ''
 
+    def retire(self, plan_id: str) -> None:
+        """A plan is taken once: after that its units have landed or been
+        refused, and running it again pays for the same answer."""
+        if plan_id == self._latest:
+            self._latest = ''
+
 
 def candidate_files(task: str, workdir: Path) -> list[str]:
     """Files the task text names that exist in the workdir, in task order."""

@@ -280,6 +280,41 @@ def child_usage_limits(
     return replace(limits, cost_limit=tighter)
 
 
+def fanout_share(
+    limits: UsageLimits | None, used, children: int,
+) -> UsageLimits | None:
+    """One child's share of what the session may still spend (R111 DE-7).
+
+    Children of a fan-out run at the same time, each on its own accumulator, so
+    none of them sees what the others spend. Splitting the remainder evenly is
+    what keeps them together inside a ceiling none can observe. Raises
+    `ValueError` naming the ceiling when a share would be nothing at all.
+    """
+    if limits is None:
+        return None
+    spent = {
+        'request_limit': used.requests,
+        'tool_calls_limit': used.tool_calls,
+        'input_tokens_limit': used.input_tokens,
+        'output_tokens_limit': used.output_tokens,
+        'total_tokens_limit': used.total_tokens,
+        'cost_limit': Decimal(str(used.cost or 0)),
+    }
+    shares: dict = {}
+    for name, already in spent.items():
+        ceiling = getattr(limits, name)
+        if ceiling is None:
+            continue
+        left = ceiling - already
+        share = left / children if name == 'cost_limit' else left // children
+        if share <= 0:
+            raise ValueError(
+                f'the session has {max(left, 0)} left of its {name} '
+                f'({ceiling}), too little for {children} children')
+        shares[name] = share
+    return replace(limits, **shares)
+
+
 def delegation_slice(used_requests: int, max_requests: int) -> int:
     """The request total a delegation may reach on its own: `used + slice`."""
     return max(0, int(used_requests or 0)) + max(1, int(max_requests))

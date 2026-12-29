@@ -539,3 +539,19 @@ def _run(coro):
     import asyncio
 
     return asyncio.run(coro)
+
+
+@pytest.mark.parametrize(('landed', 'incoming', 'collides'), [
+    ('a.py:*', 'a.py:greet', True),
+    ('a.py:greet', 'a.py:*', True),
+    ('a.py:Box', 'a.py:Box.open', True),
+    ('a.py:Box.open', 'a.py:Box', True),
+    ('a.py:Box.open', 'a.py:Box.shut', False),
+    ('a.py:Box', 'a.py:Boxes', False),
+    ('a.py:*', 'b.py:*', False),
+])
+def test_a_coarser_claim_collides_with_what_it_contains(landed, incoming, collides):
+    """`file:*` is the claim of a change no definition encloses. Compared as a
+    string it collided with nothing but itself, which is finer, not coarser."""
+    report = detect_collision('dlg-b', [incoming], {landed: 'dlg-a'})
+    assert (report is not None) is collides

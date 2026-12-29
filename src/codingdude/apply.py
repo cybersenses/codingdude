@@ -54,7 +54,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
-from .acceptance import rederive, render_claim, resolve_gate_command
+from .acceptance import GateChoice, rederive, render_claim, resolve_gate_command
 from .delegation_result import CommandEvidence, patch_files, scope_violations
 
 ApplyReason = Literal[
@@ -358,6 +358,21 @@ class CollisionReport:
         )
 
 
+def _overlap(one: str, other: str) -> bool:
+    """Do two units share code? `file:*` contains every unit of that file, and
+    a class contains its methods: coarser must collide, never slip past."""
+    file_a, _, symbol_a = one.rpartition(_UNIT_SEP)
+    file_b, _, symbol_b = other.rpartition(_UNIT_SEP)
+    if file_a != file_b:
+        return False
+    return (
+        '*' in (symbol_a, symbol_b)
+        or symbol_a == symbol_b
+        or symbol_a.startswith(f'{symbol_b}.')
+        or symbol_b.startswith(f'{symbol_a}.')
+    )
+
+
 def detect_collision(
     incoming: str,
     units: Sequence[str],
@@ -372,12 +387,12 @@ def detect_collision(
     holders: dict[str, None] = {}
     shared: str | None = None
     for unit in units:
-        holder = applied.get(unit)
-        if holder is None or holder == incoming:
-            continue
-        holders.setdefault(holder, None)
-        if shared is None:
-            shared = unit
+        for claimed, holder in applied.items():
+            if holder == incoming or not _overlap(unit, claimed):
+                continue
+            holders.setdefault(holder, None)
+            if shared is None:
+                shared = unit
     if not holders or shared is None:
         return None
     return CollisionReport(unit=shared, incoming=incoming,
@@ -602,6 +617,7 @@ async def apply_delegation(
     plan_id: str = '',
     before_apply: BeforeApply | None = None,
     may_run: Callable[[str], bool] = lambda command: False,
+    gate: GateChoice | None = None,
 ) -> ApplyVerdict:
     """Land one delegation's returned patch in the tree, gated (REQ-3, 4, 6).
 
@@ -614,7 +630,9 @@ async def apply_delegation(
 
     `plan_id` is carried into the detail when present; the collision set is the
     ledger's, so a plan is never needed to refuse a double claim. `may_run` is
-    the approval policy's answer for the commands the child claimed.
+    the approval policy's answer for the commands the child claimed. `gate` is
+    the command already chosen for a whole consolidation; without one it is
+    resolved here, before the patch lands.
 
     An unknown `delegation_id` is refused rather than guessed at: the id in the
     envelope must be the id passed here.
@@ -633,15 +651,17 @@ async def apply_delegation(
             diff_key=diff_key(''),
             author=author_for(None),
         )
+    # The gate is chosen before the patch lands: a patch cannot pick its own.
     async with ledger.applying:
         return await _apply_one(
-            ledger, workdir, change, plan_id, before_apply, may_run)
+            ledger, workdir, change, plan_id, before_apply, may_run,
+            gate or resolve_gate_command(workdir, change.acceptance))
 
 
 async def _apply_one(
     ledger: DelegationLedger, workdir: Path, change: DelegatedChange,
     plan_id: str, before_apply: BeforeApply | None,
-    may_run: Callable[[str], bool],
+    may_run: Callable[[str], bool], gate: GateChoice | None,
 ) -> ApplyVerdict:
     files = patch_files(change.diff)
     units = touched_units(change.diff, workdir)
@@ -674,8 +694,6 @@ async def _apply_one(
     if collision is not None:
         return _refused(change, 'partition-collision', collision.render(),
                         units, files)
-    # Chosen before the patch lands, so a patch cannot pick its own gate.
-    gate = resolve_gate_command(workdir, change.acceptance)
     if gate is None:
         return _refused(
             change, 'red-gate',

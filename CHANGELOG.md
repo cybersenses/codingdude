@@ -4,6 +4,12 @@
 
 ### Added
 
+- **One plan, several subagents, one change back (#484, R111)**: `delegate_many`
+  runs a `plan_fanout` plan in parallel, each subagent in its own worktree and
+  limited to its own files. Their changes then land one at a time behind the
+  gate, so the one that turns the tree red is named and only it is taken back
+  out. The answer is a single summary with the evidence and the price.
+
 - **A subagent's change is proved before it is kept (#483, R111)**: applying a
   delegation now runs the project's gate over it (`[fleet].gate` in
   `.codingdude.toml`, else the brief's acceptance command, else the project's
