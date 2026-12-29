@@ -183,6 +183,12 @@ async def test_run_gate_reports_the_real_exit_code_and_the_summary_line(repo):
     assert (evidence.exit_code, evidence.key_output_line) == (1, '3 failed')
 
 
+async def test_a_gate_of_several_lines_is_judged_by_its_last(repo):
+    """cmd.exe ran the first line only, so this red gate was green."""
+    evidence = await run_gate(repo, "echo 'first'\nexit 3")
+    assert evidence.exit_code == 3
+
+
 async def test_run_gate_gives_a_command_900_seconds(repo, monkeypatch):
     seen = {}
 

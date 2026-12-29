@@ -34,6 +34,11 @@
   the first request, summarises from both ends of the old conversation (48,000
   characters, was the first 8,000), and carries on if the summary fails.
 
+- **A subagent's command of several lines runs to its end on Windows (R111)**:
+  cmd.exe stopped at the first newline and still reported `exit 0`, so a script
+  did nothing and said it had. Subagents, sandboxes and gates now use the main
+  agent's shell, Git Bash. A `[fleet].gate` has to be a bash command.
+
 - **A stuck subagent no longer holds up its group (R111)**: a subagent answer
   that takes over 300 s, or thinks until its allowance is gone, is stopped, and
   the subagent continues once from the same point with thinking off. A second one

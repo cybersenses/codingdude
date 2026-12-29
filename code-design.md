@@ -3810,3 +3810,18 @@ the advertised completion cap.
   which a child does not have. The test for a runaway is shared, the loop is not.
 - *No `max_tokens` is invented.* A child sends the configured one or the
   advertised one; for a model with neither the provider decides, as before.
+
+## R111 - one shell for the child, its claims and the gate
+
+**What it does.** `exec_in_sandbox_dir` and `run_gate` run a command through
+`shell_argv`, like the main agent's shell tool. Both used cmd.exe on Windows.
+
+**Decisions worth stating.**
+
+- *It was found by reading a child's requests.* One spent all 40 on a one-line
+  edit: each `python -c` script of several lines came back `exit 0` and had not
+  run. The same cut made a red gate of two lines green.
+- *The gate moved too.* A claim is checked by running the child's command again,
+  and in another shell single quotes alone make a true claim false.
+- *Always bash, whatever `[shell].default` says.* Models write bash unasked. Git
+  brings it on Windows, and without git there is no worktree to run in.

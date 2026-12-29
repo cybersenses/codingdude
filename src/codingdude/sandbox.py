@@ -29,7 +29,7 @@ from pathlib import Path
 
 from pydantic_ai.toolsets import FunctionToolset
 
-from .tools import _resolve_gate, run_captured, scrubbed_env
+from .tools import _resolve_gate, run_captured, scrubbed_env, shell_argv
 from .worktrees import (
     BRANCH_PREFIX,
     WORKTREE_DIRNAME,
@@ -228,8 +228,10 @@ async def exec_in_sandbox_dir(
     env = scrubbed_env()
     path_key = next((k for k in env if k.lower() == 'path'), 'PATH')
     env[path_key] = f'{env_bin}{os.pathsep}{env.get(path_key, "")}'
-    cap = await run_captured([command], cwd=sandbox, timeout=EXEC_TIMEOUT,
-                             env=env, shell=True)
+    # The main agent's shell, not cmd.exe: that stops at the first newline and
+    # still exits 0, so a script of several lines did nothing and said it had.
+    cap = await run_captured(shell_argv(command), cwd=sandbox,
+                             timeout=EXEC_TIMEOUT, env=env)
     if cap is None:
         return f'exit -1\n command timed out after {EXEC_TIMEOUT}s'
     summary = f'exit {cap.code}\n{cap.combined}' if cap.combined else f'exit {cap.code}'

@@ -253,3 +253,23 @@ async def test_the_childs_claims_reach_the_verdict(workdir):
         workdir, ['python edit.py'], ['a.txt'])
     assert 'gate: git --version -> exit 0' in verdict
     assert 'mypy: claimed "Success"' in verdict
+
+
+async def test_a_command_of_several_lines_runs_to_its_last_line(tmp_path):
+    """cmd.exe stops at the first newline and reports success: a child's
+    `python -c` script did nothing and said `exit 0`, thirty steps in a row."""
+    from codingdude.sandbox import exec_in_sandbox_dir
+    from codingdude.worktrees import WORKTREE_DIRNAME
+
+    box = tmp_path / WORKTREE_DIRNAME / 'box'
+    box.mkdir(parents=True)
+    said = await exec_in_sandbox_dir(tmp_path, 'box', (
+        'python -c "\n'
+        'from pathlib import Path\n'
+        "Path('made.txt').write_text('done')\n"
+        'print(1 + 1)\n'
+        '" && \\\n'
+        "echo 'single quoted' last"))
+    assert (box / 'made.txt').read_text() == 'done'
+    assert said.split()[:2] == ['exit', '0']
+    assert '2' in said and 'single quoted last' in said

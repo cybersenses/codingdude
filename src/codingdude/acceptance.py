@@ -46,7 +46,7 @@ from typing import Literal, NamedTuple
 from .config import load_project_config
 from .delegation_result import CommandEvidence, collapse
 from .sandbox import _venv_bin
-from .tools import run_captured, scrubbed_env
+from .tools import run_captured, scrubbed_env, shell_argv
 
 #: How many commands one application may re-run, the gate included (PRD Q6).
 REDERIVATION_CAP = 3
@@ -188,10 +188,14 @@ def _can_start(workdir: Path, command: str) -> bool:
 async def run_gate(
     workdir: Path, command: str, timeout: int = GATE_TIMEOUT_SECONDS,
 ) -> CommandEvidence:
-    """Run one command in the workdir and report what it really did."""
+    """Run one command in the workdir and report what it really did.
+
+    In the shell the child ran it in, or a claim that was true there could be
+    contradicted here by quoting alone.
+    """
     captured = await run_captured(
-        [command], cwd=workdir, timeout=timeout,
-        env=_command_env(workdir), shell=True)
+        shell_argv(command), cwd=workdir, timeout=timeout,
+        env=_command_env(workdir))
     if captured is None:
         return CommandEvidence(command, -1, f'timed out after {timeout}s')
     return CommandEvidence(
