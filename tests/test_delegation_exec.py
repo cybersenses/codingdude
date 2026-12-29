@@ -91,7 +91,7 @@ async def test_default_delegation_has_no_exec_tool(engine, workdir):
         model=delegator({'task': 't'}),
         subagent_model=sub_script({'report_tools': True}),
     )
-    assert 'TOOLS:glob,grep,list_dir,read_file' in outcome.output
+    assert 'TOOLS:find_definition,find_references,glob,grep,list_dir,read_file' in outcome.output
 
 
 async def test_write_delegation_exposes_exec_tool(engine, workdir):

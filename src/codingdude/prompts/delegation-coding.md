@@ -11,6 +11,7 @@ Rules:
 - Touch only the files the brief puts in scope, and never a forbidden path.
 - Change files with `edit_file`, `edit_symbol` and `write_file`, which keep a
   file's line endings. The shell is for running things, not for editing.
+- `find_definition` and `find_references` find a symbol faster than `grep`.
 - Prove the change with the acceptance command the brief names, and report its
   real output. A claim you did not run is worse than an empty evidence list:
   the parent re-runs the gate and a contradiction blocks the change.

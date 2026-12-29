@@ -1548,10 +1548,13 @@ def build_delegation_toolset(
         )
         from .delegation_result import (
             assemble_result,
+            has_result_block,
+            patch_files,
             render_envelope,
             result_block_instruction,
         )
         from .prompts import load_prompt
+        from .ruff_check import MAX_SHOWN, new_findings
         from .sandbox import exec_in_sandbox_dir, prepare_child_env
         from .worktrees import delegation_worktree
 
@@ -1659,6 +1662,9 @@ def build_delegation_toolset(
             toolsets: list = [build_toolset(
                 agent_workdir, read_only=not (write and isolated),
                 approvals=approvals, refuse_edit=outside_the_brief)]
+            from .ast_tools import navigation
+
+            toolsets.append(navigation(agent_workdir))
             toolsets.extend(extra_toolsets)
             # DE-3 (REQ-12): the child's own toolset assembly runs one hop deeper.
             # With MAX_DEPTH = 1 nothing is appended here - the one-hop rule holds
@@ -1688,7 +1694,7 @@ def build_delegation_toolset(
             # Applied OUTSIDE error feedback so `OperatorHalt` escapes unconverted
             # to the engine's halted-outcome handler, matching the main agent's
             # ordering in engine._assemble_agent.
-            from .operator_files import operator_files_toolset
+            from .operator_files import OperatorHalt, operator_files_toolset
 
             toolsets = [operator_files_toolset(toolsets, workdir)]
             instructions = load_prompt(instruction_prompt)
@@ -1731,16 +1737,48 @@ def build_delegation_toolset(
             result = None
             aborted = False
             abort_reason: str | None = None
-            try:
-                result = await run_child(
-                    sub_agent, run_input, usage=usage, usage_limits=limits,
-                    thinking=thinks,
+            output, unrepaired = '', []
+
+            async def _ask(prompt: str, history: list | None = None):
+                return await run_child(
+                    sub_agent, prompt, usage=usage, usage_limits=limits,
+                    thinking=thinks, message_history=history,
                     on_retry=lambda exc: _emit({
                         'type': 'DELEGATION_RETRY',
                         'delegation_id': delegation_id,
                         'reason': f'{type(exc).__name__}: {exc}',
                         'thinking': 'off' if thinks else 'unchanged'}),
                 )
+
+            async def _ruff(repaired: bool) -> list[str]:
+                files = patch_files(await _worktree_patch(agent_workdir, base_sha))
+                found = await asyncio.to_thread(
+                    new_findings, agent_workdir, base_sha, files)
+                if found is not None:
+                    _emit({'type': 'RUFF_CHECK', 'delegation_id': delegation_id,
+                           'after_repair': repaired, 'findings': found})
+                return found or []
+
+            try:
+                result = await _ask(run_input)
+                output = str(result.output)
+                if write and isolated and (unrepaired := await _ruff(False)):
+                    # Once: what it cannot repair is the parent's to know.
+                    try:
+                        fixed = str((await _ask(
+                            'ruff finds this in your change, and not before it:\n'
+                            + '\n'.join(unrepaired[:MAX_SHOWN])
+                            + '\nRepair it, then give your complete final answer '
+                            'again.', result.all_messages())).output)
+                        if has_result_block(fixed) or not has_result_block(output):
+                            output = fixed
+                    except OperatorHalt:
+                        raise
+                    except Exception:  # noqa: BLE001 - the work itself is done
+                        logging.getLogger(__name__).warning(
+                            'subagent %s did not finish the ruff repair',
+                            delegation_id, exc_info=True)
+                    unrepaired = await _ruff(True)
             except UsageLimitExceeded as exc:
                 # The spend of an aborted delegation is still real: fall
                 # through to the shared billing/trace path below instead of
@@ -1809,9 +1847,10 @@ def build_delegation_toolset(
             stopped = _result(status='budget', reason=message)
             _record_outcome(stopped, write, time.monotonic() - started)
             return message + render_envelope(stopped), stopped
-        output = str(result.output)
         diff = (sandbox_diff or '') if (write and isolated) else ''
         returned = _result(status='returned', child_output=output, diff=diff)
+        returned.could_not_do.extend(
+            f'ruff: {finding}' for finding in unrepaired[:MAX_SHOWN])
         _record_outcome(returned, write, time.monotonic() - started)
         if write:
             # R111 DE-5 (#482): the returned patch is what `apply_delegation`

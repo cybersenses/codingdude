@@ -15,12 +15,14 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """AST tools: find_definition / find_references for Python via tree-sitter."""
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
-from .tools import skip_parts
+from .tools import skip_dir
 
 MAX_RESULTS = 50
 
@@ -39,16 +41,26 @@ def _resolve_contained(workdir: Path, path: str) -> Path:
     return target
 
 
+def _files_below(target: Path) -> Iterator[Path]:
+    """The project's files under a directory, in order.
+
+    Pruned before descending: listing the installed packages only to leave them
+    out took 11 s a lookup here, and every subagent's copy has its own set.
+    """
+    for dirpath, dirnames, filenames in os.walk(target):
+        dirnames[:] = sorted(d for d in dirnames if not skip_dir(d))
+        for name in sorted(filenames):
+            yield Path(dirpath, name)
+
+
 def _python_files(workdir: Path, path: str = "."):
-    root = workdir.resolve()
     target = _resolve_contained(workdir, path)
     if target.is_file():
         yield target
         return
-    for f in sorted(target.rglob('*.py')):
-        if skip_parts(f.relative_to(root)):
-            continue
-        yield f
+    for f in _files_below(target):
+        if f.suffix == '.py':
+            yield f
 
 
 def _parse(source: bytes):
@@ -63,6 +75,20 @@ def _walk(node):
     yield node
     for child in node.children:
         yield from _walk(child)
+
+
+def reading_tools(workdir: Path) -> list:
+    """What every reading subagent has: the files, and where a symbol lives and
+    is used. Both read the files themselves, so they are right in a subagent's own
+    copy, where a CodeGraph index of the main tree is not."""
+    from .tools import build_toolset
+
+    return [build_toolset(workdir, read_only=True), navigation(workdir)]
+
+
+def navigation(workdir: Path):
+    return build_ast_toolset(workdir).filtered(
+        lambda ctx, tool: tool.name in ('find_definition', 'find_references'))
 
 
 def build_ast_toolset(workdir: Path) -> FunctionToolset:
@@ -100,38 +126,29 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
         """All navigation-only files under path, sorted."""
         from codingdude.langs import NAV_SUFFIXES
 
-        root = workdir.resolve()
         target = _resolve_contained(workdir, path)
         if target.is_file():
             yield target
             return
-        for f in sorted(target.rglob('*')):
-            if f.suffix.lower() not in NAV_SUFFIXES:
-                continue
-            if skip_parts(f.relative_to(root)):
-                continue
-            yield f
+        for f in _files_below(target):
+            if f.suffix.lower() in NAV_SUFFIXES:
+                yield f
 
     def _registered_files(path: str = '.'):
         """Files with registered (non-Python, non-navigation) suffixes."""
         from codingdude.langs import spec_for
 
-        root = workdir.resolve()
         target = _resolve_contained(workdir, path)
         if target.is_file():
             yield target
             return
-        for f in sorted(target.rglob('*')):
-            if not f.is_file():
-                continue
+        for f in _files_below(target):
             spec = spec_for(f.suffix.lower())
             if (
                 spec is None
                 or spec.navigation_only
                 or f.suffix.lower() == '.py'
             ):
-                continue
-            if skip_parts(f.relative_to(root)):
                 continue
             yield f
 
@@ -160,6 +177,8 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
             if spec is None or spec.navigation_only:
                 continue
             source = f.read_bytes()
+            if symbol.rsplit('.', 1)[-1].encode() not in source:
+                continue
             rel = f.relative_to(workdir)
             for name, info in _collect(source, spec).items():
                 if name == symbol or name.rsplit('.', 1)[-1] == symbol:
@@ -175,7 +194,10 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
         _check_python(path)
         results = []
         for f in _python_files(workdir, path):
-            tree = _parse(f.read_bytes())
+            source = f.read_bytes()
+            if symbol.encode() not in source:
+                continue
+            tree = _parse(source)
             for node in _walk(tree.root_node):
                 if node.type in ('function_definition', 'class_definition'):
                     name_node = node.child_by_field_name('name')
@@ -200,6 +222,8 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
             if spec is None or spec.navigation_only:
                 continue
             source = f.read_bytes()
+            if symbol.encode() not in source:
+                continue
             rel = f.relative_to(workdir)
             tree = _parse_generic(source, spec)
             for node in _walk(tree.root_node):
@@ -237,7 +261,11 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
                 break
 
         for f in _python_files(workdir, path):
-            tree = _parse(f.read_bytes())
+            source = f.read_bytes()
+            if symbol.encode() not in source:
+                continue
+            lines = source.splitlines()
+            tree = _parse(source)
             for node in _walk(tree.root_node):
                 if node.type != 'identifier' or node.text != symbol.encode():
                     continue
@@ -245,11 +273,12 @@ def build_ast_toolset(workdir: Path) -> FunctionToolset:
                 if parent and parent.type in (
                     'function_definition',
                     'class_definition',
-                ) and parent.child_by_field_name('name') is node:
+                ) and parent.child_by_field_name('name') == node:
                     continue  # the definition itself, not a reference
                 rel = f.relative_to(workdir)
                 line = node.start_point[0] + 1
-                results.append(f'reference: {rel}:{line}')
+                text = lines[line - 1].decode('utf-8', 'replace').strip()
+                results.append(f'reference: {rel}:{line}: {text[:120]}')
                 if len(results) >= MAX_RESULTS:
                     break
             if len(results) >= MAX_RESULTS:

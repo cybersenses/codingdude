@@ -126,7 +126,7 @@ async def test_subagent_toolset_is_read_only(engine, workdir):
         model=delegator('list your tools'),
         subagent_model=scripted(subagent_lists_tools),
     )
-    assert 'TOOLS:glob,grep,list_dir,read_file' in outcome.output
+    assert 'TOOLS:find_definition,find_references,glob,grep,list_dir,read_file' in outcome.output
     for dangerous in ('edit_file', 'write_file', 'shell', 'delegate'):
         assert dangerous not in outcome.output
 

@@ -23,6 +23,11 @@
   changes included, and edit with the same tools as the main agent instead of
   shell scripts that could rewrite a file's line endings. An edit outside their
   task is refused on the spot.
+- **Every subagent can look up where something is defined and used**, in its own
+  copy of the project, and so can the evaluator and the reviewer. The two lookups
+  took 11 to 21 seconds in this project and now take under one.
+- **ruff checks what a subagent changed**, in projects that use ruff. New findings
+  go back to it once; what it leaves is named in the result.
 - **The question before a fan-out names its price**: about how many tokens and
   minutes the subagents will take, going by earlier ones on the same model.
 - **The backup model covers every job**: a helper, specialist, evaluator or

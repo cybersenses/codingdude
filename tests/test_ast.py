@@ -105,3 +105,22 @@ async def test_unsupported_language_degrades_gracefully(engine, workdir):
         ),
     )
     assert outcome.output == 'graceful'
+
+
+def test_lookups_never_descend_into_installed_packages(tmp_path, monkeypatch):
+    import os
+
+    from codingdude.ast_tools import build_ast_toolset
+
+    for name in ('.venv/lib/dep.py', 'node_modules/dep.js', 'src/app.py'):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text('def greet():\n    pass\n\n\ngreet()\n')
+    listed = []
+    scan = os.scandir
+    monkeypatch.setattr(os, 'scandir', lambda p='.': listed.append(str(p)) or scan(p))
+    tools = build_ast_toolset(tmp_path).tools
+    found = tools['find_references'].function('greet')
+    assert found.replace('\\', '/') == 'reference: src/app.py:5: greet()', (
+        'the use, with its line, and not the definition')
+    assert 'src/app.py:1' in tools['find_definition'].function('greet').replace('\\', '/')
+    assert not [p for p in listed if '.venv' in p or 'node_modules' in p]

@@ -251,8 +251,8 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     from pydantic_ai import Agent
 
     from .agent_caps import ONE_SHOT, cache_capabilities
+    from .ast_tools import reading_tools
     from .prompts import load_prompt
-    from .tools import build_toolset
 
 
     workdir = db.session_workdir(session_id)
@@ -272,7 +272,7 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     # the evaluator: glob/grep/list_dir/read_file against the session workdir.
     # Without it the Agent raised "No tools available" for any read attempt
     # and the directives were unfulfillable by construction.
-    toolsets = [build_toolset(Path(workdir), read_only=True)] if workdir else []
+    toolsets = reading_tools(Path(workdir)) if workdir else []
     # R91 #338: one-shot cache profile — the reviewer re-sends its long
     # instructions with a different diff every call, so only the prefix is
     # worth caching.

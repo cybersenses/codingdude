@@ -126,7 +126,8 @@ def unanswered(messages) -> list:
 
 
 async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
-                    on_retry: Callable[[Exception], None] | None = None):
+                    on_retry: Callable[[Exception], None] | None = None,
+                    message_history: list | None = None):
     """`agent.run`, continued once when an answer gets stuck.
 
     Stuck is an answer past its deadline, one that only repeats itself, or a
@@ -140,7 +141,8 @@ async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
 
     with capture_run_messages() as messages:
         try:
-            return await agent.run(prompt, usage=usage, usage_limits=usage_limits)
+            return await agent.run(prompt, message_history=message_history,
+                                   usage=usage, usage_limits=usage_limits)
         except Exception as exc:
             if not (isinstance(exc, (StuckAnswer, RepeatedAnswer))
                     or (thinking and output_token_limit_from(exc))):

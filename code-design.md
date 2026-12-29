@@ -3800,6 +3800,14 @@ is PASS. The event is `CONSOLIDATION_GRADED{verdict}`.
   `content_tree`, on no branch, so uncommitted and untracked work is there, a
   second fan-out builds on the first, and the patch holds the child's change
   alone. The user's index and branches are not touched. Ignored files stay out.
+- *Finding its way.* `ast_tools.navigation` (`find_definition`, `find_references`)
+  for every child, the evaluator and the reviewer. They read the files, so they
+  are right in a child's own worktree. CodeGraph is not given: started inside a
+  worktree it answers from the main tree's index and misses the child's edits.
+- *`ruff_check.new_findings`.* The changed files before and after, only what is
+  new, only where the project configures ruff. One repair round on the same
+  history and limits; what is left goes in `could_not_do`. A repair that dies
+  does not lose the work. `RUFF_CHECK` is the event.
 - *Its own price.* `delegation_outcomes.seconds` is new. `FanoutQuote` carries
   `children_tokens`, `children_seconds` and `children_basis`: the median of the
   last 20 coding children on that model, per unit and per wave. Without history

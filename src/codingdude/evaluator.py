@@ -36,9 +36,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .ast_tools import reading_tools
 from .db import Database
 from .execution import CONSOLIDATION_TRIGGER, NO_VERDICT, ExecutionStore, content_tree
-from .tools import build_toolset, run_captured
+from .tools import run_captured
 
 if TYPE_CHECKING:
     from .consolidation import ConsolidationSummary
@@ -335,7 +336,7 @@ class WorkEvaluator:
         if self.thinking is not None:
             settings['thinking'] = self.thinking
         toolsets = [error_feedback_toolset([
-            build_toolset(self.workdir, read_only=True),
+            *reading_tools(self.workdir),
             FunctionToolset([submit_verdict]),
         ])]
         thinks = will_think(self.model, self.thinking)
