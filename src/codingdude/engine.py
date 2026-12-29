@@ -1942,7 +1942,7 @@ class Engine:
             TextPartDelta,
         )
 
-        from .repetition import RepetitionWatch
+        from .repetition import RepetitionWatch, thinking_limit
 
         emit = traced
         async with agent.iter(prompt, message_history=history or None,
@@ -1953,7 +1953,8 @@ class Engine:
                     if not stream:
                         continue
                     emit({'type': 'TEXT_MESSAGE_START', 'role': 'assistant'})
-                    watch = RepetitionWatch()
+                    watch = RepetitionWatch(
+                        thinking_limit(self._config.models, run.ctx.deps.model))
                     async with node.stream(run.ctx) as node_stream:
                         async for event in node_stream:
                             watch.see(event)

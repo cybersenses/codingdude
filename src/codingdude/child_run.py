@@ -35,7 +35,7 @@ from pydantic_ai import capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.settings import ModelSettings
 
-from .repetition import RepeatedAnswer, StopRepetition
+from .repetition import RepeatedAnswer, StopRepetition, thinking_limit
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ async def child_guards(models, model, toolsets, prompt: str, *,
         AnswerLimits(
             getattr(models, 'max_tokens', None) or completion_limit_for(name),
             cm),
-        StopRepetition(),
+        StopRepetition(thinking_limit(models, model)),
         *context_capabilities(
             cm, per_request=getattr(models, 'compact_per_request', True)),
     ]

@@ -180,6 +180,9 @@ class ModelLineup:
     # needs no pricing, so it is the ceiling that always holds.
     max_cost_usd: float | None = None
     max_total_tokens: int | None = None
+    # Tokens one answer may think for (`repetition.thinking_limit`): None = the
+    # built-in limit for a model on this computer, 0 = no limit.
+    max_thinking_tokens: int | None = None
     # Per-request context compaction (R91 #337): before EVERY model request,
     # when the token estimate crosses `compact_at`, oversized/old tool
     # returns are stubbed (LLM-free; parts never dropped). Set false to
@@ -415,6 +418,7 @@ class ModelLineupIn(BaseModel):
     request_limit: int = Field(default=500, ge=1)
     max_cost_usd: float | None = Field(default=None, gt=0)
     max_total_tokens: int | None = Field(default=None, gt=0)
+    max_thinking_tokens: int | None = Field(default=None, ge=0)
     compact_per_request: bool = True
     prompt_cache: CacheSpec = DEFAULT_CACHE_RETENTION
     prompt_cache_messages: bool = True
@@ -532,6 +536,7 @@ def models_payload(config: Config) -> dict:
             # a GET -> PUT round-trip would silently clear one.
             'max_cost_usd': config.models.max_cost_usd,
             'max_total_tokens': config.models.max_total_tokens,
+            'max_thinking_tokens': config.models.max_thinking_tokens,
             'compact_per_request': config.models.compact_per_request,
             # #464: carried like every other field — dropping it here reset
             # on-demand MCP schemas on any project that pins a `[models]`
@@ -1319,6 +1324,15 @@ def validate_max_parallel(value, where: str) -> int:
     return value
 
 
+def validate_thinking_tokens(value: object) -> int | None:
+    """0 means no limit here, so it is not an error as in the other ceilings."""
+    if value is None or (isinstance(value, int) and not isinstance(value, bool)
+                         and value >= 0):
+        return value
+    raise ValueError(f'config.toml [models] max_thinking_tokens: {value!r} is not '
+                     'a whole number of tokens (0 = no limit)')
+
+
 def validate_optional_tokens(value, where: str) -> int | None:
     """An optional positive token ceiling for one run (R94-B #346)."""
     if value is None:
@@ -1588,6 +1602,8 @@ def load_config(home: Path | None = None) -> Config:
                 models.get('max_total_tokens', defaults.models.max_total_tokens),
                 where='config.toml [models] max_total_tokens',
             ),
+            max_thinking_tokens=validate_thinking_tokens(
+                models.get('max_thinking_tokens', defaults.models.max_thinking_tokens)),
             compact_per_request=models.get(
                 'compact_per_request', defaults.models.compact_per_request),
             defer_mcp_tools=bool(models.get(
@@ -1737,6 +1753,7 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         # configured cap that silently vanished.
         'max_cost_usd': config.models.max_cost_usd,
         'max_total_tokens': config.models.max_total_tokens,
+        'max_thinking_tokens': config.models.max_thinking_tokens,
         'compact_per_request': config.models.compact_per_request,
         # #464: carried like every other field — dropping it here flipped MCP
         # schemas back to eager on any project that pins a `[models]` override.
@@ -1771,6 +1788,7 @@ def apply_project_models(config: Config, workdir: Path) -> Config:
         request_limit=validated.request_limit,
         max_cost_usd=validated.max_cost_usd,
         max_total_tokens=validated.max_total_tokens,
+        max_thinking_tokens=validated.max_thinking_tokens,
         compact_per_request=validated.compact_per_request,
         defer_mcp_tools=validated.defer_mcp_tools,
         prompt_cache=validated.prompt_cache,
