@@ -1529,7 +1529,8 @@ def apply_provider_keys(config: Config) -> None:
 def load_project_config(workdir: Path) -> dict:
     """Per-project overrides from `.codingdude.toml` in the Workdir.
 
-    Currently: shell (str or table) and the `[models]` table (#210). The
+    Currently: shell (str or table), `[fleet].gate` (#483, returned as
+    `fleet_gate`), `[kickoff]`, and the `[models]` table (#210). The
     models dict is returned raw — validation lives in
     apply_project_models, which merges it over the global lineup.
     """
@@ -1550,6 +1551,15 @@ def load_project_config(workdir: Path) -> dict:
     models = raw.get('models')
     if isinstance(models, dict):
         out['models'] = models
+    fleet = raw.get('fleet')
+    if isinstance(fleet, dict) and 'gate' in fleet:
+        gate = fleet['gate']
+        if isinstance(gate, str) and gate.strip():
+            out['fleet_gate'] = gate.strip()
+        else:
+            logging.getLogger(__name__).warning(
+                '.codingdude.toml [fleet] gate: expected a command, got %r; '
+                'ignored', gate)
     kickoff = raw.get('kickoff')
     if isinstance(kickoff, dict):
         texts = {

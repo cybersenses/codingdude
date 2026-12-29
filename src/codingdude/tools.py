@@ -1196,6 +1196,29 @@ def _usage_delta(before: _UsageTotals, after) -> _UsageTotals:
     )
 
 
+async def _head_sha(worktree: Path) -> str:
+    cap = await run_captured(['git', 'rev-parse', 'HEAD'], cwd=worktree,
+                             timeout=60)
+    return cap.stdout.strip() if cap and cap.code == 0 else 'HEAD'
+
+
+async def _worktree_patch(worktree: Path, base_sha: str) -> str:
+    """Everything the child changed since `base_sha`, as git wrote it (#483).
+
+    Byte for byte: a patch is a format, and stripping its last newline makes
+    git call it corrupt. stdout only: git's line-ending warnings go to stderr.
+    Against the commit the worktree started from, so work the child staged or
+    committed is in it. Bytecode is not a change, and as a binary file it
+    would make the whole patch unappliable.
+    """
+    # intent-to-add so newly created files appear in the diff
+    await run_captured(['git', 'add', '-N', '-A'], cwd=worktree, timeout=60)
+    cap = await run_captured(
+        ['git', 'diff', '--no-color', '--no-ext-diff', base_sha, '--', '.',
+         ':(exclude,glob)**/__pycache__/**'], cwd=worktree, timeout=60)
+    return cap.stdout if cap and cap.code == 0 else ''
+
+
 #: R111 DE-3 (REQ-12): how many delegation hops a run may take, counted from
 #: the main agent (depth 0). One hop — a subagent that calls `delegate` is
 #: refused with a named reason. A module constant, not a config value: the
@@ -1351,6 +1374,7 @@ def build_delegation_toolset(
             delegation_abort_message,
         )
         from .delegation_result import (
+            DelegationResult,
             assemble_result,
             render_envelope,
             result_block_instruction,
@@ -1440,10 +1464,12 @@ def build_delegation_toolset(
         sandbox_name = 'delegation-' + uuid.uuid4().hex[:8]
         agent_workdir = workdir
         isolated = False
+        base_sha = 'HEAD'
         try:
             create_worktree(workdir, sandbox_name)
             agent_workdir = workdir / WORKTREE_DIRNAME / sandbox_name
             isolated = True
+            base_sha = await _head_sha(agent_workdir)
             if write:
                 _make_venv(agent_workdir)  # best-effort: exec falls back to PATH
         except WorktreeError:
@@ -1577,12 +1603,7 @@ def build_delegation_toolset(
                 aborted = True
                 abort_reason = str(exc)
             if not aborted and write and isolated:
-                # intent-to-add so newly created files appear in the diff
-                await run_captured(['git', 'add', '-N', '-A'],
-                                   cwd=agent_workdir, timeout=60)
-                cap = await run_captured(['git', 'diff'], cwd=agent_workdir,
-                                         timeout=60)
-                sandbox_diff = cap.combined.strip() if cap else ''
+                sandbox_diff = await _worktree_patch(agent_workdir, base_sha)
         finally:
             if isolated:
                 remove_worktree(workdir, sandbox_name)
@@ -1603,15 +1624,15 @@ def build_delegation_toolset(
             'output_tokens': spent.output_tokens,
             'cost_usd': spent.cost,
         })
-        def _envelope(*, status, child_output: str = '', diff: str = '',
-                      reason: str | None = None) -> str:
+        def _result(*, status, child_output: str = '', diff: str = '',
+                    reason: str | None = None) -> DelegationResult:
             """The return envelope (R111 DE-1): wrapper facts + child report.
 
             Built here, after billing, so `spend` is the delegation's own
             slice and the envelope is present on every path - including an
             abort, which the main agent must be able to read as data.
             """
-            return render_envelope(assemble_result(
+            return assemble_result(
                 delegation_id=delegation_id,
                 function=function,
                 model=model_label,
@@ -1630,7 +1651,7 @@ def build_delegation_toolset(
                 # the coding path passes one.
                 files_in_scope=files_in_scope if write else None,
                 forbidden=forbidden or (),
-            ))
+            )
 
         if result is None:
             # Only the UsageLimitExceeded path leaves no result — and it is the
@@ -1639,9 +1660,11 @@ def build_delegation_toolset(
             message = delegation_abort_message(
                 abort_reason, limits, used_requests, cfg.max_requests
             )
-            return message + _envelope(status='budget', reason=message)
+            return message + render_envelope(
+                _result(status='budget', reason=message))
         output = str(result.output)
         diff = (sandbox_diff or '') if (write and isolated) else ''
+        returned = _result(status='returned', child_output=output, diff=diff)
         if write:
             # R111 DE-5 (#482): the returned patch is what `apply_delegation`
             # can land. Recorded with the brief's boundary so the boundary can
@@ -1654,9 +1677,10 @@ def build_delegation_toolset(
                 diff=diff,
                 files_in_scope=files_in_scope if write else None,
                 forbidden=forbidden or (),
+                acceptance=acceptance,
+                commands=returned.commands,
             )
-        return output + _envelope(status='returned', child_output=output,
-                                  diff=diff)
+        return output + render_envelope(returned)
 
     async def apply_delegation(delegation_id: str, plan_id: str = '') -> str:
         '''Apply a returned delegation's diff to this workdir, gated.
@@ -1673,21 +1697,37 @@ def build_delegation_toolset(
         _emit({'type': 'APPLY_STARTED', 'delegation_id': delegation_id,
                'plan_id': plan_id})
 
-        async def _gate(change, units: list[str], files: list[str]) -> None:
+        async def _gate(change, units: list[str], files: list[str],
+                        commands: list[str]) -> None:
             """The one gate: asked only after every refusal a tier cannot
             unlock has already been decided (R111 DE-5, ADR #211)."""
+            for command in commands:
+                if _is_direct_git_push(command):
+                    raise ModelRetry(
+                        f'the gate `{command}` pushes: a gate proves a change, '
+                        'it does not publish one')
             decision = (approvals.decide_apply() if approvals is not None
                         else NEEDS_GATE)
-            if decision == APPROVED:
-                return
-            card = (f'apply_delegation {change.delegation_id} '
-                    f'({change.function or "delegate"}): '
-                    + (', '.join(files) or 'no files'))
-            await _resolve_gate(approvals, card, pattern=APPLY_PATTERN)
+            if decision != APPROVED:
+                card = (f'apply_delegation {change.delegation_id} '
+                        f'({change.function or "delegate"}): '
+                        + (', '.join(files) or 'no files'))
+                await _resolve_gate(approvals, card, pattern=APPLY_PATTERN)
+            # DE-6 (#483): the commands that will prove the change are shell
+            # commands like any other, so the apply approval does not cover
+            # them. Asked now, while the tree is still untouched.
+            for command in commands:
+                tier = (approvals.decide(command) if approvals is not None
+                        else NEEDS_GATE)
+                if tier != APPROVED:
+                    await _resolve_gate(approvals, command,
+                                        always=tier == DENIED)
 
         verdict = await run_apply(
             ledger, workdir, delegation_id, plan_id=plan_id,
             before_apply=_gate,
+            may_run=lambda command: (approvals is not None
+                                     and approvals.decide(command) == APPROVED),
         )
         _emit({
             'type': 'APPLY_COMPLETED',

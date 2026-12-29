@@ -4,6 +4,13 @@
 
 ### Added
 
+- **A subagent's change is proved before it is kept (#483, R111)**: applying a
+  delegation now runs the project's gate over it (`[fleet].gate` in
+  `.codingdude.toml`, else the brief's acceptance command, else the project's
+  test command), re-runs what the subagent claimed where that is safe, and takes
+  the change back out if either fails, naming the claim that did not hold.
+  Claims nobody re-ran are listed as such.
+
 - **The map authors its own inputs (#376, R103)**: floorplan cannot know what a
   part of the codebase is for, so it expects three authored files ? and until now
   nothing wrote them, which is why `build.mjs` had nothing to draw.
@@ -94,6 +101,10 @@
   matched no file, which is the only signal that the authored input is wrong.
 
 ### Fixed
+
+- **A returned subagent change can be applied at all (#483, R111)**: the patch
+  lost its final newline on the way back, which git rejects as corrupt. It now
+  arrives byte for byte, including work the subagent staged or committed.
 
 - **Stopping a command always finishes, and is recorded (#494, R115)**: a
   cancelled command stayed listed as running forever, and a failed `taskkill`

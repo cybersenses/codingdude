@@ -158,3 +158,98 @@ async def test_write_delegation_clean_tree_reports_no_diff(engine, workdir):
     assert '```diff' not in out
     assert 'files_touched: (none)' in out
     assert 'status: returned' in out
+
+
+# --- the returned diff is the patch, whatever the child did to git (#483) ----
+
+
+async def _delegate_then_apply(workdir, commands: list[str], scope: list[str]):
+    """One child running `commands`, its return applied by the real tool."""
+    import re
+    from types import SimpleNamespace
+
+    from pydantic_ai.usage import RunUsage, UsageLimits
+
+    from codingdude.tools import build_delegation_toolset
+
+    left = list(commands)
+
+    def child(messages: list[ModelMessage], info):
+        if left:
+            return ModelResponse(parts=[ToolCallPart(
+                tool_name='exec_in_sandbox', args={'command': left.pop(0)})])
+        return ModelResponse(parts=[TextPart(
+            content='done\n```delegation-result\n{"claim": "done", "commands": '
+                    '[{"command": "mypy", "exit_code": 0, '
+                    '"key_output_line": "Success"}]}\n```')])
+
+    tools = build_delegation_toolset(
+        workdir, subagent_model=scripted(child), approvals=POLICY).tools
+    ctx = SimpleNamespace(usage=RunUsage(), usage_limits=UsageLimits())
+    returned = await tools['delegate'].function(
+        ctx, 'edit', write=True, files_in_scope=scope,
+        acceptance='git --version')
+    delegation_id = re.search(r'dlg-[0-9a-f]+', returned).group(0)
+    return returned, await tools['apply_delegation'].function(delegation_id)
+
+
+def _seeded(workdir, content: bytes):
+    (workdir / 'a.txt').write_bytes(content)
+    (workdir / 'edit.py').write_bytes(
+        b"p = open('a.txt', 'rb').read()\n"
+        b"open('a.txt', 'wb').write(p.replace(b'one', b'ONE'))\n")
+    _git(workdir, 'init', '-q')
+    _git(workdir, 'config', 'user.email', 't@t')
+    _git(workdir, 'config', 'user.name', 't')
+    _git(workdir, 'add', '-A')
+    _git(workdir, 'commit', '-qm', 'init')
+
+
+async def test_a_diff_ending_in_blank_context_still_applies(workdir):
+    """The capture stripped the patch, and a blank context line is a space."""
+    _seeded(workdir, b'one\n\n\n\n\nend\n')
+    _, verdict = await _delegate_then_apply(
+        workdir, ['python edit.py'], ['a.txt'])
+    assert 'status: accepted' in verdict, verdict
+    assert b'ONE' in (workdir / 'a.txt').read_bytes()
+
+
+async def test_a_line_ending_warning_does_not_end_up_in_the_patch(workdir):
+    """git warns on stderr; the capture glued it to the end of the diff."""
+    _git(workdir, 'init', '-q')
+    _git(workdir, 'config', 'core.autocrlf', 'true')
+    _seeded(workdir, b'one\ntwo\n')
+    returned, verdict = await _delegate_then_apply(
+        workdir, ['python edit.py',
+                  'python -c "open(\'a.txt\',\'wb\').write(b\'ONE\\ntwo\\n\')"'],
+        ['a.txt'])
+    assert 'warning:' not in returned
+    assert 'status: accepted' in verdict, verdict
+
+
+async def test_work_the_child_staged_or_committed_is_returned(workdir):
+    _seeded(workdir, b'one\n')
+    returned, verdict = await _delegate_then_apply(
+        workdir, ['python edit.py', 'git commit -qam mine',
+                  'echo new> b.txt', 'git add b.txt'], ['a.txt', 'b.txt'])
+    assert '+ONE' in returned
+    assert 'status: accepted' in verdict, verdict
+    assert (workdir / 'b.txt').exists()
+
+
+async def test_bytecode_the_child_left_behind_is_not_part_of_the_change(workdir):
+    _seeded(workdir, b'one\n')
+    returned, verdict = await _delegate_then_apply(
+        workdir, ['python edit.py', 'mkdir __pycache__',
+                  'python -c "open(\'__pycache__/x.pyc\',\'wb\').write(bytes(range(9)))"'],
+        ['a.txt'])
+    assert '__pycache__' not in returned
+    assert 'status: accepted' in verdict, verdict
+
+
+async def test_the_childs_claims_reach_the_verdict(workdir):
+    _seeded(workdir, b'one\n')
+    _, verdict = await _delegate_then_apply(
+        workdir, ['python edit.py'], ['a.txt'])
+    assert 'gate: git --version -> exit 0' in verdict
+    assert 'mypy: claimed "Success"' in verdict

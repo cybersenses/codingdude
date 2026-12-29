@@ -22,11 +22,9 @@ Nothing applied a patch before this module: the only string in the tree was
 
 **The split (design decision #200).** Everything mechanical lives here - patch
 validation, all-or-nothing application, reverse-apply rollback, the author
-record, the candidate collision set. The *acceptance* half (re-derived
-evidence, collision verdict, signed acceptance, consolidation grading) is added
-behind `ApplyVerdict` by the professional tree, which is why the whole reason
-vocabulary is declared NOW and `ApplyVerdict` carries the fields it will need:
-a closed half that must add a field to this file is a divergence defect.
+record, the candidate collision set. Whether an applied change is *kept* is
+`acceptance.rederive`'s answer (DE-6): it is asked after every application, and
+a change it does not accept is taken back out.
 
 **Two rules worth stating twice.**
 
@@ -45,16 +43,18 @@ outside any definition, file absent - degrades to `file:*`, which is *coarser,
 never finer*: the degradation can only create collisions, never hide one.
 """
 
+import asyncio
 import hashlib
 import logging
 import re
 import subprocess  # nosec B404 - git only, argv built in this module
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
+from .acceptance import rederive, render_claim, resolve_gate_command
 from .delegation_result import CommandEvidence, patch_files, scope_violations
 
 ApplyReason = Literal[
@@ -70,25 +70,24 @@ ApplyReason = Literal[
     'mismatch-return-vs-diff',
 ]
 
-#: Reasons this (open) half can return. `red-gate`, `unverified-claim` and
-#: `grading-refused` belong to the acceptance half (DE-6, DE-7, DE-8); `depth`
-#: is a delegation-level refusal; `mismatch-return-vs-diff` is declared but not
-#: produced here - the envelope records the child's report and the diff
-#: separately (DE-1), so the comparison exists, but turning it into a refusal
-#: today would refuse patches on a technicality.
+#: Reasons `apply_delegation` returns. `mismatch-return-vs-diff` answers an
+#: unknown delegation id only: the envelope records the child's report and the
+#: diff separately (DE-1), but refusing on a difference between the two would
+#: refuse patches on a technicality.
 OPEN_REASONS: tuple[str, ...] = (
     'applied',
     'patch-does-not-apply',
     'partition-collision',
     'forbidden-path',
     'unscoped-brief',
-)
-
-#: Future-half reasons, declared now so the vocabulary is closed (#200).
-PENDING_REASONS: tuple[str, ...] = (
-    'red-gate', 'unverified-claim', 'grading-refused', 'depth',
+    'red-gate',
+    'unverified-claim',
     'mismatch-return-vs-diff',
 )
+
+#: Reasons other seams give in the same vocabulary, so it stays closed (#200):
+#: `depth` refuses a delegation, `grading-refused` a whole consolidation.
+PENDING_REASONS: tuple[str, ...] = ('grading-refused', 'depth')
 
 #: The author a delegation's change is recorded under.
 AUTHOR_PREFIX = 'delegated:'
@@ -131,6 +130,9 @@ class ApplyVerdict:
                 'an accepted verdict must be reason "applied", not '
                 f'{self.reason!r}'
             )
+        if self.status == 'accepted' and (
+                self.gate is None or self.gate.exit_code != 0):
+            raise ValueError('an accepted verdict needs a green gate it can show')
         if self.status == 'refused' and self.reason == 'applied':
             raise ValueError('a refused verdict cannot have reason "applied"')
         if self.reason not in OPEN_REASONS + PENDING_REASONS:
@@ -160,7 +162,14 @@ def render_verdict(verdict: ApplyVerdict) -> str:
         'files_touched: ' + (', '.join(verdict.files_touched) or '(none)'),
         'units: ' + (', '.join(verdict.units) or '(none)'),
         f'rolled_back: {str(verdict.rolled_back).lower()}',
+        'gate: ' + (
+            f'{verdict.gate.command} -> exit {verdict.gate.exit_code}'
+            f' ({verdict.gate.key_output_line})'
+            if verdict.gate else '(not run)'),
     ]
+    if verdict.claims:
+        lines.append('claims:')
+        lines.extend(f'  - {render_claim(row)}' for row in verdict.claims)
     if verdict.units and verdict.accepted:
         lines.append(
             'note: these units are now claimed by this delegation - a second '
@@ -501,6 +510,9 @@ class DelegatedChange:
     diff: str
     files_in_scope: tuple[str, ...] | None
     forbidden: tuple[str, ...] = ()
+    #: The brief's own proof, and what the child said it ran (DE-6).
+    acceptance: str = ''
+    commands: tuple[CommandEvidence, ...] = ()
 
 
 class DelegationLedger:
@@ -515,6 +527,9 @@ class DelegationLedger:
     def __init__(self) -> None:
         self._changes: dict[str, DelegatedChange] = {}
         self._applied: dict[str, str] = {}
+        #: Held from the patch to its verdict: a model can ask for two applies
+        #: in one turn, and a red gate over both would belong to neither.
+        self.applying = asyncio.Lock()
 
     def record(
         self,
@@ -524,6 +539,8 @@ class DelegationLedger:
         diff: str = '',
         files_in_scope: Sequence[str] | None = None,
         forbidden: Sequence[str] = (),
+        acceptance: str = '',
+        commands: Sequence[CommandEvidence] = (),
     ) -> DelegatedChange:
         change = DelegatedChange(
             delegation_id=delegation_id,
@@ -533,6 +550,8 @@ class DelegationLedger:
                 None if files_in_scope is None else tuple(files_in_scope)
             ),
             forbidden=tuple(forbidden),
+            acceptance=acceptance,
+            commands=tuple(commands),
         )
         self._changes[delegation_id] = change
         return change
@@ -552,9 +571,11 @@ class DelegationLedger:
             self._applied[unit] = delegation_id
 
 
-#: The gate hook: awaited after every check no tier can unlock has passed, so a
-#: refusal never asks the user for consent first.
-BeforeApply = Callable[[DelegatedChange, list[str], list[str]], Awaitable[None]]
+#: The consent hook: awaited after every check no tier can unlock has passed, so
+#: a refusal never asks the user first. It is handed the commands that will run
+#: once the patch is in - the gate and the brief's acceptance.
+BeforeApply = Callable[
+    [DelegatedChange, list[str], list[str], list[str]], Awaitable[None]]
 
 
 def _refused(
@@ -580,14 +601,20 @@ async def apply_delegation(
     *,
     plan_id: str = '',
     before_apply: BeforeApply | None = None,
+    may_run: Callable[[str], bool] = lambda command: False,
 ) -> ApplyVerdict:
-    """Land one delegation's returned patch in the tree, gated (REQ-3, REQ-6).
+    """Land one delegation's returned patch in the tree, gated (REQ-3, 4, 6).
 
     The order is the contract: every refusal no tier can unlock is decided
     BEFORE `before_apply` is awaited, then the patch is checked and applied,
-    and only then are its units recorded as claimed. `plan_id` is carried into
-    the detail when present; the collision set is the ledger's, so a plan is
-    never needed to refuse a double claim.
+    then the gate and the return's claims are re-run over it, and only a change
+    that survives that has its units recorded as claimed. Anything else -
+    a red gate, a false claim, a cancelled run - takes the patch back out.
+    One application at a time, so a red gate belongs to exactly one return.
+
+    `plan_id` is carried into the detail when present; the collision set is the
+    ledger's, so a plan is never needed to refuse a double claim. `may_run` is
+    the approval policy's answer for the commands the child claimed.
 
     An unknown `delegation_id` is refused rather than guessed at: the id in the
     envelope must be the id passed here.
@@ -606,6 +633,16 @@ async def apply_delegation(
             diff_key=diff_key(''),
             author=author_for(None),
         )
+    async with ledger.applying:
+        return await _apply_one(
+            ledger, workdir, change, plan_id, before_apply, may_run)
+
+
+async def _apply_one(
+    ledger: DelegationLedger, workdir: Path, change: DelegatedChange,
+    plan_id: str, before_apply: BeforeApply | None,
+    may_run: Callable[[str], bool],
+) -> ApplyVerdict:
     files = patch_files(change.diff)
     units = touched_units(change.diff, workdir)
     if not change.diff.strip():
@@ -632,27 +669,59 @@ async def apply_delegation(
             + '; '.join(violations),
             units, files,
         )
-    collision = detect_collision(delegation_id, units, ledger.applied_units)
+    collision = detect_collision(
+        change.delegation_id, units, ledger.applied_units)
     if collision is not None:
         return _refused(change, 'partition-collision', collision.render(),
                         units, files)
+    # Chosen before the patch lands, so a patch cannot pick its own gate.
+    gate = resolve_gate_command(workdir, change.acceptance)
+    if gate is None:
+        return _refused(
+            change, 'red-gate',
+            'there is no gate to prove this change with: name an `acceptance` '
+            'command in the brief, or declare [fleet].gate in .codingdude.toml',
+            units, files,
+        )
     if before_apply is not None:
-        await before_apply(change, units, files)
+        proofs = [gate.command, change.acceptance.strip()]
+        await before_apply(
+            change, units, files, [c for c in dict.fromkeys(proofs) if c])
     attempt = apply_patch_checked(workdir, change.diff)
     if not attempt.ok:
         return _refused(change, 'patch-does-not-apply', attempt.detail,
                         units, files)
-    ledger.record_applied(delegation_id, units)
-    detail = attempt.detail
+    try:
+        report = await rederive(
+            workdir, gate, change.acceptance, change.commands, may_run)
+    except BaseException:
+        # Stopped mid-gate: an unproven change is not left behind.
+        undo = reverse_apply(workdir, change.diff)
+        if not undo.ok:
+            logging.getLogger(__name__).error(
+                'could not take %s back out: %s', change.delegation_id, undo.detail)
+        raise
+    if not report.ok:
+        undo = reverse_apply(workdir, change.diff)
+        detail = report.detail if undo.ok else (
+            f'{report.detail}. ROLLBACK FAILED, the change is still in the '
+            f'tree: {undo.detail}')
+        return replace(
+            _refused(change, report.reason, detail, units, files),
+            gate=report.gate, claims=report.claims, rolled_back=undo.ok)
+    ledger.record_applied(change.delegation_id, units)
+    detail = f'{attempt.detail}; {report.detail}'
     if plan_id:
         detail += f' (plan {plan_id})'
     return ApplyVerdict(
-        delegation_id=delegation_id,
+        delegation_id=change.delegation_id,
         status='accepted',
         reason='applied',
         detail=detail,
         diff_key=diff_key(change.diff),
         files_touched=files,
         units=units,
+        gate=report.gate,
+        claims=report.claims,
         author=author_for(change.function),
     )

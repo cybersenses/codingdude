@@ -22,6 +22,7 @@ nothing else, and all of it goes through one gate.
 """
 
 import subprocess  # nosec B404 - test fixture spawns git only, argv list
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,9 @@ from codingdude.apply import (
     touched_units,
 )
 from codingdude.delegation_result import patch_files
+
+#: The project gate every fixture repo declares: green, and cheap.
+GATE = f'{Path(sys.executable).as_posix()} -c "print(1)"'
 
 
 def _git(workdir: Path, *args: str) -> str:
@@ -64,6 +68,8 @@ def _repo(tmp_path: Path) -> Path:
         '    return "other"\n',
         encoding='utf-8',
     )
+    (workdir / '.codingdude.toml').write_text(
+        f"[fleet]\ngate = '{GATE}'\n", encoding='utf-8')
     _git(workdir, 'init', '-q')
     _commit(workdir, 'init')
     return workdir
@@ -94,7 +100,7 @@ def _greet_patch(workdir: Path) -> str:
 
 def _spy_gate(asked: list):
     """A gate that records being consulted; a refusal keeps `asked` empty."""
-    async def gate(change, units, files):  # pragma: no cover - must not run
+    async def gate(change, units, files, commands):  # pragma: no cover - must not run
         asked.append(change.delegation_id)
 
     return gate
@@ -472,7 +478,10 @@ def test_the_apply_tool_gates_on_its_own_pattern_and_renders_the_verdict(
     assert 'status: accepted' in result
     assert 'author: delegated:coder' in result
     assert 'plan-7' in result
-    assert len(cards) == 1 and 'dlg-1' in cards[0]
+    # Two consents, because they are two things: landing another agent's change,
+    # and running the project's gate over it.
+    assert len(cards) == 2 and 'dlg-1' in cards[0]
+    assert cards[1] == GATE
     assert APPLY_PATTERN in policy.patterns
     kinds = [e['type'] for e in events]
     assert kinds == ['APPLY_STARTED', 'APPLY_COMPLETED']
@@ -499,6 +508,28 @@ def test_a_denied_apply_gate_changes_nothing(tmp_path, monkeypatch):
                               diff=_greet_patch(workdir),
                               files_in_scope=['src/app.py'])
     with pytest.raises(ModelRetry):
+        _run(toolset.tools['apply_delegation'].function('dlg-1'))
+    assert _git(workdir, 'status', '--porcelain') == ''
+
+
+def test_a_gate_that_pushes_is_refused_before_anything_lands(
+        tmp_path, monkeypatch):
+    """`--yolo` approves every command; the push gate is not a command tier."""
+    from pydantic_ai.exceptions import ModelRetry
+
+    from codingdude.approvals import ApprovalPolicy
+    from codingdude.tools import build_delegation_toolset
+
+    workdir = _repo(tmp_path)
+    (workdir / '.codingdude.toml').write_text(
+        '[fleet]\ngate = "git push"\n', encoding='utf-8')
+    _commit(workdir, 'gate')
+    captured = _capture_ledger(monkeypatch)
+    toolset = build_delegation_toolset(
+        workdir, subagent_model=None, approvals=ApprovalPolicy(yolo=True))
+    captured['ledger'].record('dlg-1', diff=_greet_patch(workdir),
+                              files_in_scope=['src/app.py'])
+    with pytest.raises(ModelRetry, match='push'):
         _run(toolset.tools['apply_delegation'].function('dlg-1'))
     assert _git(workdir, 'status', '--porcelain') == ''
 

@@ -3638,3 +3638,50 @@ a test can assert that with no sleep.
 **Limit, stated.** The by-handle fallback reaches the direct child only. If
 `taskkill` fails, grandchildren survive; a Windows job object would close that
 and is a larger change than this ticket.
+
+## R111 #483 - acceptance is re-derivation, not belief (DE-6, REQ-4)
+
+**What it does.** `apply_delegation` now runs patch -> gate -> verdict as one
+step. `acceptance.resolve_gate_command` picks the gate, `acceptance.rederive`
+runs it and the return's claims in the workdir, and anything that does not
+survive is reverse-applied. `ApplyVerdict` refuses to be constructed as
+`accepted` without a green `CommandEvidence`, and `apply` calls `rederive`
+directly rather than through an injectable hook, so there is no seam through
+which a verdict could be accepted unproven.
+
+**Order of the gate, a conflict resolved.** Design #8 section 4.6 puts the
+brief's `acceptance` first; ticket #483, written later, puts the project's
+`[fleet].gate` first. The ticket wins, and it is the safer order: the brief is
+written by the agent whose work is being judged. `[fleet].gate` lives in the
+project's `.codingdude.toml`. The brief's `acceptance` is still re-run second.
+
+**Open tree or professional tree, a second conflict.** Design section 4.4
+reserves a refusal on a false claim for the professional tree. Ticket #483 asks
+for it here ("a contradiction blocks acceptance and names which claim failed"),
+so it is here.
+
+**Decisions worth stating.**
+
+- *The gate is chosen before the patch lands.* A patch cannot pick its own gate.
+- *A claimed command is text a child model wrote.* `--yolo` approves every
+  command, so the policy alone would let a claimed `git push` push. A claim is
+  executed only if it is one plain test, lint or type-check command, the policy
+  allows it, and the workdir has the program. Otherwise it is `not-re-derived`
+  and the verdict says so.
+- *The gate's own commands need shell consent.* The apply Pattern Approval
+  grants no shell command (#482), so an unapproved gate raises its own card,
+  asked while the tree is still untouched.
+- *Only a claim of success can be contradicted*, on exit codes, and a child is
+  held to its last word per command.
+- *One application at a time.* `DelegationLedger.applying` is held from patch to
+  verdict: a model can emit two applies in one turn.
+- *Stopping mid-gate takes the change back out*, then re-raises.
+
+**The defect this uncovered.** No real delegation could be applied. The
+delegation tool captured the sandbox diff with `.strip()`, and a patch without
+its final newline is, to git, corrupt. Every test of #482 built its patch with
+`git diff` directly, so none saw it. The capture also glued git's stderr warnings
+to the patch, lost work the child had staged or committed, and carried bytecode
+in as unappliable binary files. `_worktree_patch` returns git's stdout untouched,
+measured against the commit the worktree started from. The new tests go through
+the production tools, from the child's edit to the verdict.
