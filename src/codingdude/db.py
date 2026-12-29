@@ -283,6 +283,7 @@ CREATE TABLE IF NOT EXISTS delegation_outcomes (
     input_tokens INTEGER,
     output_tokens INTEGER,
     cost_usd REAL,
+    seconds REAL,
     created_at TEXT NOT NULL
 );
 """
@@ -648,6 +649,12 @@ class Database:
         self._widen_status_check(
             'tech_designs', _DESIGN_STATUS_CHECK, _DESIGN_REBUILD_DDL
         )
+        outcome_cols = {r['name'] for r in self._conn.execute(
+            'PRAGMA table_info(delegation_outcomes)')}
+        if outcome_cols and 'seconds' not in outcome_cols:
+            # R111: how long the subagent took; unknown for earlier ones.
+            self._conn.execute(
+                'ALTER TABLE delegation_outcomes ADD COLUMN seconds REAL')
         archive_cols = {r['name'] for r in self._conn.execute(
             'PRAGMA table_info(memory_archive)')}
         if archive_cols and 'digest_by' not in archive_cols:
@@ -1348,17 +1355,18 @@ class Database:
         input_tokens: int = 0,
         output_tokens: int = 0,
         cost_usd: float | None = None,
+        seconds: float | None = None,
     ) -> None:
         """One delegation came back, or did not (R111 DE-9). Its verdict is
         still unknown: `record_delegation_verdict` adds that if it is applied."""
         self._conn.execute(
             'INSERT INTO delegation_outcomes (session_id, run_id, attempt_id,'
             ' delegation_id, function, model, brief_kind, status, requests,'
-            ' input_tokens, output_tokens, cost_usd, created_at)'
-            ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' input_tokens, output_tokens, cost_usd, seconds, created_at)'
+            ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (session_id, run_id, attempt_id, delegation_id, function, model,
              brief_kind, status, requests, input_tokens, output_tokens, cost_usd,
-             utc_now_iso()),
+             seconds, utc_now_iso()),
         )
         self._commit()
 

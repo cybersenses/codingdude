@@ -3790,6 +3790,23 @@ is PASS. The event is `CONSOLIDATION_GRADED{verdict}`.
 - *`evaluate` and `EVALUATOR_CAP` are untouched*, as the ticket requires. The
   price is that the agent assembly is written twice, and the docstring says so.
 
+## R111 - what a writing subagent gets (after the model comparison)
+
+- *Edit tools.* `edit_file`, `edit_symbol` and `write_file` over its own worktree,
+  behind the same checks as the main agent's. `build_toolset(refuse_edit=...)`
+  names a path outside the brief at the edit; before, the whole patch was refused
+  after the run. Without an isolated worktree there are none.
+- *The tree as it is now.* `delegation_worktree` starts from a commit of
+  `content_tree`, on no branch, so uncommitted and untracked work is there, a
+  second fan-out builds on the first, and the patch holds the child's change
+  alone. The user's index and branches are not touched. Ignored files stay out.
+- *Its own price.* `delegation_outcomes.seconds` is new. `FanoutQuote` carries
+  `children_tokens`, `children_seconds` and `children_basis`: the median of the
+  last 20 coding children on that model, per unit and per wave. Without history
+  only what they must read is known, and the text says so. The approval card shows
+  it. The verdict still weighs the generalist's context alone: children always
+  cost more tokens in total, so counting them there would refuse every fan-out.
+
 ## R111 #486 - outcomes, refusals and the cap (DE-9)
 
 **What it does.** `delegation_outcomes` gets a row when a child comes back,

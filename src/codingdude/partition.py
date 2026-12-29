@@ -44,9 +44,11 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
+from statistics import median
 from typing import Literal
 
 from .config import DelegationConfig
@@ -101,6 +103,20 @@ class FanoutQuote:
     #: Children that run at once, and so how many rounds the plan takes.
     max_parallel: int
     waves: int
+    #: What the children themselves spend and take. `None` seconds: not known yet.
+    children_tokens: int
+    children_seconds: int | None
+    children_basis: str
+
+    @property
+    def children_price(self) -> str:
+        """For the person who approves it: the bill the verdict leaves out."""
+        price = f'The subagents use about {self.children_tokens:,} tokens'
+        if self.children_seconds is None:
+            return f'{price}; how long is not known ({self.children_basis}).'
+        minutes = max(1, round(self.children_seconds / 60))
+        return (f'{price} and {minutes} minute{"s" if minutes > 1 else ""} '
+                f'({self.children_basis}).')
 
     @property
     def fanout_tokens(self) -> int:
@@ -247,14 +263,43 @@ def _shared_dependents(units: Sequence[Unit], edges: Sequence[dict]) -> list[str
     return sorted(shared)
 
 
+#: How many earlier children a price looks back on.
+_EARLIER = 20
+
+
+def _children(
+    units: int, waves: int, floor: int, earlier: Sequence[Mapping], model: str,
+) -> tuple[int, int | None, str]:
+    """(tokens, seconds, basis) of the children: the median of what coding
+    children on this model took before, else only what they must read.
+
+    Every request sends the whole conversation again, so a child's real bill is
+    many times its brief and its files. A median, because one that looped for an
+    hour says little about the next.
+    """
+    past = [row for row in earlier
+            if row['brief_kind'] == 'coding' and row['status'] == 'returned'
+            and row['model'] == model and row['input_tokens']][-_EARLIER:]
+    if not past:
+        return floor, None, 'no earlier subagent on this model to go by, so at least that'
+    tokens = round(median(
+        row['input_tokens'] + (row['output_tokens'] or 0) for row in past)) * units
+    timed = [row['seconds'] for row in past if row['seconds']]
+    seconds = round(median(timed)) * waves if timed else None
+    return tokens, seconds, (
+        f'going by {len(past)} earlier subagent{"s" if len(past) > 1 else ""} on this model')
+
+
 def _priced(
     task: str, units: Sequence[Unit], workdir: Path, basis: Basis, risk: CollisionRisk,
-    max_parallel: int,
+    max_parallel: int, earlier: Sequence[Mapping] = (), model: str = '',
 ) -> FanoutQuote:
     """Price the fan-out against staying serial (REQ-8).
 
     `take` needs BOTH a strictly cheaper quote and a collision risk that is
-    not `likely` — the two halves of the "fan-out theatre" guard (§6).
+    not `likely` — the two halves of the "fan-out theatre" guard (§6). It weighs
+    the generalist's context, which is what a fan-out saves; what the children
+    spend and take is priced beside it, for the person who approves.
     """
     briefs = sum(
         len(_unit_brief(task, unit)) // CHARS_PER_TOKEN for unit in units
@@ -286,6 +331,10 @@ def _priced(
             if basis == 'impact-derivation'
             else 'bounded by a frozen interface contract and cheaper (estimate)'
         )
+    waves = math.ceil(len(units) / max_parallel)
+    children_tokens, children_seconds, children_basis = _children(
+        len(units), waves, briefs + SERIAL_CONTEXT_FACTOR * work + returns,
+        earlier, model)
     return FanoutQuote(
         briefs_tokens=briefs,
         returns_tokens=returns,
@@ -295,13 +344,16 @@ def _priced(
         verdict=verdict,
         reason=reason,
         max_parallel=max_parallel,
-        waves=math.ceil(len(units) / max_parallel),
+        waves=waves,
+        children_tokens=children_tokens,
+        children_seconds=children_seconds,
+        children_basis=children_basis,
     )
 
 
 def _by_derivation(
     task: str, candidates: Sequence[str], workdir: Path,
-    max_parallel: int,
+    price: Callable[..., FanoutQuote],
 ) -> PartitionPlan:
     """Units from the impact graph: coupled candidates collapse into one unit."""
     graph = impact_graph(workdir, list(candidates))
@@ -324,14 +376,14 @@ def _by_derivation(
         plan_id='',
         basis='impact-derivation',
         units=units,
-        quote=_priced(task, units, workdir, 'impact-derivation', risk, max_parallel),
+        quote=price(task, units, workdir, 'impact-derivation', risk),
         refusals=refusals,
     )
 
 
 def _by_contract(
     task: str, candidates: Sequence[str], workdir: Path,
-    max_parallel: int,
+    price: Callable[..., FanoutQuote],
 ) -> PartitionPlan:
     """Units held by a `## Contract` section where derivation cannot reach.
 
@@ -361,7 +413,7 @@ def _by_contract(
             plan_id='',
             basis='frozen-contract',
             units=tuple(units),
-            quote=_priced(task, units, workdir, 'frozen-contract', 'likely', max_parallel),
+            quote=price(task, units, workdir, 'frozen-contract', 'likely'),
             refusals=(f'coupled: no ## Contract section holds the boundary for {quoted}',),
         )
     sources = [unit.contract_source for unit in units]
@@ -377,7 +429,7 @@ def _by_contract(
         plan_id='',
         basis='frozen-contract',
         units=tuple(units),
-        quote=_priced(task, units, workdir, 'frozen-contract', risk, max_parallel),
+        quote=price(task, units, workdir, 'frozen-contract', risk),
         refusals=refusals,
     )
 
@@ -385,13 +437,18 @@ def _by_contract(
 def plan_partition(
     task: str, files: Sequence[str], *, workdir: Path,
     max_parallel: int = DelegationConfig.max_parallel,
+    earlier: Sequence[Mapping] = (), model: str = '',
 ) -> PartitionPlan:
     """Derive a partition for `files` in `workdir`, and price taking it (REQ-7/REQ-8).
 
     Returns the plan with `plan_id=''`: minting an id is the registry's job,
-    and a plan whose verdict is `serial` must never carry one.
+    and a plan whose verdict is `serial` must never carry one. `earlier` is
+    what past subagents cost (`Database.delegation_outcomes`), `model` the one
+    these will run on.
     """
     workdir = Path(workdir)
+    price = partial(
+        _priced, max_parallel=max_parallel, earlier=earlier, model=model)
     candidates = list(dict.fromkeys(str(name) for name in files))
     if len(candidates) < 2:
         units = tuple(
@@ -401,13 +458,13 @@ def plan_partition(
             plan_id='',
             basis='impact-derivation',
             units=units,
-            quote=_priced(task, units, workdir, 'impact-derivation', 'none', max_parallel),
+            quote=price(task, units, workdir, 'impact-derivation', 'none'),
             refusals=('single-unit: fewer than two candidate files',),
         )
     derivable = all(Path(name).suffix in SOURCE_EXTS for name in candidates)
     if derivable:
-        return _by_derivation(task, candidates, workdir, max_parallel)
-    return _by_contract(task, candidates, workdir, max_parallel)
+        return _by_derivation(task, candidates, workdir, price)
+    return _by_contract(task, candidates, workdir, price)
 
 
 def quote_payload(quote: FanoutQuote) -> dict:

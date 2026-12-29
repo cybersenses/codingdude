@@ -49,12 +49,27 @@ class WorktreeError(Exception):
     pass
 
 
-def create_worktree(workdir: Path, name: str) -> Path:
+def _uncommitted(workdir: Path) -> str | None:
+    """A commit on no branch holding the tree as it is now, or None when it is
+    just `HEAD`. Neither the user's index nor any of their branches changes."""
+    from .execution import content_tree
+
+    tree = content_tree(str(workdir))
+    if tree is None or tree == _git(
+            workdir, 'rev-parse', 'HEAD^{tree}', check=False):
+        return None
+    return _git(
+        workdir, '-c', 'user.name=CodingDude', '-c', 'user.email=codingdude@localhost',
+        'commit-tree', tree, '-p', 'HEAD', '-m', 'work in progress', check=False) or None
+
+
+def create_worktree(workdir: Path, name: str, start: str | None = None) -> Path:
     """Create `.codingdude-worktrees/<name>` worktree on branch
     `codingdude/<name>`. Fails cleanly when the repo has no commits (nothing
     to isolate yet), the worktree already exists, or git refuses (its stderr
     is carried in the message). One retry absorbs transient Windows file
-    locks (e.g. antivirus scanning the freshly created `.git` file)."""
+    locks (e.g. antivirus scanning the freshly created `.git` file).
+    `start` is the commit it holds, `HEAD` when not given."""
     worktree_root = workdir / WORKTREE_DIRNAME
     worktree_path = worktree_root / name
     branch = f'{BRANCH_PREFIX}{name}'
@@ -71,7 +86,8 @@ def create_worktree(workdir: Path, name: str) -> Path:
     last_error = ''
     for attempt in range(2):
         result = subprocess.run(
-            ['git', 'worktree', 'add', '-b', branch, str(worktree_path)],
+            ['git', 'worktree', 'add', '-b', branch, str(worktree_path),
+             *([start] if start else [])],
             cwd=workdir, capture_output=True, text=True,
         )
         if result.returncode == 0:
@@ -102,11 +118,13 @@ def remove_worktree(workdir: Path, name: str) -> None:
 def delegation_worktree(workdir: Path, name: str) -> Iterator[tuple[Path, bool]]:
     """A worktree for one delegation: `(where to work, is it isolated)`.
 
-    Torn down however the block ends, cancellation included. When git cannot
-    provide one, the workdir itself and False.
+    It holds the files as they are now, uncommitted work included: that is what
+    the subagent is asked about and what its patch must fit. Torn down however the
+    block ends, cancellation included. When git cannot provide one, the workdir
+    itself and False.
     """
     try:
-        path = create_worktree(workdir, name)
+        path = create_worktree(workdir, name, _uncommitted(workdir))
     except WorktreeError:
         yield workdir, False
         return

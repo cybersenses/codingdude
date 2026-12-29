@@ -105,7 +105,8 @@ async def test_write_delegation_exposes_exec_tool(engine, workdir):
     )
     tools_line = outcome.output.split('TOOLS:')[1].split('\n')[0]
     assert 'exec_in_sandbox' in tools_line
-    for dangerous in ('edit_file', 'write_file', 'shell', 'sandbox_promote'):
+    assert 'edit_file' in tools_line and 'write_file' in tools_line
+    for dangerous in (',shell', 'sandbox_promote', 'delegate'):
         assert dangerous not in tools_line
 
 

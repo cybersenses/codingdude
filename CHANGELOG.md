@@ -19,6 +19,12 @@
 
 ### Fixed
 
+- **Subagents that write code work on your files as they are now**, uncommitted
+  changes included, and edit with the same tools as the main agent instead of
+  shell scripts that could rewrite a file's line endings. An edit outside their
+  task is refused on the spot.
+- **The question before a fan-out names its price**: about how many tokens and
+  minutes the subagents will take, going by earlier ones on the same model.
 - **The backup model covers every job**: a helper, specialist, evaluator or
   reviewer whose model does not answer goes on with the backup you chose in
   Settings, and the chat names both models. Before, only your main model had one.

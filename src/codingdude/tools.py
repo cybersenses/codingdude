@@ -512,12 +512,15 @@ def build_toolset(
     read_only: bool = False,
     approvals=None,
     capture: Callable[[Path], None] | None = None,
+    refuse_edit: Callable[[str], str | None] | None = None,
 ) -> FunctionToolset:  # noqa: C901
     """Build the toolset bound to a Workdir (via closure). read_only strips edits.
     `capture(abs_path)` snapshots a file before the agent modifies it (checkpoints).
 
     `approvals` (an ApprovalPolicy) gates AGENT.md edits — the Project Context
     changes only with explicit consent (spec story 26).
+
+    `refuse_edit(relative path)` says why a file may not be changed here, or None.
     """
 
     def resolve(path: str) -> Path:
@@ -932,7 +935,12 @@ def build_toolset(
     def _locked_edit(fn):
         @functools.wraps(fn)
         def wrapper(path: str, *args, **kwargs):
-            with _path_lock(resolve(path)):
+            target = resolve(path)
+            why = refuse_edit(target.relative_to(
+                workdir.resolve()).as_posix()) if refuse_edit else None
+            if why:
+                raise ModelRetry(why)
+            with _path_lock(target):
                 return fn(path, *args, **kwargs)
         return wrapper
 
@@ -1264,8 +1272,9 @@ def build_delegation_toolset(
 ) -> FunctionToolset:
     """The `delegate` tool: spawn a read-only Subagent on the cheap model.
 
-    Subagents never see edit/write/shell/delegation tools, so Delegation
-    can't route around Approval tiers. R13: the subagent's tools are rooted
+    Subagents never see shell/delegation tools, and edit tools only for a coding
+    task inside their own worktree, so Delegation can't route around Approval
+    tiers. R13: the subagent's tools are rooted
     at a fresh git worktree (torn down afterwards), the run is bracketed by
     DELEGATION_STARTED/COMPLETED trace events, bounded by the configured
     request budget, and billed to the parent session.
@@ -1346,7 +1355,8 @@ def build_delegation_toolset(
         """Every refusal is named from the one closed set (REQ-14)."""
         _emit({'type': event, 'reason': reason, **facts})
 
-    def _record_outcome(result: DelegationResult, write: bool) -> None:
+    def _record_outcome(result: DelegationResult, write: bool,
+                        seconds: float | None = None) -> None:
         """REQ-11: which profile and model, and did it come back at all."""
         if db is None or not session_id:
             return
@@ -1360,7 +1370,7 @@ def build_delegation_toolset(
                 status=result.status, run_id=run_id,
                 attempt_id=ExecutionStore(
                     db, str(workdir)).live_attempt(session_id),
-                **result.spend)
+                seconds=seconds, **result.spend)
         except Exception:  # noqa: BLE001 - bookkeeping must never fail a run
             logging.getLogger(__name__).warning(
                 'delegation outcome not recorded for %s', result.delegation_id,
@@ -1474,6 +1484,7 @@ def build_delegation_toolset(
         if depth >= MAX_DEPTH:
             return _depth_refusal(task, function)
         delegation_id, before = _new_delegation_id(), _usage_totals(ctx.usage)
+        started = time.monotonic()
         try:
             # R93-A: a single delegation runs on the parent's own accumulator.
             text, _ = await _run_child(
@@ -1486,7 +1497,8 @@ def build_delegation_toolset(
         except Exception as exc:
             _record_outcome(
                 _dead_child(delegation_id, function, exc,
-                            _usage_delta(before, ctx.usage)), write)
+                            _usage_delta(before, ctx.usage)), write,
+                time.monotonic() - started)
             raise
         return text
 
@@ -1543,6 +1555,7 @@ def build_delegation_toolset(
         from .sandbox import exec_in_sandbox_dir, prepare_child_env
         from .worktrees import delegation_worktree
 
+        started = time.monotonic()
         staff = _staff(function)
         session_model, session_thinking, overlay, extra_toolsets = staff
         model_label = _model_label(session_model)
@@ -1629,7 +1642,23 @@ def build_delegation_toolset(
                 return await exec_in_sandbox_dir(
                     workdir, sandbox_name, command, approvals)
 
-            toolsets: list = [build_toolset(agent_workdir, read_only=True)]
+            def outside_the_brief(path: str) -> str | None:
+                """Said at the edit, not after the run, when the whole patch
+                would be refused for it."""
+                from .delegation_result import scope_violations
+
+                if not scope_violations([path], files_in_scope or None,
+                                        forbidden or ()):
+                    return None
+                return (f'{path} is outside the brief: this work may change '
+                        + (', '.join(files_in_scope or ()) or partition)
+                        + '. Put what else is needed in could_not_do.')
+
+            # Its edits stay in its own copy, so no approval is routed around.
+            # Without one there is nothing it may write to.
+            toolsets: list = [build_toolset(
+                agent_workdir, read_only=not (write and isolated),
+                approvals=approvals, refuse_edit=outside_the_brief)]
             toolsets.extend(extra_toolsets)
             # DE-3 (REQ-12): the child's own toolset assembly runs one hop deeper.
             # With MAX_DEPTH = 1 nothing is appended here - the one-hop rule holds
@@ -1778,12 +1807,12 @@ def build_delegation_toolset(
                 abort_reason, limits, used_requests, cfg.max_requests
             )
             stopped = _result(status='budget', reason=message)
-            _record_outcome(stopped, write)
+            _record_outcome(stopped, write, time.monotonic() - started)
             return message + render_envelope(stopped), stopped
         output = str(result.output)
         diff = (sandbox_diff or '') if (write and isolated) else ''
         returned = _result(status='returned', child_output=output, diff=diff)
-        _record_outcome(returned, write)
+        _record_outcome(returned, write, time.monotonic() - started)
         if write:
             # R111 DE-5 (#482): the returned patch is what `apply_delegation`
             # can land. Recorded with the brief's boundary so the boundary can
@@ -1927,7 +1956,8 @@ def build_delegation_toolset(
         await _consent(
             f'delegate_many {plan_id}: {len(tasks)} subagents write in '
             'parallel, then their changes land here: '
-            + ', '.join(name for unit in plan.units for name in unit.files),
+            + ', '.join(name for unit in plan.units for name in unit.files)
+            + f'. {plan.quote.children_price}',
             [gate.command])
 
         # Its own accumulator each: snapshots of a shared one would charge a
@@ -1998,7 +2028,9 @@ def build_delegation_toolset(
         Read-only and it spends nothing. Returns the plan as JSON carrying the
         `plan_id` to hand to `delegate_many` - or with no `plan_id` at all
         when the verdict is `serial` (coupled work, or a fan-out that is not
-        priced cheaper than staying serial). Every token number is an estimate:
+        priced cheaper than staying serial). The verdict weighs your own context;
+        `children_tokens` and `children_seconds` are what the subagents themselves
+        will take. Every token number is an estimate:
         `chars//4`, tokenizer-free, and labelled as one. `files` defaults to
         the paths the task text names that exist in the workdir.'''
         from .partition import (
@@ -2013,7 +2045,9 @@ def build_delegation_toolset(
             return ('plan_fanout needs the files the fan-out would touch: pass '
                     '`files`, or name the paths in the task')
         plan = registry.register(plan_partition(
-            task, targets, workdir=workdir, max_parallel=cfg.max_parallel))
+            task, targets, workdir=workdir, max_parallel=cfg.max_parallel,
+            earlier=(db.delegation_outcomes() if db is not None else ()),
+            model=_model_label(subagent_model)))
         _emit({
             'type': 'FANOUT_PLANNED',
             'plan_id': plan.plan_id,

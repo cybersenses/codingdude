@@ -2237,18 +2237,15 @@ answers that only repeat themselves cut off. One run each unless noted.
 
 ## Known limits
 
-- Only a reviewer notices a change that breaks a file outside the gate's tests.
-  Nothing checks without a model that every module still loads.
-- The quote prices the generalist's window, not the children's spend or the time,
-  so it says `take` for work that is faster done serially.
+- The load check (`load_check.py`) reads names and imports without running them:
+  it finds a missing import, not a wrong result.
+- The quote decides on the generalist's window and shows the children's tokens and
+  time beside it, from earlier subagents on that model. It can still say `take`
+  for work that is faster done serially: the person sees both before approving.
 - One answer of a child has a deadline (300 s, then one more try with thinking
   off), its whole run has none: only `max_requests` bounds many slow answers.
 - The gate has no baseline: on a tree that is already red it blames the first
   change.
-- Children start from `HEAD`. They do not see uncommitted work, including what an
-  earlier fan-out just landed.
-- Children have no edit tool, only a shell and read-only tools. In two of
-  the probe runs one rewrote the line endings of a whole file.
 - A child's shell is confined by the approval policy, not by the file system.
 - Plans and returned patches live in memory and do not survive a restart.
 - With one local model server, children share it: `max_parallel` buys little.
