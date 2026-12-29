@@ -259,6 +259,7 @@ CREATE TABLE IF NOT EXISTS memory_archive (
     original TEXT NOT NULL,
     tokens_before INTEGER,
     tokens_after INTEGER,
+    digest_by TEXT,
     created_at TEXT NOT NULL,
     compacted_at TEXT NOT NULL,
     UNIQUE (source, source_ref)
@@ -647,6 +648,11 @@ class Database:
         self._widen_status_check(
             'tech_designs', _DESIGN_STATUS_CHECK, _DESIGN_REBUILD_DDL
         )
+        archive_cols = {r['name'] for r in self._conn.execute(
+            'PRAGMA table_info(memory_archive)')}
+        if archive_cols and 'digest_by' not in archive_cols:
+            # Issue 338: which model wrote the digest; NULL is the plain cut.
+            self._conn.execute('ALTER TABLE memory_archive ADD COLUMN digest_by TEXT')
         self._upgrade_memory_archive_fts()
         self._index_memory_archive()
         self._commit()

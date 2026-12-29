@@ -504,6 +504,7 @@ async def _run_memory_compactor(db: Database, home: Path) -> None:
     sweep, so the next turn's prompt gets smaller without ever waiting.
     """
     from .memory_compactor import MemoryCompactor
+    from .memory_summary import summarise_while_idle
 
     log = logging.getLogger('codingdude.server')
     while True:
@@ -514,6 +515,13 @@ async def _run_memory_compactor(db: Database, home: Path) -> None:
         except Exception:  # noqa: BLE001 -- housekeeping must never kill the loop
             log.warning('memory compaction sweep failed', exc_info=True)
             continue
+        try:
+            from .config import load_config
+
+            if written := await summarise_while_idle(db, load_config()):
+                log.info('MEMORY_SUMMARISED %s', written)
+        except Exception:  # noqa: BLE001 -- the plain digests stay
+            log.warning('memory summary pass failed', exc_info=True)
         if out.get('archived') or out.get('memory_archived'):
             log.info('MEMORY_COMPACTED %s', out)
 

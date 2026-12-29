@@ -3937,3 +3937,23 @@ to tick off there. Overrides are kept as an evaluation with verdict OVERRIDDEN.
 against it. Attempts from before this have none, and are graded on what is not
 committed. Turning subagents off does not turn the evaluator off: it is the check
 on the work, not a helper with it.
+
+## 338 - summaries a model writes
+
+`memory_summary.summarise_while_idle` runs after each compactor sweep and turns
+the plain digest (`digest_of`, both ends of the text) of `thinking`, `text` and
+`tool-return` entries into a headline and a few sentences. `digest_by` names the
+model, `plain` marks an entry the model had its chance at, NULL is still to do.
+Only the digest and subject change; `replace_digest` has no counterpart for the
+original.
+
+`local_model` decides whether to ask at all: a loopback endpoint, the model of
+the newest run, 1 to 15 minutes after that run ended, and nothing running. After
+that window the server may have unloaded it, and asking would load it again under
+whatever uses the graphics card by then. A run that starts cancels the pass. The
+server process asks the endpoint how thinking is turned off first: without that,
+Qwen4 spent the whole answer thinking on 4 of 12 entries, and with it all 12 real
+entries were summarised in 1.3 to 5.1 s each.
+
+Each entry is summarised by itself. Several tool calls are not folded into one
+entry, because the stub in the conversation points at one original.

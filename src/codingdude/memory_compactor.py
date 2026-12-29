@@ -31,7 +31,7 @@ Nothing here is on the request path: the server's always-on loop calls
 sweep catches up and never pays latency.
 
 The digest is deterministic and LLM-free - a sweep costs no tokens and is
-testable. An LLM-written digest is an upgrade behind this same seam; the
+testable. `memory_summary` later replaces it with one a local model wrote; the
 contract (subject + digest, original retained) does not change.
 """
 

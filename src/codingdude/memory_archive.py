@@ -175,7 +175,7 @@ class MemoryArchiveStore:
         """The whole archive, newest first - what an empty query returns."""
         return self._db._conn.execute(
             'SELECT id, source, kind, subject, digest, original, workdir,'
-            ' tokens_before, tokens_after, created_at'
+            ' tokens_before, tokens_after, digest_by, created_at'
             ' FROM memory_archive ORDER BY created_at DESC, id DESC'
         ).fetchall()
 
@@ -195,7 +195,7 @@ class MemoryArchiveStore:
             return []
         return self._db._conn.execute(
             'SELECT id, source, kind, subject, digest, original, workdir,'
-            ' tokens_before, tokens_after, created_at'
+            ' tokens_before, tokens_after, digest_by, created_at'
             ' FROM memory_archive'
             ' WHERE id IN (SELECT rowid FROM memory_archive_fts'
             '               WHERE memory_archive_fts MATCH ?)'
@@ -210,6 +210,31 @@ class MemoryArchiveStore:
             'SELECT * FROM memory_archive WHERE id = ?', (archive_id,)
         ).fetchone()
         return _with_fidelity(dict(row)) if row is not None else None
+
+    def without_summary(self, kinds: tuple[str, ...], min_chars: int,
+                        limit: int) -> list[dict]:
+        """The newest entries whose digest no model has written or declined."""
+        return [dict(r) for r in self._db._conn.execute(
+            'SELECT id, kind, original FROM memory_archive'
+            f" WHERE digest_by IS NULL AND kind IN ({','.join('?' * len(kinds))})"
+            '   AND length(original) >= ? ORDER BY id DESC LIMIT ?',
+            (*kinds, min_chars, limit)).fetchall()]
+
+    def replace_digest(self, archive_id: int, subject: str, digest: str,
+                       *, by: str) -> None:
+        """A better digest for the same memory. The original has no such method."""
+        from .context import CHARS_PER_TOKEN
+
+        self._db._conn.execute(
+            'UPDATE memory_archive SET subject = ?, digest = ?, digest_by = ?,'
+            ' tokens_after = ? WHERE id = ?',
+            (subject[:80], digest, by, len(digest) // CHARS_PER_TOKEN, archive_id))
+        self._db._conn.commit()
+
+    def set_digest_by(self, archive_id: int, by: str) -> None:
+        self._db._conn.execute(
+            'UPDATE memory_archive SET digest_by = ? WHERE id = ?', (by, archive_id))
+        self._db._conn.commit()
 
     def pending(self, limit: int = 50) -> list[dict]:
         """The memory-source backlog: newest-first `memory` rows that have no
@@ -254,6 +279,8 @@ def build_archive_toolset(archive: MemoryArchiveStore,
     def _cut(hit: dict) -> str:
         if not hit['lossy']:
             return ''
+        if hit.get('digest_by') not in (None, 'plain'):
+            return ' (summary)'
         ratio = hit['compaction_ratio']
         return ' (cut)' if ratio is None else f' (cut to {ratio:.0%})'
 

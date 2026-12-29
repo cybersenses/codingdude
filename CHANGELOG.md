@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- **Archived memories get a summary written by a model (#338)**: what a chain of
+  thought concluded, whether a tool call worked and what came out. Only a model
+  on this computer writes them, right after a run while it is still loaded, and
+  it stops when you start something. The original stays as it was, and an entry
+  without a summary keeps the cut-down text it had.
 - **A ticket closes on the evaluator's PASS or on your word (R111)**: before, the
   evaluator's "needs work" was shown and the ticket closed anyway, and marking it
   done on the board skipped the evaluator altogether. Now its findings go back to
