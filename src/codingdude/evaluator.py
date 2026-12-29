@@ -55,8 +55,8 @@ def resolve_evaluator_from_config(config, model_resolver=None):
     When `[models.functions.evaluator]` sets an explicit model, resolve it
     through `model_resolver` (default: the engine's `_model_from_name`
     seam, lazy-imported — plugins must not import engine at module level)
-    and return `(model, parsed_thinking)`; the profile thinking is gated by
-    `supports_thinking` like every other thinking setting. Without an
+    and return `(model, parsed_thinking)`; the profile thinking is resolved by
+    `thinking_setting` like every other thinking setting. Without an
     explicit profile model, returns `(None, None)` and the caller falls
     back to the `resolve_evaluator_model` chain (subagent → main), which
     stays byte-compatible with pre-#298 behavior.
@@ -72,15 +72,9 @@ def resolve_evaluator_from_config(config, model_resolver=None):
             name, config.models.fallback_base_url, config.providers)
 
     model = (model_resolver or _default_resolver)(entry.model)
-    thinking = None
-    if entry.thinking is not None:
-        from .config import parse_thinking
-        from .run_pipeline import supports_thinking
+    from .capabilities import thinking_setting
 
-        parsed = parse_thinking(entry.thinking)
-        if parsed is not None and supports_thinking(model):
-            thinking = parsed
-    return model, thinking
+    return model, thinking_setting(model, entry.thinking)
 
 
 def _ticket_contract(db: Database, workdir: str, ticket_id: int) -> str:
@@ -251,7 +245,8 @@ class WorkEvaluator:
         from .tooloverhead import tool_schema_tokens
 
         instructions = load_prompt('evaluator')
-        eval_cm = one_shot_context_manager(self.models, self.model)
+        eval_cm = one_shot_context_manager(
+            self.models, self.model, thinking=self.thinking)
         overhead = await tool_schema_tokens(toolsets, self.model, eval_cm)
         eval_cm.reserve(
             eval_cm.estimate_tokens(instructions + prompt) + overhead.tokens,

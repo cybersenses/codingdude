@@ -41,6 +41,10 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
 from .agent_caps import ONE_SHOT, cache_capabilities
+from .capabilities import (  # supports_thinking: re-exported
+    supports_thinking as supports_thinking,
+)
+from .capabilities import thinking_setting, will_think
 from .context import (
     DEFAULT_PART_CHARS,
     ContextManager,
@@ -277,8 +281,11 @@ class PromptAssembler:
         model_settings: ModelSettings = ModelSettings(timeout=300, max_tokens=65536)
         if services.config.models.max_tokens:
             model_settings['max_tokens'] = services.config.models.max_tokens
-        if thinking_reaches(resolved, thinking):
-            model_settings['thinking'] = thinking
+        # `off` is sent, not dropped: a model that thinks by default (the local
+        # gemma) goes on thinking when the setting is merely absent.
+        setting = thinking_setting(resolved, thinking)
+        if setting is not None:
+            model_settings['thinking'] = setting
         return model_settings
 
     def agent(self, resolved: Model, instructions: str, toolsets, settings=None,
@@ -303,9 +310,6 @@ class PromptAssembler:
         )
 
 
-_THINKING_PROVIDERS = ('glm', 'deepseek')
-
-
 def operator_model_name(resolved) -> str:
     """The name a resolved Model is configured under (for per-model limits).
 
@@ -321,17 +325,23 @@ def operator_model_name(resolved) -> str:
 
 
 def failover_names(resolved) -> list[str]:
-    """The names of every model a failover wrapper can fall back to (#467).
+    """The fallbacks whose window this run has to respect up front (#467).
 
     `operator_model_name` answers the complementary question — which model
-    serves the request *first*, since that is whose window the request has to
-    fit. This one answers "which window can this run end up on?", so the
-    per-request guard can be sized for the smallest of them.
+    serves the request *first*. A fallback the engine attached trims the
+    request to its own window when it serves one (`FitsOwnWindow`), so it puts
+    no limit on the primary and is left out. A chain built by a caller has no
+    such protection, and the budget is still sized for its smallest member.
     """
+    from .failover_fit import FitsOwnWindow
+
     models = getattr(resolved, 'models', None)
     if not isinstance(resolved, FallbackModel) or not models:
         return []
-    return [str(getattr(m, 'model_name', m)) for m in models[1:]]
+    return [
+        str(getattr(m, 'model_name', m)) for m in models[1:]
+        if not isinstance(m, FitsOwnWindow)
+    ]
 
 
 def context_manager_for(
@@ -354,9 +364,9 @@ def context_manager_for(
 
     R111: `thinking_on` raises the answer floor to the model's own completion
     allowance (`context.thinking_answer_floor`). It is a caller-supplied fact
-    because only the run knows whether the level reaches the model
-    (`thinking_reaches`): a level the model never sees buys no thinking time,
-    and the floor would then reserve tokens for an answer nobody spends.
+    because only the run knows its level (`capabilities.will_think`): a model
+    that will not think needs no room for it, and the floor would reserve
+    tokens for an answer nobody spends.
 
     R112 follow-up: the floor is `context.chain_answer_floor` over the same
     `windows` — each member's allowance comes off its OWN window, because
@@ -382,13 +392,15 @@ def context_manager_for(
             models.context_limits,
         )
     windows = tuple(seen.items())
-    return ContextManager(
+    cm = ContextManager(
         model_limit=min(window for _, window in windows),
         windows=windows,
         answer_floor=(
             chain_answer_floor(windows) if thinking_on else None
         ),
     )
+    cm.assume_scale()
+    return cm
 
 
 def override_applies(configured_main: str | None, model_name: str) -> bool:
@@ -425,7 +437,7 @@ def one_shot_capabilities(services: RunServices) -> list:
 
 
 def one_shot_context_manager(
-    models, model, fixed_cost_tokens: int = 0,
+    models, model, fixed_cost_tokens: int = 0, *, thinking=None,
 ) -> ContextManager:
     """A ContextManager for a one-shot agent's own model (#461).
 
@@ -439,8 +451,11 @@ def one_shot_context_manager(
     (#463), and charges the agent's own fixed cost (its instructions, its
     prompt, the schemas of the tools it is given) so the guard measures what is
     left rather than the whole window.
+
+    `thinking` is the setting the agent will send (None for none), so a model
+    that thinks gets the same answer room here as in the main run.
     """
-    from .context import model_limit_for
+    from .context import chain_answer_floor, model_limit_for
 
     if models is None:
         # No resolved `[models]` config (tests, and callers that predate one):
@@ -455,7 +470,14 @@ def one_shot_context_manager(
         models.context_limit if override_applies(models.main, name) else None,
         models.context_limits,
     )
-    cm = ContextManager(model_limit=limit)
+    cm = ContextManager(
+        model_limit=limit,
+        answer_floor=(
+            chain_answer_floor(((name, limit),))
+            if will_think(model, thinking) else None
+        ),
+    )
+    cm.assume_scale()
     cm.reserve(fixed_cost_tokens)
     return cm
 
@@ -525,6 +547,18 @@ def _bounded_output_capabilities() -> list:
         ),
         WarnOnCacheBusts(),
     ]
+
+
+def prefill_timeout(prompt_tokens: int) -> int:
+    """Seconds to wait for a model that must first read `prompt_tokens`.
+
+    Nothing arrives while a prompt is being read. Measured on the local gemma,
+    uncached: 200,000-209,000 tokens took 321-360 s to the first token, so a
+    flat 300 s gave up on the very requests a large window allows. 400 tokens/s
+    is under the slowest rate seen (560), and the ceiling keeps a dead cloud
+    endpoint from holding a run for the time a million tokens would earn.
+    """
+    return min(900, 60 + prompt_tokens // 400)
 
 
 class BoundMaxTokens(AbstractCapability[Any]):
@@ -602,6 +636,13 @@ class BoundMaxTokens(AbstractCapability[Any]):
                 floor=floor,
                 windows=self._cm.windows,
             )
+        timeout = settings.get('timeout')
+        if isinstance(timeout, (int, float)):
+            needed = prefill_timeout(self._cm.model_limit - room)
+            if needed > timeout:
+                settings = {**settings, 'timeout': needed}
+                request_context = replace(
+                    request_context, model_settings=settings)
         requested = settings.get('max_tokens')
         if not requested:
             return request_context
@@ -737,42 +778,16 @@ def context_capabilities(
     return caps
 
 
-def supports_thinking(model: Model) -> bool:
-    """True when the model (or any failover target) accepts the unified
-    `thinking` setting: ZAI GLM and DeepSeek (V4/flash) profiles, or a local
-    model whose accepted reasoning efforts are declared (R108 #472) - the
-    level is then clamped to what the model accepts."""
-    from .config import local_reasoning_efforts
-
-    candidates: list[Model] = [model]
-    candidates.extend(getattr(model, 'models', ()) or ())  # FallbackModel
-    for m in candidates:
-        if type(m).__name__ == 'ZaiModel':
-            return True
-        name = str(getattr(m, 'model_name', '')).lower()
-        if any(p in name for p in _THINKING_PROVIDERS):
-            return True
-        if local_reasoning_efforts(name) is not None:
-            return True
-    return False
+#: Characters of old conversation the summariser reads (~12k tokens).
+_SUMMARY_DIGEST_CHARS = 48_000
 
 
-def thinking_reaches(resolved: Model, thinking) -> bool:
-    """Whether this run's model will actually be sent a thinking level.
-
-    The one answer for two questions that must agree (R111): whether
-    `model_settings` puts `thinking` on the request, and whether the context
-    budget reserves a thinking-sized answer floor (`context_manager_for`).
-    A configured level the model never sees buys no thinking tokens, so a
-    floor sized for it would take room from the history for nothing.
-
-    R114: `off` (parse_thinking -> False) is such a level — it asks for no
-    thinking, so it must not be sent as a setting and must not raise the
-    answer floor. Testing `is not None` made "off" indistinguishable from
-    "high" here: the floor stayed at `chain_answer_floor` (8,192 live)
-    while the run would spend nothing on thinking.
-    """
-    return bool(thinking) and supports_thinking(resolved)
+def _both_ends(text: str, limit: int) -> str:
+    """`text`, or its start and end: the task as set, and where it had got to."""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f'{text[:half]}\n[... middle left out ...]\n{text[-half:]}'
 
 
 class HistoryManager:
@@ -901,11 +916,20 @@ class HistoryManager:
         summarizer: Agent = Agent(
             name='compaction',
             model=summary_model, capabilities=one_shot_capabilities(self._services))
-        summary_result = await summarizer.run(
-            'Summarize the key facts and decisions of this conversation '
-            f'for continuity, in at most 200 words:\n\n{digest[:8000]}',
-            usage_limits=self._services.ceiling_limits(),
-        )
+        off = thinking_setting(summary_model, False)
+        try:
+            summary_result = await summarizer.run(
+                'Summarize the key facts and decisions of this conversation '
+                'for continuity, in at most 500 words:\n\n'
+                + _both_ends(digest, _SUMMARY_DIGEST_CHARS),
+                usage_limits=self._services.ceiling_limits(),
+                # Condensing text needs no reasoning, and a thinking loop here
+                # would hold up the run before its first request.
+                model_settings=None if off is None else {'thinking': off},
+            )
+        except Exception as exc:  # noqa: BLE001 - the mechanical pass still runs
+            logger.warning('compaction summary failed: %s', exc)
+            return history, False
         summary = summary_result.output
         self._services.record_model_usage(session_id, summary_model, summary_result.usage)
         # RAG: the summary becomes retrievable Memory, so facts that fell out
@@ -1148,12 +1172,12 @@ class PostRunPipeline:
         # stop. The RUN cache profile comes with it (the conversation is
         # re-read: the audit prompt plus the whole history).
         model_name = operator_model_name(resolved)
-        # No `thinking_on` here: the claims-retry Agent is built without
-        # model_settings, so this model is sent no thinking level and its
-        # answer floor stays the flat `COMPLETION_FLOOR_TOKENS` (R111).
+        # The claims-retry Agent is built without model_settings, so the model
+        # thinks, or not, by its own default.
         retry_caps = context_capabilities(
             context_manager_for(
                 self._services, model_name, chain=failover_names(resolved),
+                thinking_on=will_think(resolved, None),
             ),
             emit,
             per_request=self._services.config.models.compact_per_request,

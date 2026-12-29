@@ -530,7 +530,7 @@ def test_evaluator_profile_resolves_from_config():
         _profiled_config(), model_resolver=resolver)
     assert model == 'SENTINEL-MODEL'
     assert resolved == ['stub:evaluator-model']
-    # 'low' parses through parse_thinking; the supports_thinking gate keeps
+    # 'low' parses through parse_thinking; the thinking_setting gate keeps
     # it only for thinking-capable models — a stub model is not, so None.
     assert thinking is None
 
@@ -540,23 +540,13 @@ def test_evaluator_profile_thinking_applies_to_capable_model():
 
     class ThinkingStub:
         model_name = 'stub:thinker'
-
-        @property
-        def models(self):  # FallbackModel-like: candidates carry glm names
-            return ()
+        profile = {'supports_thinking': True}
 
     def resolver(name: str):
         return ThinkingStub()
 
-    import codingdude.run_pipeline as rp
-
-    orig = rp.supports_thinking
-    rp.supports_thinking = lambda m: True
-    try:
-        model, thinking = resolve_evaluator_from_config(
-            _profiled_config(), model_resolver=resolver)
-    finally:
-        rp.supports_thinking = orig
+    model, thinking = resolve_evaluator_from_config(
+        _profiled_config(), model_resolver=resolver)
     assert model is not None
     assert thinking == 'low'
 

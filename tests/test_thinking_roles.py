@@ -22,15 +22,19 @@ from dataclasses import replace
 
 import pytest
 
-from codingdude.config import parse_thinking
-from codingdude.context import COMPLETION_FLOOR_TOKENS, chain_answer_floor
+from codingdude.capabilities import thinking_setting, will_think
 from codingdude.functions import FUNCTIONS, resolve_function_config
-from codingdude.run_pipeline import thinking_reaches
+
+GEMMA = 'hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf'
 
 
-class _Gemma:
-    model_name = ('hf:unsloth/gemma-4-12B-it-qat-GGUF/'
-                  'gemma-4-12B-it-qat-UD-Q4_K_XL.gguf')
+def _gemma():
+    from codingdude.config import ProviderDef
+    from codingdude.engine import _model_from_name
+
+    return _model_from_name(f'magnitude:{GEMMA}', None, {
+        'magnitude': ProviderDef(base_url='http://127.0.0.1:10100/inference/v1'),
+    })
 
 
 # ---- the role registry carries the session's own role ----
@@ -76,24 +80,26 @@ def _role(model=None, thinking=None):
     return FunctionModelConfig(model=model, thinking=thinking)
 
 
-# ---- `off` reserves nothing ----
+# ---- `off` is sent, and only a model that thinks reserves room for it ----
 
 
-@pytest.mark.parametrize('raw', ['off', 'none', 'false', 'disabled', None, ''])
-def test_a_non_level_thinking_setting_reaches_nothing(raw):
-    assert thinking_reaches(_Gemma(), parse_thinking(raw)) is False
+@pytest.mark.parametrize('raw', ['off', 'none', 'false', 'disabled'])
+def test_off_is_sent_and_reserves_no_thinking_room(raw):
+    """Dropping `off` left gemma on its own default, which is to think."""
+    model = _gemma()
+    assert thinking_setting(model, raw) is False
+    assert will_think(model, thinking_setting(model, raw)) is False
+
+
+@pytest.mark.parametrize('raw', [None, ''])
+def test_an_unset_level_leaves_the_model_on_its_own_default(raw):
+    model = _gemma()
+    assert thinking_setting(model, raw) is None
+    assert will_think(model, None) is True
 
 
 @pytest.mark.parametrize('raw', ['minimal', 'low', 'medium', 'high', 'xhigh'])
 def test_a_real_level_reaches_the_model(raw):
-    assert thinking_reaches(_Gemma(), parse_thinking(raw)) is True
-
-
-def test_thinking_off_keeps_the_plain_completion_floor():
-    """The 7,168-token over-reserve: the floor is only raised when the model
-    actually gets a thinking level (R111's `thinking_on` gate)."""
-    windows = ((_Gemma.model_name, 262144), ('deepseek-flash', 128000))
-    floor_on = chain_answer_floor(windows)
-    assert floor_on is not None and floor_on > COMPLETION_FLOOR_TOKENS
-    # thinking_reaches is what feeds `thinking_on`; off -> False -> no floor.
-    assert thinking_reaches(_Gemma(), parse_thinking('off')) is False
+    model = _gemma()
+    assert thinking_setting(model, raw) == raw
+    assert will_think(model, raw) is True

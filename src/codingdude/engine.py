@@ -31,10 +31,12 @@ from pathlib import Path
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
+from .capabilities import thinking_setting, will_think
 from .checkpoints import CheckpointStore
 from .config import Config, ThinkingSetting, parse_thinking
-from .context import ContextManager
+from .context import ContextManager, _is_loopback
 from .db import Database
+from .failover_fit import FitsOwnWindow
 from .operator_files import OperatorHalt
 from .run_pipeline import (
     HistoryManager,
@@ -45,7 +47,6 @@ from .run_pipeline import (
     failover_names,
     operator_model_name,
     shell_bin_for,
-    thinking_reaches,
 )
 from .tools import (
     GateRequired,
@@ -146,24 +147,24 @@ def _custom_provider_model(
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .config import local_reasoning_efforts, provider_effective_key
+    from .capabilities import thinking_support_for
+    from .config import provider_effective_key
 
     client = AsyncOpenAI(
         api_key=provider_effective_key(name, d) or 'not-set',
         base_url=d.base_url,
+        # The client resends a request that timed out, twice by default. A
+        # local server is still working on the first one, so each resend queues
+        # another copy behind it: 900 s for one 300 s timeout.
+        max_retries=0 if _is_loopback(d.base_url) else 2,
     )
-    # Pin the accepted reasoning efforts so the configured `thinking` level is
-    # clamped to what the model actually accepts instead of 400ing (R108 #472).
-    # `supports_thinking` must be set too: without it the unified `thinking`
-    # setting never reaches the request, so no reasoning_effort would be sent
-    # at all.
-    efforts = local_reasoning_efforts(model_name)
+    # Give the model a profile that says what its endpoint reports about
+    # thinking, so the configured level is clamped to what it accepts instead of
+    # 400ing (R108 #472), and `off` reaches it at all.
+    support = thinking_support_for(f'{name}:{model_name}')
     profile = (
-        cast(
-            OpenAIModelProfile,
-            {'openai_reasoning_efforts': efforts, 'supports_thinking': True},
-        )
-        if efforts is not None else None
+        cast(OpenAIModelProfile, support.profile())
+        if support is not None else None
     )
     return OpenAIChatModel(
         model_name, provider=OpenAIProvider(openai_client=client), profile=profile,
@@ -268,6 +269,9 @@ class AgentSpec:
     # list — its message_history is the grown main-run history, so an
     # unguarded retry would re-ship the over-limit payload the guard stops.
     capabilities: list | None = None
+    #: The run's ModelSettings, for the same reason: a fix-loop retry without
+    #: them ignored the configured thinking level, `off` included.
+    settings: object = None
 
 
 def _utcnow():
@@ -345,8 +349,12 @@ class Engine:
                 if isinstance(fallback_name, Model)
                 else _model_from_name(fallback_name, base_url, providers)
             )
+            # The run is budgeted for the primary's window; the fallback trims
+            # to its own when it is the one that serves a request.
             return FallbackModel(
-                primary_model, fallback_model,
+                primary_model,
+                FitsOwnWindow(
+                    fallback_model, self._config.models, self._note_fitted),
                 fallback_on=lambda exc: _failover_on(exc, self._note_failover),
             )
         except Exception as exc:  # noqa: BLE001 — any fallback-construction failure
@@ -519,6 +527,11 @@ class Engine:
             return primary
         return self.build_model(main=primary)
 
+    def _note_fitted(self, event: dict) -> None:
+        """Trace a failover that had to shrink the request, if a run is on."""
+        if self._failover_sink is not None:
+            self._failover_sink(event)
+
     def _note_failover(self, exc: Exception) -> None:
         """Record that a request went to the fallback, not the primary (R111).
 
@@ -589,6 +602,7 @@ class Engine:
         self, session_id: str, resolved: Model, instructions: str, toolsets,
         history: list, result, workdir: Path, test_command: str, shell_bin: str,
         max_test_iterations: int, emit, lane=None, capabilities: list | None = None,
+        settings=None,
     ) -> tuple[object, list]:
         """Fix-until-green: run the tests, feed failures back, repeat.
 
@@ -625,7 +639,7 @@ class Engine:
             if passed:
                 break
             retry_agent = self._prompts.agent(
-                resolved, instructions, toolsets, retries=1,
+                resolved, instructions, toolsets, settings, retries=1,
                 capabilities=capabilities, name='fix-loop',
             )
             history = history + list(result.new_messages()) if result else history
@@ -890,7 +904,6 @@ class Engine:
         """
         from .execution import ExecutionStore
         from .functions import function_spec, resolve_function_config
-        from .run_pipeline import supports_thinking
 
         store = ExecutionStore(self._db, str(workdir))
         nxt = store.next_phase(session_id)
@@ -915,13 +928,9 @@ class Engine:
             model_name, self._config.models.fallback_base_url,
             self._config.providers,
         )
-        thinking = None
-        if thinking_str is not None:
-            parsed = parse_thinking(thinking_str)
-            if parsed is not None and supports_thinking(model):
-                thinking = parsed
         return PhaseTransition(
-            function=target, model=model, thinking=thinking,
+            function=target, model=model,
+            thinking=thinking_setting(model, thinking_str),
             overlay=spec.overlay,
             handoff=store.phase_handoff(nxt) if nxt is not None else '',
         )
@@ -1026,7 +1035,8 @@ class Engine:
         return chosen if chosen in FUNCTIONS else 'main'
 
     def _configured_thinking(self, session_id: str | None = None):
-        """The thinking level the session's role runs at (None when unset/off).
+        """The thinking level the session's role runs at (None when unset, False
+        when off).
 
         R114: thinking is per role. `main` is a registry role like any other
         (functions.py), so the session's own level comes from
@@ -1078,7 +1088,7 @@ class Engine:
             history: list = []
             cm = self._history.context_manager(
                 model_name, chain=failover_names(resolved),
-                thinking_on=thinking_reaches(resolved, thinking),
+                thinking_on=will_think(resolved, thinking),
             )
             ctx_stats = cm.usage(history)
             traced({
@@ -1105,7 +1115,7 @@ class Engine:
         traced(boot_event)
         cm = self._history.context_manager(
             model_name, chain=failover_names(resolved),
-            thinking_on=thinking_reaches(resolved, thinking),
+            thinking_on=will_think(resolved, thinking),
         )
         # R106 #462: the summarising compaction moved into _assemble_agent.
         # Its budget is "what is left of the window", and what is left is not
@@ -1320,9 +1330,10 @@ class Engine:
             per_request=self._config.models.compact_per_request,
             models=self._config.models,
         )
+        settings = self._prompts.model_settings(
+            self._services, prepared.resolved, thinking)
         agent = self._prompts.agent(
-            prepared.resolved, instructions, toolsets,
-            self._prompts.model_settings(self._services, prepared.resolved, thinking),
+            prepared.resolved, instructions, toolsets, settings,
             capabilities=caps, name='main',
         )
 
@@ -1364,6 +1375,7 @@ class Engine:
         return AgentSpec(
             agent=agent, run_prompt=run_prompt, instructions=instructions,
             toolsets=toolsets, history=prepared.history, capabilities=caps,
+            settings=settings,
         )
 
     async def _finalize_run(
@@ -1407,6 +1419,7 @@ class Engine:
                 agent_spec.toolsets, agent_spec.history, result, workdir,
                 test_command, shell_bin, max_test_iterations, emit, lane=lane,
                 capabilities=agent_spec.capabilities,
+                settings=agent_spec.settings,
             )
             # #81: the loop returns every request's usage (main + retries);
             # bill the whole sequence exactly once below.

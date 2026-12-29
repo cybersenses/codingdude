@@ -20,7 +20,7 @@ def test_a_known_other_model_keeps_its_own_window():
         'deepseek-flash',
         40_960 if override_applies('local:qwen3-8b', 'deepseek-flash') else None,
     )
-    assert limit == 128_000
+    assert limit == 1_000_000
 
 
 def test_an_unrecognised_model_takes_the_override():

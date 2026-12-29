@@ -1374,16 +1374,11 @@ def build_delegation_toolset(
                 raise ModelRetry(f'function {function!r} has no model')
             model_name, thinking_str = resolved
             session_model = _resolve_profile_model(model_name)
-            if thinking_str is not None:
-                from .config import parse_thinking
-                from .run_pipeline import supports_thinking
+            from .capabilities import thinking_setting
 
-                profile_thinking = parse_thinking(thinking_str)
-                # Setting `thinking` on a model that cannot think errors at
-                # request time — gate it the same way the main run does.
-                if profile_thinking is not None and supports_thinking(
-                        session_model):
-                    session_thinking = profile_thinking
+            profile_thinking = thinking_setting(session_model, thinking_str)
+            if profile_thinking is not None:
+                session_thinking = profile_thinking
             if 'web' in spec.tool_policy:
                 extra_toolsets.append(build_web_toolset())
             overlay = spec.overlay

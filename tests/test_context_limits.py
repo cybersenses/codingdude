@@ -40,6 +40,8 @@ from codingdude.context import (
 
 
 class FakeProvider:
+    api_key = env_var = None
+
     def __init__(self, base_url=None):
         self.base_url = base_url
 
@@ -97,7 +99,7 @@ def test_an_unmatched_map_entry_is_not_a_window():
 
 
 def test_unknown_model_falls_back_to_the_table_then_the_default():
-    assert model_limit_for('deepseek:deepseek-flash') == 128_000
+    assert model_limit_for('deepseek:deepseek-flash') == 1_000_000
     assert model_limit_for('nobody:something-unknown') == DEFAULT_MODEL_LIMIT
 
 
@@ -175,8 +177,7 @@ def test_prime_measures_each_configured_slot_once():
 
     measured = prime_context_lengths(lineup, providers, transport=send)
     assert measured == {'local:inkling-2-mini-sq-10': 131_072}
-    # The remote provider is never probed: its window is in the name table,
-    # and a boot stall per run is not worth re-asking. The vision slot reuses
+    # DeepSeek has no key here, so it cannot be asked. The vision slot reuses
     # the main slot's provider:model, so it is measured once.
     assert calls == ['http://127.0.0.1:8080/v1/models']
 
@@ -290,11 +291,13 @@ def test_the_thinking_floor_is_paired_with_its_own_window():
     name = 'magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF'
     _PROBED_LIMITS[name] = 262_144
     _PROBED_COMPLETIONS[name] = 32_768
+    _PROBED_LIMITS['deepseek:deepseek-flash'] = 128_000
     cm = context_manager_for(
         services, name, chain=('deepseek-flash',), thinking_on=True,
     )
     assert cm.model_limit == 128_000
     assert cm.completion_floor == THINKING_ANSWER_FLOOR_TOKENS
+    cm.token_scale = 1.0  # the pairing is under test, not the estimate
     cm.reserve(19_577)
     assert cm.history_target >= 76_614  # the history that was refused fits
     # Both members advertising the same cap: the floor is that cap, as before.

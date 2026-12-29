@@ -83,7 +83,7 @@ def test_needs_compaction():
 
 def test_model_limit_for():
     # Known provider names resolve from the table.
-    assert model_limit_for("deepseek:deepseek-v4-pro") == 128_000
+    assert model_limit_for("deepseek:deepseek-v4-pro") == 1_000_000
     assert model_limit_for("zai:glm-5.3") == 200_000
     # Unknown names fall back to the default.
     assert model_limit_for("openai:gpt-99") == 128_000
@@ -679,8 +679,8 @@ def test_a_thinking_floor_is_still_capped_by_half_the_budget():
 
 
 def test_a_thinking_floor_survives_a_model_with_no_measured_cap():
-    """The floor cannot depend on the probe having succeeded: a remote
-    endpoint is never probed (loopback only) and a local one may be silent."""
+    """The floor cannot depend on the probe having succeeded: an endpoint
+    may be silent, or have no key to be asked with."""
     assert thinking_answer_floor("deepseek:deepseek-flash") == (
         THINKING_ANSWER_FLOOR_TOKENS)
 
@@ -692,19 +692,15 @@ def test_the_thinking_floor_is_the_smallest_of_the_failover_chain():
     Measured through the boot probe, not by poking the cache: the two caps
     arrive from the two endpoints' own `/models` answers.
     """
-    from codingdude.config import ModelLineup
+    from codingdude.config import ModelLineup, ProviderDef
     from codingdude.context import prime_context_lengths, reset_probe_cache
-
-    class _Provider:
-        def __init__(self, base_url):
-            self.base_url = base_url
 
     lineup = ModelLineup(
         main='local:big', subagent='local:big', fallback='cloud:small',
     )
     providers = {
-        'local': _Provider('http://127.0.0.1:1/v1'),
-        'cloud': _Provider('http://127.0.0.1:2/v1'),
+        'local': ProviderDef(base_url='http://127.0.0.1:1/v1'),
+        'cloud': ProviderDef(base_url='http://127.0.0.1:2/v1'),
     }
     caps = {
         'http://127.0.0.1:1/v1/models': 32_768,
