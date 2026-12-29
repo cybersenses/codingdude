@@ -446,10 +446,13 @@ async def review(args) -> int:
     executes an agent run.
     """
     from codingdude.config import load_config
+    from codingdude.context import prime_context_lengths
     from codingdude.db import Database
     from codingdude.engine import Engine
 
     config = load_config()
+    await asyncio.to_thread(
+        prime_context_lengths, config.models, config.providers)
     engine = Engine(config=config, db=Database.connect(config_home()))
     try:
         # #266: same endpoint routing as run()'s slots — without
@@ -620,6 +623,8 @@ async def run(args) -> int:
 
     measured_windows = await asyncio.to_thread(
         prime_context_lengths, config.models, config.providers,
+        # A model picked for this run only is in no lineup slot.
+        extra=(args.model,),
     )
     if measured_windows:
         logging.getLogger('codingdude.worker').info(

@@ -300,7 +300,8 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     from .tooloverhead import tool_schema_tokens
 
     instructions = load_prompt('review')
-    reviewer_cm = one_shot_context_manager(models, review_model)
+    reviewer_cm = one_shot_context_manager(
+        models, review_model, thinking=thinking)
     overhead = await tool_schema_tokens(toolsets, review_model, reviewer_cm)
     reviewer_cm.reserve(
         reviewer_cm.estimate_tokens(instructions + prompt) + overhead.tokens,

@@ -24,6 +24,7 @@ Usage (from engine.run):
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import dataclass
 
 DEFAULT_MODEL_LIMIT = 128_000
@@ -46,6 +47,8 @@ CHARS_PER_TOKEN = 4
 #: local gemma requests: median 1.24, max 1.31. Above this the ratio says a
 #: count was misread, not that text is that dense.
 MAX_TOKEN_SCALE = 1.5
+#: Correction assumed until a provider has counted a prompt: the median above.
+UNMEASURED_TOKEN_SCALE = 1.25
 #: Smallest estimate worth correcting from: on a short prompt the chat template's
 #: framing outweighs the text (measured: a one-line prompt read as 1.5x).
 MIN_CALIBRATION_TOKENS = 2_000
@@ -64,6 +67,8 @@ _MODEL_LIMITS: tuple[tuple[str, int], ...] = (
     ('glm-5', 200_000),
     ('glm-4.5', 128_000),
     ('glm', 128_000),
+    ('deepseek-flash', 1_000_000),
+    ('deepseek-v4', 1_000_000),
     ('deepseek', 128_000),
     ('claude', 200_000),
     ('gpt-4o', 128_000),
@@ -220,6 +225,17 @@ _ADVERTISED_COMPLETION_KEYS: tuple[str, ...] = (
 #: spends its allowance before the first text token, so a 1,024-token floor is
 #: no floor at all for it.
 THINKING_ANSWER_FLOOR_TOKENS = 8_192
+#: Most answer room worth keeping free, whatever the endpoint would allow.
+#: DeepSeek reports 393,216, which would take over a third of its window from
+#: the history; the longest answer that finished on its own was 8,083 tokens.
+MAX_ANSWER_FLOOR_TOKENS = 32_768
+
+
+#: Largest `/models` body worth reading. An aggregator lists hundreds of models
+#: at several KB each; cut short, the body is not JSON and reads as "nothing".
+MODELS_BODY_LIMIT = 8 * 1024 * 1024
+#: Longest the boot probe may hold up a run, all providers together.
+PROBE_DEADLINE_S = 3.0
 
 
 def _is_loopback(base_url: str) -> bool:
@@ -244,7 +260,7 @@ def _http_get(url: str, headers: dict, _body: None) -> tuple[int, str]:
     try:
         conn.request('GET', path, headers=headers)
         resp = conn.getresponse()
-        return resp.status, resp.read(65_536).decode('utf-8', 'replace')
+        return resp.status, resp.read(MODELS_BODY_LIMIT).decode('utf-8', 'replace')
     finally:
         conn.close()
 
@@ -309,7 +325,9 @@ def thinking_answer_floor(*names: str) -> int:
     caps = [cap for cap in (
         completion_limit_for(name) for name in names if name
     ) if cap]
-    return min(caps) if caps else THINKING_ANSWER_FLOOR_TOKENS
+    if not caps:
+        return THINKING_ANSWER_FLOOR_TOKENS
+    return min(*caps, MAX_ANSWER_FLOOR_TOKENS)
 
 
 def chain_answer_floor(windows: tuple[tuple[str, int], ...]) -> int:
@@ -338,17 +356,18 @@ def chain_answer_floor(windows: tuple[tuple[str, int], ...]) -> int:
     return max(1, smallest - spare)
 
 
-def _models_entries(send, root: str, model: str) -> list[dict]:
-    """The `/models` entries for `model`: its own when ids match, else the first.
+def _read_models(send, root: str, headers: dict | None = None) -> list[dict]:
+    """Every `/models` entry the endpoint lists.
 
     Best-effort by contract - a discovery helper must never be the reason a
     run fails - so every failure to read the endpoint is an empty list.
     """
+    import http.client
     import json
 
     try:
-        status, body = send(root + '/models', {}, None)
-    except OSError:
+        status, body = send(root + '/models', headers or {}, None)
+    except (OSError, http.client.HTTPException):
         return []
     if status != 200:
         return []
@@ -359,9 +378,19 @@ def _models_entries(send, root: str, model: str) -> list[dict]:
     data = payload.get('data') if isinstance(payload, dict) else None
     if not isinstance(data, list):
         return []
-    entries = [entry for entry in data if isinstance(entry, dict)]
-    exact = [entry for entry in entries if entry.get('id') == model]
-    return exact or entries[:1]
+    return [entry for entry in data if isinstance(entry, dict)]
+
+
+def _entry_for(entries: list[dict], model: str, *, guess: bool) -> dict:
+    """The entry for `model`; with `guess`, the first one when no id matches.
+
+    Guessing suits a local server that serves one model under another name. A
+    cloud catalog lists many, and its first entry is some other model.
+    """
+    for entry in entries:
+        if entry.get('id') == model:
+            return entry
+    return entries[0] if guess and entries else {}
 
 
 def _props_context_length(send, root: str) -> int | None:
@@ -411,20 +440,13 @@ def probe_model_limits(
     `THINKING_ANSWER_FLOOR_TOKENS` covers.
 
     Returns None on anything unexpected: a discovery helper must never be the
-    reason a run fails. Scope ceiling: only loopback endpoints are probed
-    (`_is_loopback` is enforced by `prime_context_lengths`), because a cloud
-    window is already in `_MODEL_LIMITS` and a remote OpenAI-compatible server
-    is not worth a boot stall on every run. ponytail: loopback only; widen when
-    a remote OpenAI-compatible server's real window starts mattering.
+    reason a run fails.
     """
     send = transport or _http_get
     root = base_url.rstrip('/')
-    window = completion = None
-    for entry in _models_entries(send, root, model):
-        if window is None:
-            window = _limit_from_models_entry(entry)
-        if completion is None:
-            completion = _completion_from_models_entry(entry)
+    entry = _entry_for(_read_models(send, root), model, guess=True)
+    window = _limit_from_models_entry(entry)
+    completion = _completion_from_models_entry(entry)
     if window is None:
         window = _props_context_length(send, root)
     return window, completion
@@ -439,9 +461,8 @@ def probe_completion_limit(
 ) -> int | None:
     """Ask an OpenAI-compatible endpoint for `model`'s completion cap.
 
-    Same loopback-only scope as `probe_context_length`: a cloud cap is not
-    worth a boot stall, and the `THINKING_ANSWER_FLOOR_TOKENS` default covers
-    the model the probe did not measure.
+    The `THINKING_ANSWER_FLOOR_TOKENS` default covers a model whose endpoint
+    states none.
     """
     _window, completion = probe_model_limits(
         base_url, model, timeout=timeout, transport=transport,
@@ -463,11 +484,6 @@ def probe_context_length(
     that list no window at all. Returns None on anything unexpected — a
     discovery helper must never be the reason a run fails.
 
-    Scope ceiling: only loopback endpoints are probed (`_is_loopback` is
-    enforced by `prime_context_lengths`), because a cloud window is already in
-    `_MODEL_LIMITS` and a remote OpenAI-compatible server is not worth a boot
-    stall on every run. ponytail: loopback only; widen when a remote
-    OpenAI-compatible server's real window starts mattering.
     """
     window, _completion = probe_model_limits(
         base_url, model, timeout=timeout, transport=transport,
@@ -476,52 +492,101 @@ def probe_context_length(
 
 
 
+def _configured_names(lineup, extra: tuple[str | None, ...]) -> list[str]:
+    """Every `provider:model` this process may run, once each."""
+    roles = getattr(lineup, 'functions', None) or {}
+    values = (
+        *(getattr(lineup, slot, None)
+          for slot in ('main', 'subagent', 'fallback', 'vision')),
+        *(getattr(role, 'model', None) for role in roles.values()),
+        *extra,
+    )
+    return list(dict.fromkeys(v for v in values if v and ':' in v))
+
+
 def prime_context_lengths(
     lineup,
     providers: dict,
     *,
-    timeout: float = 1.5,
+    extra: tuple[str | None, ...] = (),
     transport=None,
 ) -> dict[str, int]:
-    """Measure the window of every configured slot once, per worker process.
+    """Read what every configured model supports, once per worker process.
+
+    Window, completion cap and thinking modes all come from the provider's own
+    `/models`, one read per provider. The lineup's slots and the per-role
+    models are covered; `extra` adds a model picked for this run only.
 
     Called at worker boot — a worker is one run, so the cache is per-run truth
     and a llama-server restarted with a different `--ctx-size` is picked up on
     the next run instead of being remembered across it. Best-effort by
-    contract: a slot whose endpoint is down or silent simply stays unmeasured
-    and `model_limit_for` falls through to the override / known table.
+    contract: a model whose endpoint is down or silent stays unmeasured and
+    `model_limit_for` falls through to the override / known table. Providers
+    are read side by side and given `PROBE_DEADLINE_S` in total, so a dead
+    cloud endpoint costs a run at most that long.
 
     Returns `{provider:model: window}` for what was measured (loggable).
     """
-    names: list[str] = []
-    for value in (
-        getattr(lineup, 'main', None), getattr(lineup, 'subagent', None),
-        getattr(lineup, 'fallback', None), getattr(lineup, 'vision', None),
-    ):
-        if value and ':' in value and value not in names:
-            names.append(value)
-    measured: dict[str, int] = {}
-    for name in names:
-        provider, _, model = name.partition(':')
-        definition = (providers or {}).get(provider)
-        base_url = getattr(definition, 'base_url', None) if definition else None
-        if not base_url or not _is_loopback(base_url):
-            continue
-        window, completion = probe_model_limits(
-            base_url, model, timeout=timeout, transport=transport,
+    import threading
+
+    from .capabilities import ThinkingSupport, record_thinking
+    from .config import provider_models_endpoint
+
+    by_provider: dict[str, list[str]] = {}
+    for name in _configured_names(lineup, extra):
+        by_provider.setdefault(name.partition(':')[0], []).append(name)
+    send = transport or _http_get
+    read: dict[str, list[tuple[str, dict, int | None]]] = {}
+
+    def probe(root: str, headers: dict, names: list[str], key: str) -> None:
+        local = _is_loopback(root)
+        entries = _read_models(send, root, headers)
+        found = []
+        for name in names:
+            entry = _entry_for(entries, name.partition(':')[2], guess=local)
+            window = _limit_from_models_entry(entry)
+            if window is None and local:
+                window = _props_context_length(send, root)
+            found.append((name, entry, window))
+        read[key] = found
+
+    threads = []
+    for provider, names in by_provider.items():
+        endpoint = provider_models_endpoint(
+            provider, (providers or {}).get(provider),
+            getattr(lineup, 'fallback_base_url', None),
         )
-        if window:
-            _PROBED_LIMITS[name] = window
-            measured[name] = window
-        if completion:
-            _PROBED_COMPLETIONS[name] = completion
+        if endpoint is None:
+            continue
+        thread = threading.Thread(
+            target=probe, args=(*endpoint, names, provider), daemon=True)
+        thread.start()
+        threads.append(thread)
+    deadline = time.monotonic() + PROBE_DEADLINE_S
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+    measured: dict[str, int] = {}
+    for found in list(read.values()):
+        for name, entry, window in found:
+            if window:
+                _PROBED_LIMITS[name] = measured[name] = window
+            completion = _completion_from_models_entry(entry)
+            if completion:
+                _PROBED_COMPLETIONS[name] = completion
+            thinking = ThinkingSupport.from_models_entry(entry)
+            if thinking:
+                record_thinking(name, thinking)
     return measured
 
 
 def reset_probe_cache() -> None:
     """Forget measured windows (tests; also the seam for a manual re-probe)."""
+    from .capabilities import reset_thinking
+
     _PROBED_LIMITS.clear()
     _PROBED_COMPLETIONS.clear()
+    reset_thinking()
 
 
 @dataclass(frozen=True)
@@ -583,6 +648,16 @@ class ContextManager:
         #: Real tokens per estimated token, from the last response's own count
         #: (`calibrate`). 1.0 until a provider has reported one.
         self.token_scale = 1.0
+        self._scale_is_assumed = False
+
+    def assume_scale(self) -> None:
+        """Plan with the usual correction until a provider has counted.
+
+        The first request of a run has no count to go by, and it is the one a
+        switch to a smaller model has to get right.
+        """
+        self.token_scale = UNMEASURED_TOKEN_SCALE
+        self._scale_is_assumed = True
 
     def calibrate(self, estimated: int, reported: int | None) -> None:
         """Correct the budget with the prompt size the provider counted.
@@ -597,6 +672,7 @@ class ContextManager:
         if estimated < MIN_CALIBRATION_TOKENS or not reported:
             return
         self.token_scale = min(MAX_TOKEN_SCALE, max(1.0, reported / estimated))
+        self._scale_is_assumed = False
 
     def room_after(self, history_tokens: int) -> int:
         """Real tokens the window has left once this request is in it."""
@@ -666,6 +742,11 @@ class ContextManager:
         Returns the resulting history budget.
         """
         self.reserved = max(0, overhead_tokens)
+        # A guess may leave spare room, not refuse a run: on a window that is
+        # mostly fixed cost it would take the history's whole share.
+        if self._scale_is_assumed and self.available < (
+                self.model_limit - self.reserved) // 2:
+            self.token_scale = 1.0
         return self.available
 
     @property

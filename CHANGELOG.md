@@ -10,6 +10,29 @@
   `max_tokens` never exceeds the completion cap the endpoint advertises, the
   token estimate is corrected from the prompt size the provider reports, and
   magnitude's overflow wording is parsed for both of its numbers.
+- **`off` now turns thinking off**: the setting was dropped before the request,
+  and a model that thinks by default (the local gemma) went on thinking. One
+  module, `capabilities.py`, decides what every agent sends and how much answer
+  room a thinking model gets; fix-loop retries follow the configured level too.
+- **A local request that times out is no longer sent three times**: the OpenAI
+  client's own resends are off for loopback endpoints, and the wait grows with
+  the prompt (300 s to 900 s), since a 200k-token prompt can take six minutes to
+  read.
+
+### Changed
+
+- **Models are described by the platform that serves them**: context window,
+  output cap and thinking modes are read from each configured provider's
+  `/models` at run start, cloud providers included, for the lineup, the per-role
+  models and a model picked for one run. Settings in `config.toml` still win;
+  the built-in tables only fill gaps. DeepSeek V4/flash is now 1M in that table.
+- **Each model gets its own full window**: a run is budgeted for the model that
+  answers first, not the smallest one in the failover chain. A fallback with a
+  smaller window trims the request itself (`failover_fit.py`). Set
+  `models.context_limits` to use less of a large window.
+- **Switching to a smaller model** plans with the measured token correction from
+  the first request, summarises from both ends of the old conversation (48,000
+  characters, was the first 8,000), and carries on if the summary fails.
 
 - **A stuck subagent no longer holds up its group (R111)**: a subagent answer
   that takes over 300 s, or thinks until its allowance is gone, is stopped, and

@@ -784,6 +784,45 @@ def verify_provider_keys(
             for name, d in sorted(names.items())}
 
 
+def provider_api_root(
+    name: str, d: ProviderDef | None, fallback_base_url: str | None,
+) -> str:
+    """The OpenAI-compatible root `/models` hangs off, or '' for none.
+
+    The stored base_url wins, then the coding-plan endpoint for a provider that
+    prefers it, then the catalog's canonical root.
+    """
+    catalog = PROVIDER_CATALOG.get(name)
+    base = d.base_url if d is not None else None
+    if not base and catalog is not None:
+        if catalog.smoke_prefers_fallback_base_url:
+            base = fallback_base_url
+        base = base or catalog.base_url or catalog.smoke_url
+    return (base or '').rstrip('/')
+
+
+def provider_models_endpoint(
+    name: str, d: ProviderDef | None, fallback_base_url: str | None,
+) -> tuple[str, dict[str, str]] | None:
+    """`(root, headers)` for asking a provider about its models, or None.
+
+    None when there is no endpoint to ask, when a key is needed and missing, or
+    when the key would travel over plain http to another machine.
+    """
+    from urllib.parse import urlsplit
+
+    root = provider_api_root(name, d, fallback_base_url)
+    parts = urlsplit(root)
+    local = parts.hostname in ('localhost', '127.0.0.1', '::1')
+    if not (parts.scheme == 'https' or (parts.scheme == 'http' and local)):
+        return None
+    key = provider_effective_key(name, d if d is not None else ProviderDef())
+    catalog = PROVIDER_CATALOG.get(name)
+    if not key and not local and (catalog is None or catalog.needs_key):
+        return None
+    return root, {'Authorization': f'Bearer {key}'} if key else {}
+
+
 def list_provider_models(
     config: Config, timeout_s: float = 10.0, transport=None,
 ) -> dict[str, dict]:
@@ -822,8 +861,11 @@ def list_provider_models(
             conn.request('GET', parts.path or '/', headers=headers)
             resp = conn.getresponse()
             # Model catalogs are the largest bodies this endpoint sees
-            # (openrouter ~hundreds of entries); 64k bounds the read.
-            return resp.status, resp.read(65_536).decode('utf-8', 'replace')
+            # (openrouter: hundreds of entries, several KB each).
+            from .context import MODELS_BODY_LIMIT
+
+            return resp.status, resp.read(MODELS_BODY_LIMIT).decode(
+                'utf-8', 'replace')
         except OSError as exc:
             return 0, str(exc)
         finally:
@@ -832,13 +874,8 @@ def list_provider_models(
     send = transport or _get
 
     def _root(name: str, d: ProviderDef) -> str:
-        catalog = PROVIDER_CATALOG.get(name)
-        base = d.base_url
-        if not base and catalog is not None:
-            if catalog.smoke_prefers_fallback_base_url:
-                base = config.models.fallback_base_url
-            base = base or catalog.base_url or catalog.smoke_url
-        return (base or '').rstrip('/') + '/models'
+        return provider_api_root(
+            name, d, config.models.fallback_base_url) + '/models'
 
     def _result(name: str, key: str | None, d: ProviderDef) -> dict:
         catalog = PROVIDER_CATALOG.get(name)
@@ -1113,6 +1150,8 @@ def provider_effective_key(name: str, d: ProviderDef) -> str | None:
     return os.environ.get(d.env_var or provider_env_var(name)) or d.api_key
 
 
+#: Fallback for an endpoint whose `/models` says nothing about thinking (what it
+#: does report wins: `capabilities.thinking_support_for`).
 #: Reasoning-effort levels each known local (custom) model accepts, keyed by a
 #: lowercased substring of the model name (longest match wins). The unified
 #: `thinking` setting is clamped to the closest accepted level instead of being
