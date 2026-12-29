@@ -133,6 +133,7 @@ async def arm(name: str, prompt: str, repo: Path, db, limit: float) -> dict:
         'children': db.delegation_outcomes(session_id=session),
         'quotes': [e for e in events if e['type'] == 'FANOUT_PLANNED'],
         'refusals': [e for e in events if e['type'].endswith('_REFUSED')],
+        'retries': [e for e in events if e['type'] == 'DELEGATION_RETRY'],
         'grade': [e for e in events if e['type'] == 'CONSOLIDATION_GRADED'],
         'child_s': spans(events, 'DELEGATION_STARTED', 'DELEGATION_COMPLETED',
                          'delegation_id'),
