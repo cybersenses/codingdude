@@ -59,10 +59,10 @@ config changes need no restart.
 | Symptom | Cause / fix |
 |---|---|
 | 401 on API calls | Wrong/absent token. Browsers: reload the UI; scripts: `Authorization: Bearer <token>` from `~/.codingdude/server-token`. |
-| Provider key rejected at run start | **Verify keys** in the Config panel catches bad keys before a run. Coding-plan Z.AI keys need `fallback_base_url` (see [Configuration › example 2](configuration.md#2-zai-glm-coding-plan)). |
+| Provider key rejected at run start | **Check again** on the connection in Settings catches a bad key before a run. Coding-plan Z.AI keys need `fallback_base_url` (see [Configuration › example 2](configuration.md#2-zai-glm-coding-plan)). |
 | Run "still working" forever | Worker watchdog fixed this class; if seen, check `~/.codingdude/logs/server.log` and `worker-*.log`. |
 | New code/fix not in the UI | The server serves the built frontend from `frontend/dist`; rebuild after frontend changes. Compare the `ui`/`srv` versions+timestamps in the StatusFooter; hard-refresh the browser (cached bundles are a classic). |
-| Model errors at run start | Check the Config panel warnings and the provider's endpoint/plan. |
+| Model errors at run start | Check the line at the top of Settings and the provider's endpoint/plan. |
 | Drive-relative path rejected | Use `G:\path`, not `G:path`. |
 | Config edits not taking effect | They apply from the **next run**, not the live one. CodingDude's own code changes need `codingdude restart`. |
 | Agent edits the wrong project | The session is bound to a workdir — check the StatusFooter; a ⚠ there means the session is not in the selected project. |

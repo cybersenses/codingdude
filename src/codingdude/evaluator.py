@@ -65,9 +65,13 @@ def resolve_evaluator_from_config(config, model_resolver=None):
     explicit profile model, returns `(None, None)` and the caller falls
     back to the `resolve_evaluator_model` chain (subagent → main), which
     stays byte-compatible with pre-#298 behavior.
+
+    A profile that sets only `thinking` runs on the helpers' model at that
+    level. It used to be ignored, so the evaluator thought at whatever level
+    the session was set to.
     """
     entry = config.models.functions.get('evaluator')
-    if entry is None or not entry.model:
+    if entry is None or not (entry.model or entry.thinking):
         return None, None
 
     def _default_resolver(name: str):
@@ -76,7 +80,13 @@ def resolve_evaluator_from_config(config, model_resolver=None):
         return _model_from_name(
             name, config.models.fallback_base_url, config.providers)
 
-    model = (model_resolver or _default_resolver)(entry.model)
+    try:
+        model = (model_resolver or _default_resolver)(
+            entry.model or config.models.subagent)
+    except Exception:  # noqa: BLE001 — helpers without credentials
+        if entry.model:
+            raise
+        return None, None
     from .capabilities import thinking_setting
 
     return model, thinking_setting(model, entry.thinking)

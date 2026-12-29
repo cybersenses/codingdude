@@ -103,6 +103,14 @@ export function Sidebar({ workdir, setWorkdir, sessions, activeSession, onSelect
       >
         + New session
       </button>
+      {onShowPanel && (
+        <button
+          className="rounded border border-neutral-700 px-2 py-1 text-sm text-ink hover:border-brand-400"
+          onClick={() => onShowPanel('config')}
+        >
+          Settings
+        </button>
+      )}
       {panels && (
         <div className="flex min-h-0 flex-col gap-1">
           <button

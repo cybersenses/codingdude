@@ -298,9 +298,17 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             ctx.workdir, SemanticIndex(ctx.embedder, ctx.db),
         ))
 
+    # The plan review thinks at the evaluator's own level when it has one.
+    from codingdude.config import parse_thinking
+
+    reviewer = ctx.config.models.functions.get('evaluator')
     toolsets.append(build_planning_toolset(
         ctx.db, ctx.session_id, ctx.approvals, ctx.emitter,
-        review_model=ctx.review_model, thinking=thinking_setting,
+        review_model=ctx.review_model,
+        thinking=(
+            parse_thinking(reviewer.thinking)
+            if reviewer is not None and reviewer.thinking
+            else thinking_setting),
         models=ctx.config.models,
     ))
 

@@ -70,11 +70,11 @@ describe('resolveModelSend', () => {
 })
 
 describe('modelOptions', () => {
-  it('lists the configured slots with honest slot — model labels', () => {
+  it('lists the configured slots with the names Settings uses', () => {
     expect(modelOptions(lineup)).toEqual([
-      { value: 'main', label: 'main — zai:glm-5.3-flash' },
-      { value: 'subagent', label: 'subagent — zai:glm-5.3-flash' },
-      { value: 'fallback', label: 'fallback — zai:glm-5.3-air' },
+      { value: 'main', label: 'Your model: GLM 5.3 Flash' },
+      { value: 'subagent', label: 'Helpers: GLM 5.3 Flash' },
+      { value: 'fallback', label: 'Backup: GLM 5.3 Air' },
     ])
   })
 

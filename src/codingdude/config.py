@@ -254,29 +254,37 @@ class CatalogProvider:
     # _lineup_warnings also flags.
     smoke_prefers_fallback_base_url: bool = False
     note: str = ''
+    #: The provider's own page for making a key, opened from Settings.
+    key_url: str | None = None
 
 
 PROVIDER_CATALOG: dict[str, CatalogProvider] = {
     'zai': CatalogProvider(
         label='Z.AI (GLM)', env_var='ZAI_API_KEY',
+        key_url='https://z.ai/manage-apikey/apikey-list',
         smoke_url='https://api.z.ai/api/paas/v4',
         smoke_prefers_fallback_base_url=True,
         note='GLM Coding Plan keys need the coding-plan endpoint — see the lineup warning.',
     ),
     'deepseek': CatalogProvider(
         label='DeepSeek', env_var='DEEPSEEK_API_KEY',
+        key_url='https://platform.deepseek.com/api_keys',
         smoke_url='https://api.deepseek.com/v1'),
     'openai': CatalogProvider(
         label='OpenAI', env_var='OPENAI_API_KEY',
+        key_url='https://platform.openai.com/api-keys',
         smoke_url='https://api.openai.com/v1'),
     'anthropic': CatalogProvider(
         label='Anthropic (Claude)', env_var='ANTHROPIC_API_KEY',
+        key_url='https://platform.claude.com/settings/keys',
         note='Native provider; the key smoke test does not apply (no OpenAI-compatible endpoint).'),
     'google': CatalogProvider(
         label='Google (Gemini)', env_var='GOOGLE_API_KEY',
+        key_url='https://aistudio.google.com/apikey',
         note='GEMINI_API_KEY is accepted too; native provider (no key smoke test).'),
     'github': CatalogProvider(
         label='GitHub Models', env_var='GITHUB_API_KEY',
+        key_url='https://github.com/settings/tokens',
         base_url='https://models.github.ai/inference',
         smoke_url='https://api.github.com/user',
         smoke_profile=True,
@@ -287,30 +295,37 @@ PROVIDER_CATALOG: dict[str, CatalogProvider] = {
         note='Local server; no key needed. Adjust the base URL if your server is elsewhere.'),
     'openrouter': CatalogProvider(
         label='OpenRouter', env_var='OPENROUTER_API_KEY',
+        key_url='https://openrouter.ai/settings/keys',
         base_url='https://openrouter.ai/api/v1',
         smoke_url='https://openrouter.ai/api/v1'),
     'together': CatalogProvider(
         label='Together AI', env_var='TOGETHER_API_KEY',
+        key_url='https://api.together.ai/settings/api-keys',
         base_url='https://api.together.xyz/v1',
         smoke_url='https://api.together.xyz/v1'),
     'fireworks': CatalogProvider(
         label='Fireworks AI', env_var='FIREWORKS_API_KEY',
+        key_url='https://app.fireworks.ai/settings/users/api-keys',
         base_url='https://api.fireworks.ai/inference/v1',
         smoke_url='https://api.fireworks.ai/inference/v1'),
     'cerebras': CatalogProvider(
         label='Cerebras', env_var='CEREBRAS_API_KEY',
+        key_url='https://cloud.cerebras.ai/',
         base_url='https://api.cerebras.ai/v1',
         smoke_url='https://api.cerebras.ai/v1'),
     'moonshotai': CatalogProvider(
         label='Moonshot AI (Kimi)', env_var='MOONSHOTAI_API_KEY',
+        key_url='https://platform.moonshot.ai/console/api-keys',
         base_url='https://api.moonshot.ai/v1',
         smoke_url='https://api.moonshot.ai/v1'),
     'nebius': CatalogProvider(
         label='Nebius AI Studio', env_var='NEBIUS_API_KEY',
+        key_url='https://tokenfactory.nebius.com/settings/api-keys',
         base_url='https://api.studio.nebius.com/v1',
         smoke_url='https://api.studio.nebius.com/v1'),
     'sambanova': CatalogProvider(
         label='SambaNova', env_var='SAMBANOVA_API_KEY',
+        key_url='https://cloud.sambanova.ai/apis',
         base_url='https://api.sambanova.ai/v1',
         smoke_url='https://api.sambanova.ai/v1'),
 }
@@ -326,6 +341,7 @@ def provider_catalog_payload() -> list[dict]:
             'base_url': e.base_url,
             'needs_key': e.needs_key,
             'note': e.note,
+            'key_url': e.key_url,
         }
         for name, e in sorted(PROVIDER_CATALOG.items())
     ]
@@ -512,7 +528,7 @@ def models_payload(config: Config) -> dict:
             # #463: without it a GET -> PUT round-trip wipes the per-model map.
             'context_limits': config.models.context_limits,
             'request_limit': config.models.request_limit,
-            # R94-B #346: without these the Config panel cannot show a cap, and
+            # R94-B #346: without these Settings cannot show a cap, and
             # a GET -> PUT round-trip would silently clear one.
             'max_cost_usd': config.models.max_cost_usd,
             'max_total_tokens': config.models.max_total_tokens,
@@ -527,7 +543,7 @@ def models_payload(config: Config) -> dict:
             'pricing': config.models.pricing,
         },
         # DE-7a (#298): per-function operator config + the registry specs
-        # (locked tool policy + recommended setup) the ModelsConfig panel
+        # (locked tool policy + recommended setup) the Settings panel
         # and the manual render.
         'functions': {
             name: {'model': entry.model, 'thinking': entry.thinking}
@@ -546,6 +562,7 @@ def models_payload(config: Config) -> dict:
         'provider_prefixes': sorted(set(KNOWN_PROVIDERS) | set(config.providers)),
         # R84a: curated pick-from-a-list entries for the add-provider flow.
         'provider_catalog': provider_catalog_payload(),
+        'coding_plan_url': CODING_PLAN_BASE_URL,
         'thinking_levels': THINKING_LEVELS,
         'warnings': _lineup_warnings(config.models),
     }
@@ -687,14 +704,27 @@ def _clear_provider_key(providers: dict, name: str) -> None:
 # single table verify_provider_keys consults.
 
 
+def is_local_url(url: str | None) -> bool:
+    """Is this endpoint on this computer? Those servers rarely want a key."""
+    from urllib.parse import urlsplit
+
+    return urlsplit(url or '').hostname in ('localhost', '127.0.0.1', '::1')
+
+
 def verify_provider_keys(
     config: Config, timeout_s: float = 8.0, transport=None,
+    only: str | None = None,
 ) -> dict[str, dict]:
     """Auth smoke: one minimal request per configured provider.
 
     Catches a clobbered/placeholder key in the Settings tab instead of at the
     next run. `transport` is injectable for tests (default: http.client).
     Returns {provider: {'configured', 'ok', 'status', 'detail'}} — no secrets.
+    `only` checks that one provider and leaves the rest alone.
+
+    A server on this computer that has no key is asked for its model list
+    instead: there is no key to prove, and a chat request would make it load a
+    model.
 
     #212: providers are user-defined. Each entry is tested against its
     base_url, or the catalog's canonical smoke endpoint (R84a) when none is
@@ -742,10 +772,15 @@ def verify_provider_keys(
         }, {'model': 'smoke', 'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1, 'stream': False})
 
     def _result(name: str, key: str | None) -> dict:
+        d = config.providers.get(name, ProviderDef())
+        if not key and is_local_url(d.base_url):
+            status, detail = send((d.base_url or '').rstrip('/') + '/models', {}, None)
+            return {'configured': True, 'ok': status == 200,
+                    'status': status or None,
+                    'detail': None if status == 200 else detail[:200]}
         if not key:
             return {'configured': False, 'ok': False, 'status': None,
                     'detail': 'no key'}
-        d = config.providers.get(name, ProviderDef())
         catalog = PROVIDER_CATALOG.get(name)
         if catalog is not None and catalog.smoke_profile:
             # Profile-kind providers (GitHub Models): a personal-access token
@@ -781,7 +816,7 @@ def verify_provider_keys(
         if legacy not in names and env.get(env_name):
             names[legacy] = ProviderDef()
     return {name: _result(name, provider_effective_key(name, d))
-            for name, d in sorted(names.items())}
+            for name, d in sorted(names.items()) if only in (None, name)}
 
 
 def provider_api_root(
@@ -835,11 +870,17 @@ def list_provider_models(
     fallback for providers that prefer it, then the catalog's canonical
     root. `transport` is injectable for tests (default: http.client, same
     (url, headers, body) signature as the smoke probe). Returns
-    {provider: {'configured', 'ok', 'status', 'detail', 'models'}} — ids
-    sorted, no secrets, read-only (no config writes).
+    {provider: {'configured', 'ok', 'status', 'detail', 'models', 'details'}}
+    — ids sorted, no secrets, read-only (no config writes). `details` maps each
+    id to what is known about it (`model_catalog.describe_model`). Providers are
+    asked side by side, so one that is down costs its own timeout, not a queue.
     """
     import json as _json
+    from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlsplit
+
+    from .context import _limit_from_models_entry, _props_context_length
+    from .model_catalog import describe_model
 
     def _get(url: str, headers: dict, _body: None) -> tuple[int, str]:
         import http.client
@@ -879,11 +920,12 @@ def list_provider_models(
 
     def _result(name: str, key: str | None, d: ProviderDef) -> dict:
         catalog = PROVIDER_CATALOG.get(name)
-        needs_key = catalog.needs_key if catalog is not None else True
+        root = _root(name, d)
+        local = is_local_url(root)
+        needs_key = not local and (catalog.needs_key if catalog is not None else True)
         if needs_key and not key:
             return {'configured': False, 'ok': None, 'status': None,
                     'detail': 'no key', 'models': []}
-        root = _root(name, d)
         if not root[:-len('/models')]:
             return {'configured': True, 'ok': None, 'status': None,
                     'detail': 'no OpenAI-compatible endpoint — not listed',
@@ -905,10 +947,25 @@ def list_provider_models(
             return {'configured': True, 'ok': False, 'status': status,
                     'detail': 'unexpected /models response shape', 'models': []}
         data = payload.get('data') or []
-        ids = sorted(str(m['id']) for m in data
-                     if isinstance(m, dict) and m.get('id'))
-        return {'configured': True, 'ok': True, 'status': status,
-                'detail': None, 'models': ids}
+        entries = {str(m['id']): m for m in data
+                   if isinstance(m, dict) and m.get('id')}
+        # llama.cpp may state its window beside the list rather than in it.
+        window = (
+            _props_context_length(send, root[:-len('/models')])
+            if local and any(
+                _limit_from_models_entry(m) is None for m in entries.values())
+            else None
+        )
+        return {
+            'configured': True, 'ok': True, 'status': status, 'detail': None,
+            'models': sorted(entries),
+            'details': {
+                mid: describe_model(
+                    name, m, native=not d.base_url,
+                    limits=config.models.context_limits, fallback_window=window)
+                for mid, m in entries.items()
+            },
+        }
 
     # Configured providers, plus legacy ones whose env key alone is set —
     # the same population verify_provider_keys probes.
@@ -917,8 +974,15 @@ def list_provider_models(
     for legacy, env_name in _LEGACY_ENV_VARS.items():
         if legacy not in names and env.get(env_name):
             names[legacy] = ProviderDef()
-    return {name: _result(name, provider_effective_key(name, d), d)
-            for name, d in sorted(names.items())}
+    if not names:
+        return {}
+    with ThreadPoolExecutor(min(8, len(names))) as pool:
+        results = pool.map(
+            lambda item: _result(
+                item[0], provider_effective_key(*item), item[1]),
+            sorted(names.items()))
+        return {name: {'details': {}, **result}
+                for name, result in zip(sorted(names), results, strict=True)}
 
 
 CODING_PLAN_BASE_URL = 'https://api.z.ai/api/coding/paas/v4'
@@ -934,8 +998,9 @@ def _lineup_warnings(lineup: ModelLineup) -> list[str]:
     out: list[str] = []
     if lineup.fallback.startswith('zai:') and not lineup.fallback_base_url:
         out.append(
-            f'fallback is {lineup.fallback} but fallback_base_url is unset — '
-            f'GLM Coding Plan keys require {CODING_PLAN_BASE_URL}'
+            f'Your backup model is {lineup.fallback}. If your Z.AI key comes '
+            'from the GLM Coding Plan, choose that plan under Connections, or '
+            'Z.AI will reject it.'
         )
     return out
 

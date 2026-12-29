@@ -2307,12 +2307,24 @@ def create_app(
         return {'saved': saved, 'effective': models_payload(load_config(home))}
 
     @app.get('/config/verify')
-    def get_config_verify(_: None = Depends(authorize)) -> dict:
-        """Auth smoke for every configured provider (catches a clobbered
-        key here instead of at the next run). Never returns key values."""
+    def get_config_verify(
+        provider: str | None = None, _: None = Depends(authorize),
+    ) -> dict:
+        """Auth smoke for every configured provider, or the one named (catches
+        a clobbered key here instead of at the next run). Never returns key
+        values."""
         from .config import load_config, verify_provider_keys
 
-        return {'providers': verify_provider_keys(load_config(home))}
+        return {'providers': verify_provider_keys(
+            load_config(home), only=provider)}
+
+    @app.get('/config/local-servers')
+    def get_config_local_servers(_: None = Depends(authorize)) -> dict:
+        """Model servers running on this computer that are not connected yet."""
+        from .config import load_config
+        from .model_catalog import find_local_servers
+
+        return {'servers': find_local_servers(load_config(home))}
 
     @app.get('/config/provider-models')
     def get_config_provider_models(_: None = Depends(authorize)) -> dict:
