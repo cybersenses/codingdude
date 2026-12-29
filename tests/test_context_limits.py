@@ -158,7 +158,9 @@ def test_probe_survives_a_transport_that_raises():
     assert probe_context_length('http://127.0.0.1:1/v1', 'm', transport=boom) is None
 
 
-def test_prime_measures_each_configured_slot_once():
+def test_prime_measures_each_configured_slot_once(monkeypatch):
+    # An earlier test may have left a configured key in the environment.
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     lineup = ModelLineup(
         main='local:inkling-2-mini-sq-10',
         subagent='deepseek:deepseek-flash',
@@ -185,7 +187,7 @@ def test_prime_measures_each_configured_slot_once():
 # --- the completion cap (R111) ---------------------------------------------
 
 
-def test_the_boot_probe_also_measures_the_completion_cap():
+def test_the_boot_probe_also_measures_the_completion_cap(monkeypatch):
     """R111: the answer floor a thinking model needs is its own advertised
     completion allowance. Measured: `max_completion_tokens` 32,768 on the
     endpoint of the model that spent 25,100 tokens thinking and answered
@@ -194,6 +196,8 @@ def test_the_boot_probe_also_measures_the_completion_cap():
     Both facts come from ONE read of `/models`: the boot probe runs per slot,
     so a second request for a fact the first answer already carried is waste.
     """
+    # An earlier test may have left a configured key in the environment.
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     lineup = ModelLineup(
         main='magnitude:hf:unsloth/gemma-4-12B-it-qat-GGUF',
         subagent='deepseek:deepseek-flash',
