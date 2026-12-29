@@ -193,6 +193,14 @@ async def test_a_real_run_ties_the_outcome_to_its_run_and_attempt(db, workdir):
     assert (row['run_id'], row['attempt_id']) == ('run-7', attempt)
 
 
+async def test_a_single_delegation_that_dies_is_recorded_before_it_raises(repo, db):
+    fleet = _fleet(repo, db)
+    with pytest.raises(RuntimeError):
+        await fleet.tools['delegate'].function(fleet.ctx, 'DO EXPLODE')
+    (row,) = db.delegation_outcomes()
+    assert row['status'] == 'aborted'
+
+
 def _outcome(db, session, n, function, survived, **kw):
     db.record_delegation_outcome(
         session, delegation_id=f'dlg-{n}', function=function, model='gemma',

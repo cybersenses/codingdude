@@ -1478,13 +1478,33 @@ def build_delegation_toolset(
         acceptance is the command that proves the work.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal(task, function)
-        # R93-A: a single delegation runs on the parent's own accumulator.
-        text, _ = await _run_child(
-            ctx.usage, ctx.usage_limits, _new_delegation_id(), task,
-            write=write, function=function, files_in_scope=files_in_scope,
-            acceptance=acceptance, partition=partition, forbidden=forbidden,
-            evidence_required=evidence_required)
+        delegation_id, before = _new_delegation_id(), _usage_totals(ctx.usage)
+        try:
+            # R93-A: a single delegation runs on the parent's own accumulator.
+            text, _ = await _run_child(
+                ctx.usage, ctx.usage_limits, delegation_id, task,
+                write=write, function=function, files_in_scope=files_in_scope,
+                acceptance=acceptance, partition=partition, forbidden=forbidden,
+                evidence_required=evidence_required)
+        except ModelRetry:
+            raise  # refused before it ran: the agent is asked to correct itself
+        except Exception as exc:
+            _record_outcome(
+                _dead_child(delegation_id, function, exc,
+                            _usage_delta(before, ctx.usage)), write)
+            raise
         return text
+
+    def _dead_child(delegation_id: str, function: str | None, exc: Exception,
+                    spent) -> DelegationResult:
+        from .delegation_result import assemble_result
+
+        return assemble_result(
+            delegation_id=delegation_id, function=function,
+            model=_model_label(_staff(function)[0]), status='aborted',
+            reason=f'{type(exc).__name__}: {exc}',
+            spend={'requests': spent.requests, 'input_tokens': spent.input_tokens,
+                   'output_tokens': spent.output_tokens, 'cost_usd': spent.cost})
 
     async def _run_child(
         usage, usage_limits, delegation_id: str, task: str, *,
@@ -1867,7 +1887,6 @@ def build_delegation_toolset(
         from .acceptance import resolve_gate_command
         from .consolidation import Return, consolidate
         from .delegation import fanout_share
-        from .delegation_result import assemble_result
         from .operator_files import OperatorHalt, stop_requested
 
         # Everything that can refuse for free does so before anyone spends.
@@ -1944,14 +1963,7 @@ def build_delegation_toolset(
                         or not isinstance(outcome, Exception)):
                     raise outcome
                 # One child's dead endpoint is not the others' failure.
-                outcome = assemble_result(
-                    delegation_id=ids[i], function=function, model=model_label,
-                    status='aborted',
-                    reason=f'{type(outcome).__name__}: {outcome}',
-                    spend={'requests': usages[i].requests,
-                           'input_tokens': usages[i].input_tokens,
-                           'output_tokens': usages[i].output_tokens,
-                           'cost_usd': usages[i].cost})
+                outcome = _dead_child(ids[i], function, outcome, usages[i])
                 _record_outcome(outcome, write=True)
             returns.append(Return(tasks[i], outcome))
 
