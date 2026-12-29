@@ -1540,7 +1540,7 @@ def build_delegation_toolset(
             result_block_instruction,
         )
         from .prompts import load_prompt
-        from .sandbox import _make_venv, exec_in_sandbox_dir
+        from .sandbox import exec_in_sandbox_dir, prepare_child_env
         from .worktrees import delegation_worktree
 
         staff = _staff(function)
@@ -1585,7 +1585,7 @@ def build_delegation_toolset(
             if write and isolated:
                 # best-effort: exec falls back to PATH. Off the loop, so the
                 # children of a fan-out do not queue behind each other's venv.
-                await asyncio.to_thread(_make_venv, agent_workdir)
+                await asyncio.to_thread(prepare_child_env, agent_workdir)
             brief = build_brief(task, agent_workdir, cfg.max_requests)
             # R111 DE-2 (#479): the coding path gets its own brief and its own
             # instructions; the research path is untouched. One branch, so the two

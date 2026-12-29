@@ -29,6 +29,13 @@
   and a model that thinks by default (the local gemma) went on thinking. One
   module, `capabilities.py`, decides what every agent sends and how much answer
   room a thinking model gets; fix-loop retries follow the configured level too.
+- **A long turn is trimmed before it is refused**: trimming waited for 80% of
+  the history budget, while a model with a 32k answer was refused as soon as
+  that room was gone, 73% into a 131k window. Trimming now starts at whichever
+  comes first.
+- **A coding subagent starts with the project's locked packages installed**, so
+  a gate such as `uv run --no-sync pytest` works in its worktree. And its folder
+  goes when it ends: git left 13,550 files behind on a path past 260 characters.
 - **A local request that times out is no longer sent three times**: the OpenAI
   client's own resends are off for loopback endpoints, and the wait grows with
   the prompt (300 s to 900 s), since a 200k-token prompt can take six minutes to

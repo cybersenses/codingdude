@@ -21,6 +21,8 @@ Layout: `<repo>/.codingdude-worktrees/<name>/` with branch
 `codingdude/<name>`. The main checkout is never touched until you merge.
 """
 
+import os
+import shutil
 import subprocess
 import time
 from collections.abc import Iterator
@@ -87,6 +89,12 @@ def remove_worktree(workdir: Path, name: str) -> None:
     if path.exists():
         _git(workdir, 'worktree', 'remove', '--force', str(path), check=False)
         _git(workdir, 'worktree', 'prune', check=False)
+    if path.exists():
+        # Git for Windows stops at a path past 260 characters, common in an
+        # installed environment, when it has already forgotten the worktree.
+        target = str(path.resolve())
+        shutil.rmtree('\\\\?\\' + target if os.name == 'nt' else target,
+                      ignore_errors=True)
     _git(workdir, 'branch', '-D', f'{BRANCH_PREFIX}{name}', check=False)
 
 

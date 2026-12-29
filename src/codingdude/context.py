@@ -832,8 +832,12 @@ class ContextManager:
             # R112 follow-up: a history can be well inside the token budget and
             # still break the provider — a chat template's per-message loop is
             # O(n^2), and gemma's dies past ~500 messages whatever they weigh.
+            # Whichever comes first: a large answer room can reach past the
+            # threshold, and the request guard refused a run at 73% of a 131k
+            # window that trimming would only have touched at 80%.
             needs_compaction=(
-                total >= budget * self.compact_at
+                total >= min(budget * self.compact_at,
+                             max(self.history_target, budget // 2))
                 or len(messages) > self.max_messages
             ),
             reserved_tokens=self.reserved,

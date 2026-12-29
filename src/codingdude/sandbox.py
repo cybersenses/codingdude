@@ -21,6 +21,7 @@ Promotion into the real workdir is gated through the normal approval flow —
 never a bypass (see docs/specs/R5-tracer-sandbox.md).
 """
 
+import logging
 import os
 import shutil
 import socket
@@ -37,6 +38,8 @@ from .worktrees import (
     create_worktree,
     remove_worktree,
 )
+
+logger = logging.getLogger(__name__)
 
 EXEC_TIMEOUT = 300
 
@@ -157,6 +160,29 @@ def _make_venv(sandbox: Path) -> tuple[bool, str]:
         return True, 'python -m venv'
     detail = proc.stderr.strip() or proc.stdout.strip() or detail
     return False, detail
+
+
+def prepare_child_env(sandbox: Path) -> None:
+    """A coding subagent's environment: `.venv` plus what the project locks.
+
+    The project's gate may be `uv run --no-sync ...`, which installs nothing,
+    so in an empty environment each child spent its requests on installing the
+    test tools by hand. Best effort: without it a child still runs commands.
+    """
+    _make_venv(sandbox)
+    uv = shutil.which('uv')
+    if uv is None or not (sandbox / 'uv.lock').exists():
+        return
+    try:
+        proc = subprocess.run([uv, 'sync', '--frozen'], cwd=sandbox,
+                              capture_output=True, text=True,
+                              env=scrubbed_env(), timeout=EXEC_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning('subagent environment not installed: %s', exc)
+        return
+    if proc.returncode:
+        logger.warning('subagent environment not installed: %s',
+                       proc.stderr.strip()[-500:])
 
 
 def _venv_bin(sandbox: Path) -> Path:

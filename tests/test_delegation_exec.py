@@ -286,3 +286,45 @@ async def test_a_command_out_of_time_says_what_to_do_instead(tmp_path, monkeypat
     assert said.startswith('exit -1')
     assert 'timed out after 1s' in said
     assert 'again' in said and 'smaller' in said
+
+
+async def test_a_subagents_environment_has_what_the_project_locks(
+        tmp_path, monkeypatch):
+    """`uv run --no-sync pytest` is the project's gate and installs nothing, so
+    in an empty environment children installed the tools by hand."""
+    import subprocess
+
+    from codingdude import sandbox
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv[1:], kwargs.get('cwd')))
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(sandbox.shutil, 'which', lambda name: name)
+    monkeypatch.setattr(sandbox.subprocess, 'run', run)
+
+    sandbox.prepare_child_env(tmp_path)
+    assert [argv[0] for argv, _ in calls] == ['venv']
+
+    calls.clear()
+    (tmp_path / 'uv.lock').write_text('', encoding='utf-8')
+    sandbox.prepare_child_env(tmp_path)
+    assert calls[-1] == (['sync', '--frozen'], tmp_path)
+
+
+async def test_a_failed_install_does_not_stop_the_subagent(tmp_path, monkeypatch):
+    import subprocess
+
+    from codingdude import sandbox
+
+    def run(argv, **kwargs):
+        if argv[1] == 'sync':
+            raise subprocess.TimeoutExpired(argv, 1)
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    (tmp_path / 'uv.lock').write_text('', encoding='utf-8')
+    monkeypatch.setattr(sandbox.shutil, 'which', lambda name: name)
+    monkeypatch.setattr(sandbox.subprocess, 'run', run)
+    sandbox.prepare_child_env(tmp_path)

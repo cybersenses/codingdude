@@ -759,3 +759,22 @@ def test_a_history_within_the_message_limit_is_left_alone():
     out, cleared = mechanical_compact(messages, cm)
     assert cleared == 0
     assert out == messages
+
+
+def test_trimming_starts_before_the_guard_would_refuse_the_run():
+    """A long turn on a 131k model with a 32k answer was refused at 97k tokens:
+    trimming waited for 80% of the budget, and the answer room ended it at 73%."""
+    from codingdude.context import mechanical_compact
+
+    cm = ContextManager(model_limit=131_072, answer_floor=32_768)
+    cm.reserve(10_324)
+    history = [FakeMessage(FakePart('fix it', 'user-prompt'))] + [
+        FakeMessage(FakePart('x' * 8_000, 'tool-return')) for _ in range(45)]
+
+    total = cm.total_tokens(history)
+    assert cm.room_after(total) < cm.completion_floor
+    assert total < cm.available * cm.compact_at
+    assert cm.usage(history).needs_compaction
+    trimmed, cleared = mechanical_compact(history, cm)
+    assert cleared
+    assert cm.room_after(cm.total_tokens(trimmed)) >= cm.completion_floor
