@@ -42,6 +42,13 @@ DEFAULT_COMPACT_AT = 0.80
 #: COUNT. 200 leaves the template ~40k steps against the 2,000,000 limit.
 MAX_HISTORY_MESSAGES = 200
 CHARS_PER_TOKEN = 4
+#: Ceiling on the provider-derived correction to the estimate. Measured on 380
+#: local gemma requests: median 1.24, max 1.31. Above this the ratio says a
+#: count was misread, not that text is that dense.
+MAX_TOKEN_SCALE = 1.5
+#: Smallest estimate worth correcting from: on a short prompt the chat template's
+#: framing outweighs the text (measured: a one-line prompt read as 1.5x).
+MIN_CALIBRATION_TOKENS = 2_000
 # Flat per-binary-item token cost (images etc.): providers bill images at a
 # roughly fixed size-classed rate, NOT proportional to byte length. Never
 # str() binary content — stringifying megabytes of bytes overcounts ~2000x.
@@ -573,6 +580,28 @@ class ContextManager:
         #: `COMPLETION_FLOOR_TOKENS` (R111): a thinking model's own completion
         #: allowance. None keeps the constant, which is the non-thinking case.
         self.answer_floor = answer_floor
+        #: Real tokens per estimated token, from the last response's own count
+        #: (`calibrate`). 1.0 until a provider has reported one.
+        self.token_scale = 1.0
+
+    def calibrate(self, estimated: int, reported: int | None) -> None:
+        """Correct the budget with the prompt size the provider counted.
+
+        `CHARS_PER_TOKEN` is an average for prose; code and JSON run denser,
+        and message framing is not counted at all. Measured against gemma's
+        tokenizer the estimate was 24% low at the median, so a window the
+        guard called full at 128,000 really held about 159,000. Only ever
+        tightens: an over-estimate wastes some room, an under-estimate
+        overruns the window.
+        """
+        if estimated < MIN_CALIBRATION_TOKENS or not reported:
+            return
+        self.token_scale = min(MAX_TOKEN_SCALE, max(1.0, reported / estimated))
+
+    def room_after(self, history_tokens: int) -> int:
+        """Real tokens the window has left once this request is in it."""
+        used = (self.reserved + history_tokens) * self.token_scale
+        return self.model_limit - int(used)
 
     @property
     def available(self) -> int:
@@ -583,10 +612,14 @@ class ContextManager:
         window collapses the budget to 1 token: compaction goes maximally
         aggressive rather than the limit going to zero or negative (either
         of which would silently disable the guard it is meant to serve).
+
+        In estimator units, like everything it is compared with: a window of
+        real tokens holds `token_scale` times fewer estimated ones.
         """
+        window = int(self.model_limit / self.token_scale)
         if not self.reserved:
-            return self.model_limit
-        return max(1, self.model_limit - self.reserved)
+            return window
+        return max(1, window - self.reserved)
 
     @property
     def completion_floor(self) -> int:
@@ -710,7 +743,8 @@ class ContextManager:
         return ContextStats(
             total_tokens=total,
             model_limit=self.model_limit,
-            usage_percent=(total + self.reserved) / self.model_limit
+            usage_percent=(total + self.reserved) * self.token_scale
+            / self.model_limit
             if self.model_limit
             else 0.0,
             message_count=len(messages),

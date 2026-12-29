@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Local context overruns**: `Model token limit (N) exceeded before any
+  response was generated` was a runaway thinking loop, not a full window. A run
+  that hits it is now retried once with thinking off and its history intact,
+  `max_tokens` never exceeds the completion cap the endpoint advertises, the
+  token estimate is corrected from the prompt size the provider reports, and
+  magnitude's overflow wording is parsed for both of its numbers.
+
 ### Added
 
 - **`tools/fanout_probe.py` measures a fan-out against doing the ticket serially

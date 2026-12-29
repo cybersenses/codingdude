@@ -477,7 +477,9 @@ def test_a_starved_history_nothing_can_reclaim_stands_the_error(
         raise _output_limit()
 
     history = [ModelRequest(parts=[UserPromptPart(content='ask ' * 2_000)])]
-    cm = ContextManager(model_limit=20_000, answer_floor=8_192)
+    # No answer floor: a run that is not thinking. One that is gets a retry
+    # with thinking off instead (`test_runaway_thinking.py`).
+    cm = ContextManager(model_limit=20_000)
     monkeypatch.setattr(engine._history, 'load', lambda session_id: list(history))
     monkeypatch.setattr(engine._history, 'persist', lambda s, m: None)
 

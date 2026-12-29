@@ -569,9 +569,11 @@ class BoundMaxTokens(AbstractCapability[Any]):
         self._refuse_over_budget = refuse_over_budget
 
     def _bound(self, request_context):
+        from .context import completion_limit_for
+
         settings = request_context.model_settings or {}
         used = self._cm.total_tokens(request_context.messages)
-        room = self._cm.model_limit - self._cm.reserved - used
+        room = self._cm.room_after(used)
         floor = self._cm.completion_floor
         if room < floor and self._refuse_over_budget:
             # #477/#488: the ladder has nothing left to reclaim and what
@@ -609,7 +611,12 @@ class BoundMaxTokens(AbstractCapability[Any]):
         # (`models.compact_per_request = off`), where the operator asked for
         # the provider to arbitrate — with the guard on, room < floor has
         # already been refused above (#488).
-        allowed = min(requested, room if room > 0 else floor)
+        # Nor more than the model says it can write: the local gemma advertises
+        # 32,768, was asked for 65,536 and honoured it, so a runaway thinking
+        # loop cost up to 55 minutes instead of ending at the model's own cap.
+        cap = completion_limit_for(
+            operator_model_name(getattr(request_context, 'model', '')))
+        allowed = min(requested, room if room > 0 else floor, cap or requested)
         if allowed >= requested:
             return request_context
         if self._traced:
@@ -640,6 +647,18 @@ class BoundMaxTokens(AbstractCapability[Any]):
         except Exception as exc:  # noqa: BLE001 - guard must not kill runs
             logger.warning('max_tokens bound skipped (guard error): %s', exc)
             return request_context
+
+    async def after_model_request(self, ctx, *, request_context, response):
+        """Hold the estimate against what the provider actually counted."""
+        try:
+            self._cm.calibrate(
+                self._cm.reserved
+                + self._cm.total_tokens(request_context.messages),
+                response.usage.input_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 - guard must not kill runs
+            logger.warning('context calibration skipped (guard error): %s', exc)
+        return response
 
 
 def context_capabilities(
