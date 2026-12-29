@@ -84,12 +84,22 @@ _JANITOR_INTERVAL_S = 2.0
 _BOOT_TIMEOUT_S = 60.0
 
 
+_CHECKOUT = Path(__file__).resolve().parents[2]
+
+#: What feeds the bundle, relative to `frontend/`: the same list as
+#: `BUNDLE_INPUT_PATHS` in frontend/buildStamp.js, held together by a test.
+_BUNDLE_INPUT_PATHS = (
+    'src', 'public', 'index.html', 'vite.config.js', 'buildStamp.js',
+    'package.json', 'package-lock.json', 'tsconfig.json',
+)
+
+
 def _git_sha() -> str:
     """Short git SHA of the running checkout, or '' if unavailable."""
     try:
         out = subprocess.run(
             ['git', 'rev-parse', '--short', 'HEAD'],
-            cwd=Path(__file__).resolve().parents[2],
+            cwd=_CHECKOUT,
             capture_output=True, text=True, timeout=5,
         )
         return out.stdout.strip() if out.returncode == 0 else ''
@@ -97,16 +107,34 @@ def _git_sha() -> str:
         return ''
 
 
-def _bundle_predates(sha: str, head: str) -> bool | None:
-    """Whether the bundle names a commit other than the running one.
+def _bundle_inputs_changed(built: str) -> bool | None:
+    """Whether what feeds the bundle differs between `built` and HEAD.
 
-    None when either side is unknown: the build stamps the literal `unknown`
-    when git cannot be run, and that compares to nothing.
+    None when git cannot say, such as for a commit this checkout does not have.
+    """
+    try:
+        code = subprocess.run(
+            ['git', 'diff', '--quiet', built, 'HEAD', '--',
+             *(f'frontend/{path}' for path in _BUNDLE_INPUT_PATHS)],
+            cwd=_CHECKOUT, capture_output=True, timeout=5,
+        ).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: False, 1: True}.get(code)
+
+
+def _bundle_predates(sha: str, head: str) -> bool | None:
+    """Whether the UI has changed since the commit the bundle names.
+
+    A later commit that leaves the UI alone does not make the bundle stale: a
+    rebuild would produce the same one (issue 307). None when either side is
+    unknown: the build stamps the literal `unknown` when git cannot be run, and
+    that compares to nothing.
     """
     built = sha.removesuffix('-dirty')
     if not built or built == 'unknown' or not head:
         return None
-    return built != head
+    return built != head and _bundle_inputs_changed(built)
 
 
 def _ui_stamp(head: str) -> dict | None:

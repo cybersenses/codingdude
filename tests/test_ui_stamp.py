@@ -41,6 +41,7 @@ def _app_with_stamp(tmp_path, monkeypatch, stamp, head):
         (dist / 'build-stamp.json').write_text(json.dumps(stamp), encoding='utf-8')
     monkeypatch.setattr(server, '_frontend_dist', lambda: dist)
     monkeypatch.setattr(server, '_git_sha', lambda: head)
+    monkeypatch.setattr(server, '_bundle_inputs_changed', lambda built: built != head)
     return _test_app(tmp_path)
 
 
@@ -77,3 +78,58 @@ def test_no_bundle_stamp_reports_nothing_rather_than_a_claim(tmp_path, monkeypat
 def test_an_unknown_sha_is_not_called_stale(tmp_path, monkeypatch, stamp_sha, head):
     body = _health(tmp_path, monkeypatch, {**STAMP, 'sha': stamp_sha}, head)
     assert body['ui']['stale'] is None
+
+
+# --- which commits make a bundle stale (issue 307) --------------------------
+
+
+def _commit(repo, path, text):
+    import subprocess
+
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
+    run = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']
+    subprocess.run([*run, 'add', '-A'], cwd=repo, check=True)
+    subprocess.run([*run, 'commit', '-qm', path], cwd=repo, check=True)
+    return subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=repo,
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    repo = tmp_path / 'checkout'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+    monkeypatch.setattr(server, '_CHECKOUT', repo)
+    return repo
+
+
+def test_a_commit_that_leaves_the_ui_alone_does_not_make_the_bundle_stale(checkout):
+    built = _commit(checkout, 'frontend/src/App.tsx', 'one')
+    head = _commit(checkout, 'src/codingdude/engine.py', 'python only')
+    assert server._bundle_predates(built, head) is False
+
+
+def test_a_commit_to_the_ui_after_the_build_makes_the_bundle_stale(checkout):
+    built = _commit(checkout, 'frontend/src/App.tsx', 'one')
+    _commit(checkout, 'frontend/src/App.tsx', 'two')
+    head = _commit(checkout, 'src/codingdude/engine.py', 'python only')
+    assert server._bundle_predates(built, head) is True
+
+
+def test_a_bundle_from_a_commit_this_checkout_lacks_is_unknown(checkout):
+    head = _commit(checkout, 'frontend/src/App.tsx', 'one')
+    assert server._bundle_predates('fffffff', head) is None
+
+
+def test_the_server_and_the_build_agree_on_what_feeds_the_bundle():
+    import re
+    from pathlib import Path
+
+    text = (Path(__file__).parents[1] / 'frontend' / 'buildStamp.js').read_text(
+        encoding='utf-8')
+    listed = text.split('BUNDLE_INPUT_PATHS = Object.freeze([')[1].split('])')[0]
+    assert tuple(re.findall(r"'([^']+)'", listed)) == server._BUNDLE_INPUT_PATHS

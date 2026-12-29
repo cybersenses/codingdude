@@ -119,6 +119,10 @@
 
 ### Fixed
 
+- **`/health` no longer calls a current UI bundle stale**: `ui.stale` was true
+  after any commit, even one that did not touch the UI. It now compares only what
+  the bundle is built from.
+
 - **A returned subagent change can be applied at all (#483, R111)**: the patch
   lost its final newline on the way back, which git rejects as corrupt. It now
   arrives byte for byte, including work the subagent staged or committed.
