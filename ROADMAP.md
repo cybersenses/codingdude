@@ -1533,6 +1533,13 @@ committed `docs/Screenshots/` captures):
 Eight defect images, six clean. The defects are tracked as R98 rather than
 folded in here - this item was "run the gate", and the gate is run.
 
+`sample-approval.png` is not an app screen, so R98 did not cover it. Looked at
+again on 2026-12-29, two of its five findings stand: the border of "Approve all
+matching" is faint, and the filled "Revert" competes with "Approve once". The
+other three do not show in the current render: the metadata row has clear gaps,
+no diff line overflows, and the code header has room. Fix the two before that
+graphic is published; it is untracked and re-rendering it is out of scope here.
+
 Operator config, written under explicit permission (2026-11-16):
 
 1. `[models] vision = "deepseek:deepseek-flash"` is **set** in
