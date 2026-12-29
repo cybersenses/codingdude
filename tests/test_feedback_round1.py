@@ -165,3 +165,23 @@ def test_contract_block_covers_user_feedback_points():
     text = contract_block().lower()
     for phrase in ('evaluate', 'assess', 'wait', 'plan', 'install', 'terse'):
         assert phrase in text
+
+
+def test_checks_block_names_the_quick_check_of_the_project(tmp_path):
+    from codingdude.guidance import checks_block
+
+    (tmp_path / '.codingdude.toml').write_text(
+        '[fleet]\ngate = "uv run pytest -q tests/test_quick.py"\n', encoding='utf-8')
+    text = checks_block(tmp_path)
+    assert '`uv run pytest -q tests/test_quick.py`' in text
+    assert 'whole test suite' in text and 'user asks' in text
+
+
+def test_checks_block_without_a_project_check_names_no_command(tmp_path):
+    from codingdude.guidance import checks_block
+
+    # The default gate for a Python project IS the whole suite: never name it.
+    (tmp_path / 'pyproject.toml').write_text('[project]\nname = "x"\n', encoding='utf-8')
+    text = checks_block(tmp_path)
+    assert 'pytest' not in text
+    assert 'tests that cover' in text and 'user asks' in text

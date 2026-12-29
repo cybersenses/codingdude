@@ -19,6 +19,10 @@
 
 ### Fixed
 
+- **The main agent checks its work with the project's quick check**: it is told
+  to run `[fleet].gate`, or the tests that cover what it changed, and to leave
+  the whole suite for when a user asks or a push needs it. One measured run had
+  working code after 758 s and waited for the suite until its 1,500 s limit.
 - **Local context overruns**: `Model token limit (N) exceeded before any
   response was generated` was a runaway thinking loop, not a full window. A run
   that hits it is now retried once with thinking off and its history intact,

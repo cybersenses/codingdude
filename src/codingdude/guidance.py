@@ -71,3 +71,29 @@ def contract_block() -> str:
         'missing.\n'
         '- Be terse. No information overload.'
     )
+
+
+def checks_block(workdir: Path) -> str:
+    """Which checks the main agent runs before it says it is done.
+
+    A whole suite can take longer than the edits it checks: one ticket 374 run
+    had working code after 758 s and spent the rest of its 1,500 s on the
+    suite. Only a check the project declared is named: the default for a
+    Python project is the whole suite.
+    """
+    from .acceptance import resolve_gate_command
+
+    gate = resolve_gate_command(workdir)
+    quick = (
+        f"run this project's quick check: `{gate.command}`"
+        if gate is not None and gate.source == 'project'
+        else 'run the tests that cover the files you changed'
+    )
+    return (
+        '\n\n## Checking your work\n'
+        f'- After a change, {quick}. Also check that every module that '
+        'imports a changed file still loads.\n'
+        '- Do not run the whole test suite on your own: it can take longer '
+        'than the work. Run it only when the user asks for it or a push '
+        'needs it, and say in your summary when you did not run it.'
+    )

@@ -2197,6 +2197,8 @@ answers that only repeat themselves cut off. One run each unless noted.
 | Qwen4 35B-A3B, serial, before | 4 of 4 | no | 349 s | not measured |
 | Qwen4 35B-A3B, fan-out, before | 4 of 4 | yes | 1,019 s, refused | 76% |
 | Qwen4 35B-A3B, fan-out, after | 4 of 4 | yes | 432 s | 53% |
+| Nemotron 3.5 Bolt E4B, fan-out, after | 2 of 4 | no | 164 s | 64% |
+| Bonsai 2.5 27B, fan-out, after | 4 of 4 | yes, after 758 s | 1,500 s, time limit | 41% |
 
 - **The ticket's own instructions break a fifth file.** `delegation.py` imports
   `SKIP_DIRS` from `ast_tools.py`. Neither serial run noticed, and "4 of 4" in the
@@ -2205,6 +2207,10 @@ answers that only repeat themselves cut off. One run each unless noted.
   repaired it; Gemma's reviewer missed it.
 - **The refused run** had landed everything. Trimming waited for 80% of the budget
   and the 32,768-token answer room ended the run at 73%; it now trims first.
+- **Bonsai 2.5 27B ran on its own llama.cpp server with one slot**, so its two
+  children took turns. The generalist then started the whole suite itself and
+  the limit ended the run; it is now told to use the project's quick check.
+  Ternary Bonsai 2 9B answered with gibberish in Magnitude and was not timed.
 - **The Qwen4 "after" run had no packages in the children's environments**, so
   they installed test tools by hand: the 53% is from before that repair.
 - **Thinking `low` is not the same setting on both.** Gemma offers off and high
