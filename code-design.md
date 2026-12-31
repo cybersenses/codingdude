@@ -4122,7 +4122,7 @@ that overruns the budget alone is killed at the cap and its file is reported as
 left for the full run rather than as timed out; and a cold map still costs ~3 s,
 because building one parses every file in the tree.
 
-**After the review of b8fc3a9 (evaluator delegate, one blocker + five suggestions).**
+**After the review of the branch head, before it was squash-merged (evaluator delegate, one blocker + five suggestions).**
 
 - *The setting reached one trigger and not the other.* `apply._apply_one` called
   `cover_files(workdir, files)` with no budget, so an accepted delegation's

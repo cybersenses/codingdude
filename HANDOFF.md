@@ -6,16 +6,41 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Start here, 2026-12-31.** Branch `codingdude/subagent-recovery` is **merged and
-pushed**: squash-merged as `1ea9004` (PR #407, 52 commits). The review the
-sections below were written for is done; its verdict and repairs are in that commit.
+**Start here, 2026-12-31.** **#496 is merged and pushed**: PR #418, squash-merged
+as `af56248`. R116's first rule is on main. A covering check runs the test files
+that import a file the agent just edited:
 
-**Closed on the board:** #483, #484, #485, #486 and #494 — each checked on main
-and closed through the evaluator. #485 was graded a second time on main after the
-merge and passed. Roadmap items R114 and R115 are done; R111 stays in-progress
-until #487 and #495 are closed.
+- a 30 s wall-clock budget (`[covering] budget_seconds`, default 30) instead of a
+  file count; the module map build is charged to the same budget;
+- per-test-file durations are remembered in a cache next to the kept map, and the
+  nearest covering files that fit are run, the nearest one whatever is left;
+- one pytest per file, so a spent budget keeps what finished and the report reads
+  "passed so far, N files left for the full run"; a real failure stops it at once
+  with the failing node id;
+- it runs once per group of edits, not per edit, and again at the end of the run;
+  unchanged code is not tested again.
+
+Measured before the merge: cold map on `src/codingdude/cli.py` 22.55 s (map
+3.35 s), on `src/codingdude/tools.py` 33.91 s (map 2.81 s, 131 covering files
+left). `gates.bat` on the branch: 2434 passed, 1 skipped. Design and the limits
+still open are in `code-design.md`, search `R116`.
+
+**Also on main, not built:** roadmap item R117 in `ROADMAP.md` — a configured API
+key must not be printed by any tool output.
 
 **Still open:**
+- **#497 (388) the stronger model after two failed tries** — not started.
+- **#498 (389) a merge close-out** — not started. This handover was rewritten by
+  hand again. The commit numbers in the tables below are pre-squash branch
+  commits; everything they name landed in `1ea9004`.
+- **#499 the reviewer grades the copy the work was done in** — not started. The
+  four points are on the ticket: (a) a delegate names the branch or worktree it
+  works on, for every function, (b) a reviewing subagent gets the diff in its
+  brief, (c) `_run_child` in `tools.py` builds its Agent with the main agent's
+  retry count instead of falling back to 1, (d) a subagent that dies returns what
+  it had found so far rather than only an error. Tests first, by a different
+  agent: a reviewer on another branch sees that branch's file, and a subagent
+  survives three wrong `read_file` calls.
 - **#487 (359) the fan-out probe.** Merged, with one finished fan-out behind it:
   3 of 4 units right in the tree, two of three runs unfinished in 15 minutes. The
   user decides whether that is enough.
@@ -23,32 +48,18 @@ until #487 and #495 are closed.
   `mypy` run is re-derived depends on what the shell running the harness has on
   PATH, so the same change can be accepted or refused on two machines.
 
-**The commit numbers in the tables below are pre-squash branch commits.** None is
-on main as itself; everything they name landed in `1ea9004`. Measurements and
-known limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
+**One flake, recorded:** `tests/test_ticket_closing.py::test_a_pass_is_for_the_files_it_graded_committed_or_not`
+failed once on PR #418's first CI run (a `TypeError` on a `None` objection) and
+passed on the re-run with no code change. It passed in `gates.bat` on the branch.
 
 ### Next work
 
-Three tickets under R116, none of them built. Each names the test that proves it:
-
-1. **#496 — the tests that cover a change run automatically after it** (GitHub
-   issue 384). Today it is only a sentence to the main agent (`checks_block` in
-   `src/codingdude/guidance.py`), and a subagent's gate is `gates.bat`, the whole
-   suite.
-2. **#497 — the stronger model takes over after two failed tries** (issue 388).
-   Today `WithBackup` fails over on an error only; a red gate or wrong code leaves
-   the same model in charge. Until it exists, do it by hand: after two failed
-   tries by the local coder, finish the piece yourself.
-3. **#498 — a merge close-out**: rewrite this handover and repoint commit numbers
-   to the merged commit, so main does not turn red. It comes from the failure of
-   2026-12-31: `ROADMAP.md` cited a commit the squash threw away, and `gates.bat`
-   on main was red.
-
-Then the approved list, GitHub issues 384 to 406, in the suggested order:
-404 (safe self-changes) before the larger ones; 391 and 390; 385 and 400; 406;
-399 with 386, 387 and 389; 392 and 393; 395 and 396; 397 and 398; 405. Trials
-when it suits: 401, 402, 403, 394. The issues are not on the local board. Link a
-board ticket to the existing issue, or the mirror creates a second one.
+#499 first, then #497 and #498 above, then the approved list, GitHub issues 384
+to 406, in the suggested order: 404 (safe self-changes) before the larger ones;
+391 and 390; 385 and 400; 406; 399 with 386, 387 and 389; 392 and 393; 395 and
+396; 397 and 398; 405. Trials when it suits: 401, 402, 403, 394. The issues are
+not on the local board. Link a board ticket to the existing issue, or the mirror
+creates a second one.
 
 ### Models set for this work
 
