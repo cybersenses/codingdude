@@ -24,6 +24,8 @@ falls back to the whole suite: a change with no covering test reports
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import logging
 import os
 import re
@@ -37,20 +39,27 @@ from typing import Any
 
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, WrapperToolset
 
-from codingdude.callgraph import build_module_graph
+from codingdude.callgraph import import_targets_of, module_names
 
+from .repo_map import source_files
 from .tools import run_captured, scrubbed_env
 
 COVER_TIMEOUT_SECONDS: int = 120
+#: The nearest covering tests run now; the rest are named for the full run.
+COVER_MAX_TEST_FILES: int = 10
 
 log = logging.getLogger(__name__)
 
 _TEST_PARTS = {'tests', 'test', '__tests__'}
 _JS_TS_EXTS = {'.js', '.jsx', '.mjs', '.ts', '.tsx'}
+_TEST_NAME_RE = re.compile(r'^(?:test_.+|.+_test)\.py$')
+_JS_TEST_RE = re.compile(r'.+\.(?:test|spec)\.[cm]?[jt]sx?$')
+_HELPER_NAMES = {'conftest.py', '__init__.py'}
 _MEMO_CAP = 64
 
 _MEMO: dict[tuple, CoverReport] = {}
 _MEMO_ORDER: deque[tuple] = deque()
+_MAP_CACHE: dict[str, dict[str, list]] = {}
 
 
 def is_test_file(rel: str) -> bool:
@@ -74,37 +83,131 @@ def is_test_file(rel: str) -> bool:
     return False
 
 
-def covering_tests(workdir: Path, changed: Sequence[str]) -> list[str]:
-    """Sorted, deduped repo-relative test paths covering `changed` files."""
-    # Absolute: build_module_graph resolves its files, and a relative root
-    # makes the JS import scan raise while relativising them.
+def is_runnable_test(rel: str) -> bool:
+    """Would pytest (or vitest) be pointed at this path as a test file?
+
+    `tests/conftest.py` and `tests/fleet.py` sit under a test directory but are
+    helpers: named to pytest they collect nothing.
+    """
+    name = Path(rel).name
+    if name in _HELPER_NAMES:
+        return False
+    if name.endswith('.py'):
+        return bool(_TEST_NAME_RE.match(name))
+    return bool(_JS_TEST_RE.match(name))
+
+
+def _map_cache_file(workdir: Path) -> Path:
+    """Where the kept map for `workdir` lives between sessions."""
+    base = (os.environ.get('LOCALAPPDATA') or os.environ.get('XDG_CACHE_HOME')
+            or str(Path.home() / '.cache'))
+    key = hashlib.sha256(str(workdir).lower().encode('utf-8')).hexdigest()[:16]
+    return Path(base) / 'codingdude' / 'cover-map' / f'{key}.json'
+
+
+def _load_entries(workdir: Path) -> dict[str, list]:
+    """The kept map: repo-relative path -> [size, mtime_ns, import targets]."""
+    cached = _MAP_CACHE.get(str(workdir))
+    if cached is not None:
+        return cached
+    path = _map_cache_file(workdir)
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        files = data.get('files')
+        if isinstance(files, dict) and data.get('workdir') == str(workdir):
+            _MAP_CACHE[str(workdir)] = files
+            return files
+    except (OSError, ValueError) as exc:
+        log.debug('covering map: no usable kept map at %s (%s)', path, exc)
+    entries: dict[str, list] = {}
+    _MAP_CACHE[str(workdir)] = entries
+    return entries
+
+
+def _save_entries(workdir: Path, entries: dict[str, list]) -> None:
+    _MAP_CACHE[str(workdir)] = entries
+    path = _map_cache_file(workdir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({'workdir': str(workdir), 'files': entries}),
+            encoding='utf-8',
+        )
+    except OSError as exc:
+        log.debug('covering map: cannot keep the map at %s (%s)', path, exc)
+
+
+def module_map(workdir: Path) -> dict[str, list[str]]:
+    """Repo-relative path -> the files it imports, kept and updated in place.
+
+    The walk is cheap (a stat per file); only a file whose size or mtime moved
+    is parsed again, so an edit re-reads one file instead of the whole tree.
+    """
+    workdir = Path(workdir).resolve()
+    files = source_files(workdir, 1000)
+    by_module = module_names(files, workdir)
+    entries = _load_entries(workdir)
+    fresh: dict[str, list] = {}
+    dirty = len(entries) != len(files)
+    for f in files:
+        rel = f.relative_to(workdir).as_posix()
+        size, mtime = _mtime_size(f)
+        entry = entries.get(rel)
+        if entry and entry[0] == size and entry[1] == mtime:
+            fresh[rel] = entry
+            continue
+        targets = sorted(
+            t for t in import_targets_of(f, workdir, files, by_module)
+            if t != rel
+        )
+        fresh[rel] = [size, mtime, targets]
+        dirty = True
+    if dirty:
+        _save_entries(workdir, fresh)
+    return {rel: entry[2] for rel, entry in fresh.items()}
+
+
+def _covering_by_distance(
+    workdir: Path, changed: Sequence[str],
+) -> dict[str, int]:
+    """Covering test path -> hops from the changed file (0 = changed itself)."""
     workdir = Path(workdir).resolve()
     changed_posix = [Path(p).as_posix() for p in changed]
-    graph = build_module_graph(workdir)
-    edges = graph['edges']
     reverse: dict[str, set[str]] = {}
-    for importer, imported in edges:
-        reverse.setdefault(imported, set()).add(importer)
+    for importer, targets in module_map(workdir).items():
+        for target in targets:
+            reverse.setdefault(target, set()).add(importer)
 
-    reached: set[str] = set()
-    frontier = list(changed_posix)
+    distance: dict[str, int] = {}
+    frontier: deque[tuple[str, int]] = deque(
+        (rel, 0) for rel in changed_posix)
     while frontier:
-        cur = frontier.pop()
-        if cur in reached:
+        cur, hops = frontier.popleft()
+        if cur in distance:
             continue
-        reached.add(cur)
-        for imp in reverse.get(cur, ()):
-            if imp not in reached:
-                frontier.append(imp)
+        distance[cur] = hops
+        for importer in reverse.get(cur, ()):
+            if importer not in distance:
+                frontier.append((importer, hops + 1))
 
-    tests: set[str] = set()
-    for rel in reached:
-        if is_test_file(rel):
-            tests.add(rel)
-    for rel in changed_posix:
-        if is_test_file(rel):
-            tests.add(rel)
-    return sorted(tests)
+    return {
+        rel: hops for rel, hops in distance.items()
+        if is_test_file(rel) and is_runnable_test(rel)
+    }
+
+
+def covering_tests(workdir: Path, changed: Sequence[str]) -> list[str]:
+    """Sorted, deduped repo-relative test paths covering `changed` files."""
+    return sorted(_covering_by_distance(workdir, changed))
+
+
+def covering_order(workdir: Path, changed: Sequence[str]) -> list[str]:
+    """Covering tests nearest first: the changed file's own tests lead."""
+    distances = _covering_by_distance(workdir, changed)
+    return [
+        rel for rel, _hops in sorted(
+            distances.items(), key=lambda item: (item[1], item[0]))
+    ]
 
 
 @dataclass(frozen=True)
@@ -118,6 +221,7 @@ class CoverReport:
     exit_code: int = 0
     failing: tuple[str, ...] = ()
     summary: str = ''
+    left_for_full_run: tuple[str, ...] = ()
 
     def render(self) -> str:
         lines = []
@@ -133,6 +237,12 @@ class CoverReport:
                     lines.append(f'  {node}')
             if self.summary:
                 lines.append(f'  {self.summary}')
+            if self.left_for_full_run:
+                lines.append(
+                    f'left for the full run ({len(self.left_for_full_run)} '
+                    'covering test files, not run now):')
+                for t in self.left_for_full_run:
+                    lines.append(f'  {t}')
         return '\n'.join(lines)
 
 
@@ -235,13 +345,17 @@ def _venv_python(workdir: Path) -> str:
 def pytest_argv(workdir: Path, tests: Sequence[str]) -> list[str]:
     """The targeted pytest command for `tests` in `workdir`.
 
-    `uv run pytest` only when the workdir declares a pyproject AND uv exists;
-    otherwise the workdir's own .venv interpreter, then this interpreter.
-    Never a bare whole-suite run: `tests` is named file by file.
+    The workdir's own .venv interpreter when it has one (no `uv` start-up on
+    every edit), `uv run pytest` when it declares a pyproject and uv exists,
+    else this interpreter. Never a bare whole-suite run: `tests` is named file
+    by file.
     """
+    venv = _venv_python(workdir)
+    if venv:
+        return [venv, '-m', 'pytest', '-q', *tests]
     if (Path(workdir) / 'pyproject.toml').is_file() and shutil.which('uv'):
         return ['uv', 'run', 'pytest', '-q', *tests]
-    return [_venv_python(workdir) or sys.executable, '-m', 'pytest', '-q', *tests]
+    return [sys.executable, '-m', 'pytest', '-q', *tests]
 
 
 async def cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
@@ -262,12 +376,14 @@ async def cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
 
 async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
     workdir = Path(workdir)
-    tests = covering_tests(workdir, changed)
-    if not tests:
+    ordered = covering_order(workdir, changed)
+    if not ordered:
         return CoverReport(
             False, 'no-covering-tests',
             summary='no test covers ' + ', '.join(changed),
         )
+    tests = ordered[:COVER_MAX_TEST_FILES]
+    left = tuple(ordered[COVER_MAX_TEST_FILES:])
 
     key = _memo_key(workdir, changed, tests)
     hit = _memo_get(key)
@@ -286,6 +402,7 @@ async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
             command=' '.join(argv),
             exit_code=-1,
             summary=f'timed out after {COVER_TIMEOUT_SECONDS}s',
+            left_for_full_run=left,
         )
     else:
         failing = _parse_failing(captured.stdout, captured.stderr)
@@ -296,6 +413,7 @@ async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
             exit_code=captured.code,
             failing=failing,
             summary=_summary(captured.stdout, captured.stderr),
+            left_for_full_run=left,
         )
     _memo_store(key, report)
     return report

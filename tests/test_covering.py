@@ -61,11 +61,18 @@ class _Captured:
 
 
 @pytest.fixture(autouse=True)
-def _clean_memo():
-    """The memo is session-global: every test starts from an empty one."""
+def _clean_memo(tmp_path, monkeypatch):
+    """The memo is session-global and the map is kept on disk: every test
+    starts from a clean one that cannot touch the real cache directory."""
+    cache_dir = tmp_path / 'kept-maps'
+    monkeypatch.setattr(
+        covering, '_map_cache_file',
+        lambda workdir: cache_dir / f'{Path(workdir).name}.json')
     covering.reset_memo()
+    covering._MAP_CACHE.clear()
     yield
     covering.reset_memo()
+    covering._MAP_CACHE.clear()
 
 
 def _run(coro):
@@ -328,10 +335,108 @@ def test_a_failing_covering_check_is_a_report_not_an_exception(
     def boom(_workdir):
         raise RuntimeError('graph exploded')
 
-    monkeypatch.setattr(covering, 'build_module_graph', boom)
+    monkeypatch.setattr(covering, 'module_map', boom)
 
     report = _run(cover_files(workdir, ['alpha.py']))
 
     assert report.ran is False
     assert report.reason == 'error'
     assert 'graph exploded' in report.render()
+
+
+def test_the_workdir_venv_wins_over_uv(tmp_path, monkeypatch):
+    import os
+
+    workdir = tmp_path / 'repo'
+    sub = workdir / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')
+    sub.mkdir(parents=True)
+    interpreter = sub / ('python.exe' if os.name == 'nt' else 'python')
+    interpreter.write_text('', encoding='utf-8')
+    (workdir / 'pyproject.toml').write_text(
+        '[project]\nname = "x"\n', encoding='utf-8')
+    monkeypatch.setattr(covering.shutil, 'which', lambda _name: '/usr/bin/uv')
+
+    argv = covering.pytest_argv(workdir, ['tests/test_a.py'])
+
+    assert argv[0] == str(interpreter)
+    assert argv[1:] == ['-m', 'pytest', '-q', 'tests/test_a.py']
+
+
+# --- the kept map: one file re-parsed per edit, never the whole tree --------
+
+
+def test_the_map_is_kept_and_only_a_changed_file_is_parsed_again(
+        tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+    (workdir / 'lonely.py').write_text('SOLO = 1\n', encoding='utf-8')
+    parsed: list[str] = []
+    real = covering.import_targets_of
+
+    def counting(f, root, files, by_module):
+        parsed.append(f.relative_to(root).as_posix())
+        return real(f, root, files, by_module)
+
+    monkeypatch.setattr(covering, 'import_targets_of', counting)
+
+    covering.module_map(workdir)
+    assert sorted(parsed) == ['alpha.py', 'lonely.py', 'tests/test_alpha.py']
+
+    covering._MAP_CACHE.clear()  # a fresh session reads the kept map
+    parsed.clear()
+    covering.module_map(workdir)
+    assert parsed == [], 'the kept map was thrown away and rebuilt'
+
+    (workdir / 'alpha.py').write_text(
+        ALPHA_SOURCE + '\nX = 1\n', encoding='utf-8')
+    covering.module_map(workdir)
+    assert parsed == ['alpha.py']
+
+
+# --- nearest first: the changed file's own tests run, the rest are named ----
+
+
+def test_the_nearest_tests_run_first_and_the_rest_are_left_for_the_full_run(
+        tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+    (workdir / 'beta.py').write_text(
+        'import alpha\n'
+        '\n'
+        '\n'
+        'def total():\n'
+        '    return alpha.add(1, 1)\n',
+        encoding='utf-8',
+    )
+    for i in range(12):
+        (workdir / 'tests' / f'test_far{i}.py').write_text(
+            'import beta\n'
+            '\n'
+            '\n'
+            'def test_total():\n'
+            '    assert beta.total() == 2\n',
+            encoding='utf-8',
+        )
+    calls = _fake_runner(monkeypatch, _Captured(code=0, stdout='1 passed'))
+
+    report = _run(cover_files(workdir, ['alpha.py']))
+
+    ran = calls[0]
+    assert report.tests[0] == 'tests/test_alpha.py'  # the direct test leads
+    assert len(report.tests) == covering.COVER_MAX_TEST_FILES
+    # argv: interpreter, -m, pytest, -q, then one path per test run
+    assert len(ran) == 4 + covering.COVER_MAX_TEST_FILES
+    assert 'tests/test_alpha.py' in ran
+    assert len(report.left_for_full_run) == 13 - covering.COVER_MAX_TEST_FILES
+    assert not set(report.left_for_full_run) & set(report.tests)
+    text = report.render()
+    assert 'left for the full run' in text
+    assert report.left_for_full_run[0] in text
+
+
+def test_helpers_under_a_tests_directory_are_not_run_as_tests(tmp_path):
+    workdir = _seed(tmp_path)
+    (workdir / 'tests' / 'conftest.py').write_text(
+        'import alpha\n', encoding='utf-8')
+    (workdir / 'tests' / 'fleet.py').write_text(
+        'import alpha\n', encoding='utf-8')
+
+    assert covering_tests(workdir, ['alpha.py']) == ['tests/test_alpha.py']

@@ -163,7 +163,7 @@ _JS_IMPORT_RE = _re.compile(
 _JS_EXTS = ('.js', '.jsx', '.mjs', '.ts', '.tsx')
 
 
-def _module_names(files: list[Path], root: Path) -> dict[str, Path]:
+def module_names(files: list[Path], root: Path) -> dict[str, Path]:
     """Dotted module name -> file, for import resolution (e.g. pkg.core)."""
     names: dict[str, Path] = {}
     for f in files:
@@ -181,6 +181,18 @@ def _module_names(files: list[Path], root: Path) -> dict[str, Path]:
     return names
 
 
+def import_targets_of(f: Path, root: Path, files: list[Path],
+                      by_module: dict[str, Path]) -> set[str]:
+    """The repo-relative files `f` imports (Python via ast, JS/TS via regex).
+
+    The per-file seam the module graph is built from, so a caller that keeps
+    the graph between calls can re-parse one changed file (#496).
+    """
+    if f.suffix == PY:
+        return _python_import_targets(f, root, by_module)
+    return _js_import_targets(f, root, files)
+
+
 def build_module_graph(workdir: Path, max_files: int = 1000) -> dict:
     """Architecture map of a project: files as nodes, imports as edges (#101).
 
@@ -189,7 +201,7 @@ def build_module_graph(workdir: Path, max_files: int = 1000) -> dict:
     """
     root = Path(workdir)
     files = source_files(root, max_files)
-    by_module = _module_names(files, root)
+    by_module = module_names(files, root)
     rel_of = {f: f.relative_to(root).as_posix() for f in files}
 
     nodes = []
@@ -203,11 +215,7 @@ def build_module_graph(workdir: Path, max_files: int = 1000) -> dict:
     edges: list[list[str]] = []
     for f in files:
         src = rel_of[f]
-        targets = (
-            _python_import_targets(f, root, by_module)
-            if f.suffix == '.py'
-            else _js_import_targets(f, root, files)
-        )
+        targets = import_targets_of(f, root, files, by_module)
         for dst_rel in sorted(targets):
             if dst_rel != src:
                 edges.append([src, dst_rel])
