@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Literal
 
 from .acceptance import GateChoice, rederive, render_claim, resolve_gate_command
+from .covering import CoverReport, cover_files
 from .delegation_result import CommandEvidence, patch_files, scope_violations
 
 ApplyReason = Literal[
@@ -125,6 +126,7 @@ class ApplyVerdict:
     claims: list[dict] = field(default_factory=list)
     author: str = ''
     rolled_back: bool = False
+    covering: CoverReport | None = None
 
     def __post_init__(self) -> None:
         if self.status == 'accepted' and self.reason != 'applied':
@@ -177,6 +179,8 @@ def render_verdict(verdict: ApplyVerdict) -> str:
             'note: these units are now claimed by this delegation - a second '
             'return touching one of them is refused as a collision, not merged'
         )
+    if verdict.covering is not None:
+        lines.append(verdict.covering.render())
     return '\n'.join(lines)
 
 
@@ -734,6 +738,7 @@ async def _apply_one(
             _refused(change, report.reason, detail, units, files),
             gate=report.gate, claims=report.claims, rolled_back=undo.ok)
     ledger.record_applied(change.delegation_id, units)
+    covering = await cover_files(workdir, files)
     detail = f'{attempt.detail}; {report.detail}'
     if plan_id:
         detail += f' (plan {plan_id})'
@@ -748,4 +753,5 @@ async def _apply_one(
         gate=report.gate,
         claims=report.claims,
         author=author_for(change.function),
+        covering=covering,
     )

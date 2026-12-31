@@ -1,4 +1,4 @@
-# Code Design Notes
+﻿# Code Design Notes
 
 ## #212 — user-defined providers (any OpenAI-compatible endpoint)
 
@@ -3972,6 +3972,50 @@ to tick off there. Overrides are kept as an evaluation with verdict OVERRIDDEN.
 against it. Attempts from before this have none, and are graded on what is not
 committed. Turning subagents off does not turn the evaluator off: it is the check
 on the work, not a helper with it.
+
+## R116 - the tests that cover an edit run straight after it (#496)
+
+**What it does.** `codingdude.covering` maps the files a change touched to the
+test files that cover them, runs only those, and hands the result back with the
+tool result the agent is already reading. Two seams call it:
+`CoveringToolset` (a `WrapperToolset`, the shape `operator_files.py` uses)
+wraps the main agent's toolsets in `Engine._assemble_agent`, and appends the
+report to an `edited ` / `wrote ` tool result; `apply._apply_one` puts the same
+report on the accepted `ApplyVerdict`, which `render_verdict` prints.
+
+**Decisions worth stating.**
+
+- *One graph, reused.* The map is the reverse closure of
+  `callgraph.build_module_graph` over the changed paths, filtered by
+  `is_test_file`. No second dependency graph, no `impact_graph` call: the
+  module graph already answers 'who imports this' transitively.
+- *A change reaches the tests of its dependents.* The closure is transitive,
+  so editing one module also runs the tests of a module that imports it.
+  Measured on this repo: `src/codingdude/engine.py` reaches 39 test files one
+  hop out and 130 three hops out, which is why the run is bounded by
+  `COVER_TIMEOUT_SECONDS = 120` rather than by counting files.
+- *No covering test is a result, not a reason to run everything.*
+  `cover_files` answers `no-covering-tests` naming the changed files and runs
+  no command; the whole suite is never started from here.
+- *The same tree is not run twice in a session.* The memo key is the workdir,
+  the covering test paths and the (size, mtime) of every changed and covering
+  file, capped at 64 entries; a hit returns the earlier report with
+  `reason == 'memo'`.
+- *argv, not a shell string*: `uv run pytest -q <files>` when the workdir has
+  `pyproject.toml`, else `sys.executable -m pytest -q <files>`, with the
+  workdir's own `.venv` leading PATH.
+- *Two defects found only on the real repo.* `covering_tests` resolves its
+  workdir (a relative root made the JS import scan raise while relativising
+  its files), and `callgraph._module_names` now also registers the name
+  without a leading `src`/`lib`, so `from codingdude.apply import x` resolves
+  against `src/codingdude/apply.py`. Before that alias the map found no test
+  at all for any file of this repo.
+
+**Limits.** No test covers the `Engine._assemble_agent` wiring or
+`apply._apply_one`'s call: `tests/test_covering.py` (11 tests) covers the map,
+the run, the memo, the wrapper seam and `render_verdict`. A test that imports a
+module as `from codingdude import covering` is not an edge of the module graph,
+which names packages by their dotted module path.
 
 ## 338 - summaries a model writes
 

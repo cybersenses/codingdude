@@ -172,6 +172,12 @@ def _module_names(files: list[Path], root: Path) -> dict[str, Path]:
         if parts[-1] == '__init__':
             parts = parts[:-1]
         names['.'.join(parts)] = f
+        # A src/ (or lib/) layout is imported without that top part:
+        # `from codingdude.apply import x` names 'codingdude.apply', while
+        # the file is 'src/codingdude/apply.py'. Without this alias no
+        # absolute import in such a repo resolves at all (#496).
+        if len(parts) > 1 and parts[0] in ('src', 'lib'):
+            names.setdefault('.'.join(parts[1:]), f)
     return names
 
 

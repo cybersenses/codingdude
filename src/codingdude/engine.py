@@ -1379,6 +1379,12 @@ class Engine:
         from .operator_files import operator_files_toolset
 
         toolsets = [operator_files_toolset(toolsets, workdir)]
+        # #496: an edit the main agent makes runs the tests that cover the
+        # file it changed, and the report rides back on the tool result -
+        # the model reads it at its next request, in the same turn.
+        from .covering import covering_toolset
+
+        toolsets = [covering_toolset(toolsets, workdir)]
 
         from .memory import MemoryStore
         from .skills import SkillRegistry
