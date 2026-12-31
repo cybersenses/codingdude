@@ -15,8 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Covering tests for a file the agent edited (ticket #496).
 
-After an edit, this finds the test files that cover the changed files
-(via the import graph from ``build_module_graph``) and runs them. Never
+After a group of edits, this finds the test files that cover the changed files
+(via the import graph from ``build_module_graph``) and runs the nearest of them
+inside a wall-clock budget, remembering what each file cost last time. Never
 falls back to the whole suite: a change with no covering test reports
 ``no test covers`` and runs nothing.
 """
@@ -30,10 +31,12 @@ import logging
 import os
 import re
 import shutil
+import statistics
 import sys
+import time
 from collections import deque
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -44,9 +47,16 @@ from codingdude.callgraph import import_targets_of, module_names
 from .repo_map import source_files
 from .tools import run_captured, scrubbed_env
 
+#: The wall-clock budget for one covering check (#496), the default of
+#: `Config.covering.budget_seconds`. A budget in seconds, not a file count.
+COVER_BUDGET_SECONDS: int = 30
+#: What a test file with no remembered duration is assumed to cost.
+ASSUMED_TEST_SECONDS: float = 6.0
+#: The hard cap on one test file's run, whatever budget is left.
 COVER_TIMEOUT_SECONDS: int = 120
-#: The nearest covering tests run now; the rest are named for the full run.
-COVER_MAX_TEST_FILES: int = 10
+
+#: The clock the budget is measured with; a seam the tests can drive.
+_now = time.perf_counter
 
 log = logging.getLogger(__name__)
 
@@ -97,13 +107,86 @@ def is_runnable_test(rel: str) -> bool:
     return bool(_JS_TEST_RE.match(name))
 
 
-def _map_cache_file(workdir: Path) -> Path:
-    """Where the kept map for `workdir` lives between sessions."""
+def _cache_key(workdir: Path) -> str:
+    """A stable id for one workdir: the normcased path, hashed (#496)."""
+    return hashlib.sha256(
+        os.path.normcase(str(workdir)).encode('utf-8')).hexdigest()[:16]
+
+
+def _cache_root() -> Path:
     base = (os.environ.get('LOCALAPPDATA') or os.environ.get('XDG_CACHE_HOME')
             or str(Path.home() / '.cache'))
-    key = hashlib.sha256(
-        os.path.normcase(str(workdir)).encode('utf-8')).hexdigest()[:16]
-    return Path(base) / 'codingdude' / 'cover-map' / f'{key}.json'
+    return Path(base) / 'codingdude'
+
+
+def _seconds_file(workdir: Path) -> Path:
+    """Where the per-test-file durations of `workdir` are kept (#496)."""
+    return _cache_root() / 'cover-times' / f'{_cache_key(workdir)}.json'
+
+
+def load_seconds(workdir: Path) -> dict[str, float]:
+    """What each covering test file took last time, in seconds.
+
+    A junk or missing file answers an empty map: a stale timing is an estimate,
+    never a reason for the check to fail.
+    """
+    path = _seconds_file(workdir)
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    seconds = raw.get('seconds') if isinstance(raw, dict) else None
+    if not isinstance(seconds, dict):
+        return {}
+    out: dict[str, float] = {}
+    for name, value in seconds.items():
+        if (isinstance(name, str) and isinstance(value, (int, float))
+                and not isinstance(value, bool) and value >= 0):
+            out[name] = float(value)
+    return out
+
+
+def remember_seconds(workdir: Path, rel: str, elapsed: float) -> None:
+    """Record what one covering test file took, next to the earlier ones."""
+    seconds = load_seconds(workdir)
+    seconds[rel] = round(max(0.0, elapsed), 3)
+    path = _seconds_file(workdir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'seconds': seconds}), encoding='utf-8')
+    except OSError as exc:
+        log.debug('covering timings: cannot write %s (%s)', path, exc)
+
+
+def choose_tests(
+    ordered: Sequence[str], seconds: Mapping[str, float], budget_seconds: float,
+) -> tuple[list[str], list[str]]:
+    """The nearest covering files that fit `budget_seconds`, and the rest (#496).
+
+    `ordered` is nearest-first; a file with no remembered duration is estimated
+    as the median of the known ones, or `ASSUMED_TEST_SECONDS` when none is
+    known. The nearest file is always taken, however long it is remembered to
+    take: a check that runs nothing says nothing.
+    """
+    if not ordered:
+        return [], []
+    known = [float(v) for v in seconds.values()]
+    assumed = statistics.median(known) if known else ASSUMED_TEST_SECONDS
+    run_now = [ordered[0]]
+    spent = float(seconds.get(ordered[0], assumed))
+    for rel in ordered[1:]:
+        estimate = float(seconds.get(rel, assumed))
+        if spent + estimate > budget_seconds:
+            break
+        run_now.append(rel)
+        spent += estimate
+    taken = set(run_now)
+    return run_now, [rel for rel in ordered if rel not in taken]
+
+
+def _map_cache_file(workdir: Path) -> Path:
+    """Where the kept map for `workdir` lives between sessions."""
+    return _cache_root() / 'cover-map' / f'{_cache_key(workdir)}.json'
 
 
 def _tree_digest(files: list[Path], root: Path) -> str:
@@ -252,26 +335,36 @@ class CoverReport:
     summary: str = ''
     left_for_full_run: tuple[str, ...] = ()
 
+    def _header(self) -> str:
+        if self.reason == 'passed-so-far':
+            return (f'covering tests: passed so far, '
+                    f'{len(self.left_for_full_run)} files left for the full run')
+        if self.reason == 'passed':
+            return f'covering tests: passed ({len(self.tests)} files)'
+        if self.reason == 'failed':
+            return 'covering tests: failed'
+        return f'covering tests ({self.reason}):'
+
     def render(self) -> str:
-        lines = []
         if self.reason == 'no-covering-tests':
-            lines.append(self.summary)
-        else:
-            lines.append(f'covering tests ({self.reason}):')
-            for t in self.tests:
+            return self.summary
+        lines = [self._header()]
+        for t in self.tests:
+            lines.append(f'  {t}')
+        if self.reason == 'passed-so-far' and not self.tests:
+            lines.append('  no test file finished inside the budget')
+        if self.failing:
+            lines.append('failing:')
+            for node in self.failing:
+                lines.append(f'  {node}')
+        if self.summary:
+            lines.append(f'  {self.summary}')
+        if self.left_for_full_run:
+            lines.append(
+                f'left for the full run ({len(self.left_for_full_run)} '
+                'covering test files, not run now):')
+            for t in self.left_for_full_run:
                 lines.append(f'  {t}')
-            if self.failing:
-                lines.append('failing:')
-                for node in self.failing:
-                    lines.append(f'  {node}')
-            if self.summary:
-                lines.append(f'  {self.summary}')
-            if self.left_for_full_run:
-                lines.append(
-                    f'left for the full run ({len(self.left_for_full_run)} '
-                    'covering test files, not run now):')
-                for t in self.left_for_full_run:
-                    lines.append(f'  {t}')
         return '\n'.join(lines)
 
 
@@ -285,7 +378,8 @@ def _mtime_size(path: Path) -> tuple[int, int]:
 
 
 def _memo_key(
-    workdir: Path, changed: Sequence[str], tests: list[str],
+    workdir: Path, changed: Sequence[str], tests: Sequence[str],
+    budget_seconds: float = COVER_BUDGET_SECONDS,
 ) -> tuple:
     changed_items = tuple(
         (Path(p).as_posix(), *_mtime_size(workdir / p)) for p in changed
@@ -295,6 +389,7 @@ def _memo_key(
     )
     return (
         Path(workdir).as_posix(),
+        (float(budget_seconds),),
         tuple(tests),
         changed_items,
         test_items,
@@ -387,14 +482,17 @@ def pytest_argv(workdir: Path, tests: Sequence[str]) -> list[str]:
     return [sys.executable, '-m', 'pytest', '-q', *tests]
 
 
-async def cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
-    """Find and run the tests covering `changed` files.
+async def cover_files(
+    workdir: Path, changed: Sequence[str],
+    budget_seconds: float = COVER_BUDGET_SECONDS,
+) -> CoverReport:
+    """Find and run the covering tests for `changed`, inside `budget_seconds`.
 
     Never raises: the result rides on a tool call the agent is waiting for, so
     a failure here must come back as a report, not as an exception.
     """
     try:
-        return await _cover_files(workdir, changed)
+        return await _cover_files(workdir, changed, budget_seconds)
     except Exception as exc:  # noqa: BLE001 - the seam is a tool result
         log.warning('covering check for %s failed: %s', list(changed), exc)
         return CoverReport(
@@ -403,7 +501,10 @@ async def cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
         )
 
 
-async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
+async def _cover_files(
+    workdir: Path, changed: Sequence[str],
+    budget_seconds: float = COVER_BUDGET_SECONDS,
+) -> CoverReport:
     workdir = Path(workdir)
     ordered = covering_order(workdir, changed)
     if not ordered:
@@ -411,46 +512,70 @@ async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
             False, 'no-covering-tests',
             summary='no test covers ' + ', '.join(changed),
         )
-    tests = ordered[:COVER_MAX_TEST_FILES]
-    left = tuple(ordered[COVER_MAX_TEST_FILES:])
 
-    key = _memo_key(workdir, changed, ordered)
+    key = _memo_key(workdir, changed, ordered, budget_seconds)
     hit = _memo_get(key)
     if hit is not None:
         return hit
 
-    argv = pytest_argv(workdir, tests)
-    captured = await run_captured(
-        argv, cwd=workdir, timeout=COVER_TIMEOUT_SECONDS,
-        env=covering_env(workdir),
-    )
-    if captured is None:
-        report = CoverReport(
-            True, 'timeout',
-            tests=tuple(tests),
-            command=' '.join(argv),
-            exit_code=-1,
-            summary=f'timed out after {COVER_TIMEOUT_SECONDS}s',
-            left_for_full_run=left,
+    run_now, _left = choose_tests(ordered, load_seconds(workdir), budget_seconds)
+    deadline = _now() + budget_seconds
+    ran: list[str] = []
+    failing: tuple[str, ...] = ()
+    summary = ''
+    command = ''
+    exit_code = 0
+    for rel in run_now:
+        if ran and deadline - _now() <= 0:
+            break
+        argv = pytest_argv(workdir, [rel])
+        command = ' '.join(argv)
+        started = _now()
+        # The nearest file always gets its run; later files get what is left.
+        allowed = (COVER_TIMEOUT_SECONDS if not ran
+                   else min(float(COVER_TIMEOUT_SECONDS), deadline - started))
+        captured = await run_captured(
+            argv, cwd=workdir, timeout=int(max(1.0, allowed)),
+            env=covering_env(workdir),
         )
+        remember_seconds(workdir, rel, _now() - started)
+        if captured is None:
+            break
+        ran.append(rel)
+        exit_code = captured.code
+        summary = _summary(captured.stdout, captured.stderr)
+        if captured.code != 0:
+            failing = _parse_failing(captured.stdout, captured.stderr) or (rel,)
+            break
+    done = set(ran)
+    left = tuple(rel for rel in ordered if rel not in done)
+    if failing:
+        reason = 'failed'
+    elif left:
+        reason = 'passed-so-far'
     else:
-        failing = _parse_failing(captured.stdout, captured.stderr)
-        report = CoverReport(
-            True, 'ran',
-            tests=tuple(tests),
-            command=' '.join(argv),
-            exit_code=captured.code,
-            failing=failing,
-            summary=_summary(captured.stdout, captured.stderr),
-            left_for_full_run=left,
-        )
+        reason = 'passed'
+    report = CoverReport(
+        True, reason,
+        tests=tuple(ran),
+        command=command,
+        exit_code=exit_code,
+        failing=failing,
+        summary=summary,
+        left_for_full_run=left,
+    )
     _memo_store(key, report)
     return report
 
 
 @dataclass
 class CoveringToolset(WrapperToolset):
-    """Wrap an edit toolset so edits run their covering tests.
+    """Wrap an edit toolset and check covering tests once per group of edits.
+
+    An edit is only recorded, never checked: the check runs when the agent
+    moves on from editing (its next non-edit tool call) or when the run ends
+    (`flush_covering`). Unchanged code is not tested again - the memo and the
+    remembered per-file timings both key on size and mtime.
 
     A dataclass like `OperatorFilesToolset`: `dataclasses.replace` on the
     toolset tree rebuilds it by its own fields, and a hand-written
@@ -458,27 +583,106 @@ class CoveringToolset(WrapperToolset):
     """
 
     workdir: Path
+    budget_seconds: float = COVER_BUDGET_SECONDS
+    pending: set[str] = field(default_factory=set, compare=False, repr=False)
 
     async def call_tool(self, name, tool_args, ctx, tool):
         result = await super().call_tool(name, tool_args, ctx, tool)
-        if (
+        is_edit = (
             name in {'edit_file', 'edit_symbol', 'write_file'}
             and isinstance(result, str)
             and (result.startswith('edited ') or result.startswith('wrote '))
             and isinstance(tool_args.get('path'), str)
-        ):
-            report = await cover_files(self.workdir, [tool_args['path']])
-            return result + '\n' + report.render()
-        return result
+        )
+        if is_edit:
+            self.pending.add(tool_args['path'])
+            return result
+        report = await self.flush()
+        if report is None or not isinstance(result, str):
+            return result
+        return result + '\n' + report.render()
+
+    async def flush(self) -> CoverReport | None:
+        """Run the covering tests for the whole pending group, once.
+
+        Returns None when nothing was edited since the last flush, so an
+        unchanged tree costs nothing.
+        """
+        if not self.pending:
+            return None
+        changed = sorted(self.pending)
+        self.pending.clear()
+        return await cover_files(
+            self.workdir, changed, budget_seconds=self.budget_seconds)
+
+
+def _iter_covering(toolsets: Any) -> Iterator[CoveringToolset]:
+    """Every `CoveringToolset` in a (possibly wrapped, nested) toolset tree."""
+    if isinstance(toolsets, CoveringToolset):
+        yield toolsets
+    elif isinstance(toolsets, (list, tuple)):
+        for item in toolsets:
+            yield from _iter_covering(item)
+        return
+    wrapped = getattr(toolsets, 'wrapped', None)
+    if wrapped is not None:
+        yield from _iter_covering(wrapped)
+    inner = getattr(toolsets, 'toolsets', None)
+    if inner is not None:
+        yield from _iter_covering(inner)
+
+
+async def flush_covering(toolsets: Any) -> CoverReport | None:
+    """Flush every pending covering group in `toolsets` before a run is done.
+
+    Pending edits at the end of a run are checked here, so a run that ends on
+    an edit is never left unverified. Returns None when nothing was pending.
+    """
+    reports: list[CoverReport] = []
+    for toolset in _iter_covering(toolsets):
+        report = await toolset.flush()
+        if report is not None:
+            reports.append(report)
+    return _merge_reports(reports)
+
+
+def _merge_reports(reports: Sequence[CoverReport]) -> CoverReport | None:
+    """One report for several flushed groups: the failing one leads."""
+    if not reports:
+        return None
+    if len(reports) == 1:
+        return reports[0]
+    tests = tuple(t for r in reports for t in r.tests)
+    failing = tuple(n for r in reports for n in r.failing)
+    left = tuple(t for r in reports for t in r.left_for_full_run)
+    if failing:
+        reason = 'failed'
+    elif left:
+        reason = 'passed-so-far'
+    else:
+        reason = 'passed'
+    return CoverReport(
+        True, reason,
+        tests=tests,
+        command=reports[-1].command,
+        exit_code=next((r.exit_code for r in reports if r.exit_code), 0),
+        failing=failing,
+        summary='; '.join(r.summary for r in reports if r.summary),
+        left_for_full_run=left,
+    )
 
 
 def covering_toolset(
     toolsets: AbstractToolset[Any] | list[AbstractToolset[Any]],
     workdir: Path,
+    budget_seconds: float = COVER_BUDGET_SECONDS,
 ) -> CoveringToolset:
     """Wrap a single AbstractToolset or a list into CombinedToolset."""
     if isinstance(toolsets, AbstractToolset):
-        return CoveringToolset(wrapped=toolsets, workdir=workdir)
+        return CoveringToolset(
+            wrapped=toolsets, workdir=workdir, budget_seconds=budget_seconds)
     return CoveringToolset(
         wrapped=CombinedToolset(list(toolsets)), workdir=workdir,
+        budget_seconds=budget_seconds,
     )
+

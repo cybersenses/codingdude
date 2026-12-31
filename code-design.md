@@ -4084,11 +4084,42 @@ outrun the 120 s cap (the nearest 1 costs ~2 s, 4 cost ~25 s), 123 covering
 files left for the full run. So a file-count cap does not bound a hub module's
 run: the cost is per test file, which a count cannot see.
 
+**The budget replaces the count (second pass on #496).** A file count cannot see
+what a file costs, so the 10-file cap still ran out the clock on `tools.py`. The
+check is now priced in seconds and only runs when the agent has moved on.
+
+- *A 30 s budget, as a setting.* `COVER_BUDGET_SECONDS = 30` is the default of
+  `Config.covering.budget_seconds`, read from `config.toml [covering]
+  budget_seconds`; `covering_toolset(..., budget_seconds=...)` and
+  `cover_files(..., budget_seconds=...)` take it. `COVER_MAX_TEST_FILES` is gone.
+- *What each test file cost last time is remembered.* Every per-file run's wall
+  time is stored in `<cache>/codingdude/cover-times/<hash>.json` (same cache
+  directory as the kept map, keyed on the normcased workdir path).
+  `choose_tests(ordered, seconds, budget_seconds)` walks the covering tests
+  nearest first, estimates an unknown file as the median of the known ones (or
+  `ASSUMED_TEST_SECONDS = 6.0` when none is known), takes the files whose
+  estimate still fits, and always takes the nearest one.
+- *One pytest per test file, so a spent budget keeps what finished.* The files
+  run in order, each as its own `run_captured` call; a nonzero exit stops at
+  once and reports the failing node ids (`reason == 'failed'`). When the budget
+  is spent the finished files are kept and the report reads `passed so far, N
+  files left for the full run` (`reason == 'passed-so-far'`) — never "passed",
+  "failed" or "timed out" for the run as a whole. `reason == 'passed'` is used
+  only when every selected file ran and passed and nothing was left. There is no
+  `timeout` reason any more.
+- *Once per group of edits.* `CoveringToolset` only records the edited path in
+  `pending`; nothing runs on the edit itself. The next non-edit tool call flushes
+  the group and appends the report to that tool's result. `flush_covering`
+  (called from `_finalize_run`, next to `_repair_load`) flushes whatever is still
+  pending before the run returns, so a run that ends on an edit is still checked.
+  Unchanged code is not tested again: the memo and the per-file timings both key
+  on the (size, mtime) of every changed and covering file.
+
 Still open, recorded not fixed: two concurrent edits of the same unchanged file
-can both start a run (the memo has no in-flight reservation);
-`COVER_TIMEOUT_SECONDS = 120` is a bound, not a measurement — a run that hits
-the cap answers `timeout` with no failing test named; and a cold map still costs
-3 s, because building one parses every file in the tree.
+can both start a run (the memo has no in-flight reservation); a per-file run
+that overruns the budget alone is killed at the cap and its file is reported as
+left for the full run rather than as timed out; and a cold map still costs ~3 s,
+because building one parses every file in the tree.
 
 ## 338 - summaries a model writes
 

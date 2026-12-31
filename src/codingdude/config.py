@@ -1180,6 +1180,17 @@ class DelegationConfig:
 
 
 @dataclass(frozen=True)
+class CoveringConfig:
+    """What the covering tests run after a group of edits may spend (#496).
+
+    A budget in seconds, not a file count: a count cannot see what a test file
+    costs, and the nearest few covering files of a hub module cost minutes.
+    """
+
+    budget_seconds: int = 30
+
+
+@dataclass(frozen=True)
 class ShellConfig:
     """Shell command allow/deny policy configuration."""
     default: str = 'bash'
@@ -1314,6 +1325,15 @@ def validate_optional_cost(value, where: str) -> float | None:
 MAX_PARALLEL_CEILING = 4
 
 
+def validate_budget_seconds(value, where: str) -> int:
+    """The covering-test budget: a positive whole number of seconds (#496)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            f'{where}: must be a whole number of seconds greater than 0; '
+            f'got {value!r}')
+    return value
+
+
 def validate_max_parallel(value, where: str) -> int:
     """How many children run at once: a whole number, 1..4 (R111 DE-9)."""
     if (isinstance(value, bool) or not isinstance(value, int)
@@ -1427,6 +1447,7 @@ class Config:
     planning: PlanningConfig = field(default_factory=PlanningConfig)
     trace: TraceConfig = field(default_factory=TraceConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+    covering: CoveringConfig = field(default_factory=CoveringConfig)
 
     @classmethod
     def defaults(cls) -> Config:
@@ -1582,6 +1603,18 @@ def load_config(home: Path | None = None) -> Config:
         service_name=service_name,
         viewer_endpoint=viewer_endpoint,
     )
+    covering_raw = raw.get('covering', {})
+    if not isinstance(covering_raw, dict):
+        logging.getLogger(__name__).warning(
+            'config.toml [covering]: unsupported shape; ignored')
+        covering_raw = {}
+    covering = CoveringConfig(
+        budget_seconds=validate_budget_seconds(
+            covering_raw.get(
+                'budget_seconds', defaults.covering.budget_seconds),
+            where='config.toml [covering] budget_seconds',
+        ),
+    )
     config = Config(
         models=ModelLineup(
             main=models.get('main', defaults.models.main),
@@ -1630,6 +1663,7 @@ def load_config(home: Path | None = None) -> Config:
             flush_ms=float(trace_raw.get('flush_ms', defaults.trace.flush_ms)),
         ),
         telemetry=telemetry,
+        covering=covering,
     )
     apply_provider_keys(config)
     return config

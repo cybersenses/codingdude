@@ -156,7 +156,7 @@ def test_cover_files_runs_only_the_covering_test_file(tmp_path, monkeypatch):
     assert 'tests/test_alpha.py' in ' '.join(calls[0])
     assert not any(_is_whole_suite(cmd) for cmd in calls)
     assert report.ran is True
-    assert report.reason == 'ran'
+    assert report.reason == 'passed'
     assert report.exit_code == 0
     assert 'tests/test_alpha.py' in report.render()
 
@@ -186,13 +186,17 @@ def test_a_red_covering_run_reports_the_failing_node_id(
     assert 'tests/test_alpha.py::test_add' in report.render()
 
 
-def test_a_timed_out_run_is_reported_as_timeout(tmp_path, monkeypatch):
+def test_a_run_killed_at_the_cap_is_left_not_called_timed_out(
+        tmp_path, monkeypatch):
     workdir = _seed(tmp_path)
     _fake_runner(monkeypatch, None)
 
     report = _run(cover_files(workdir, ['alpha.py']))
 
-    assert report.reason == 'timeout'
+    assert report.reason != 'timeout'
+    assert report.tests == ()
+    assert 'tests/test_alpha.py' in report.left_for_full_run
+    assert 'timed out' not in report.render()
 
 
 # --- the session memo: same tree skips, an edit reruns ----------------------
@@ -205,7 +209,7 @@ def test_the_session_memo_skips_the_same_tree_and_reruns_after_an_edit(
 
     first = _run(cover_files(workdir, ['alpha.py']))
     second = _run(cover_files(workdir, ['alpha.py']))
-    assert first.reason == 'ran'
+    assert first.reason == 'passed'
     assert second.reason == 'memo'
     assert len(calls) == 1
 
@@ -214,7 +218,7 @@ def test_the_session_memo_skips_the_same_tree_and_reruns_after_an_edit(
         encoding='utf-8',
     )
     third = _run(cover_files(workdir, ['alpha.py']))
-    assert third.reason == 'ran'
+    assert third.reason == 'passed'
     assert len(calls) == 2
 
 
@@ -247,19 +251,27 @@ def _edited_toolset():
     def edit_file(path: str) -> str:
         return f'edited {path}'
 
-    return FunctionToolset([edit_file])
+    def read_file(path: str) -> str:
+        return f'contents of {path}'
+
+    return FunctionToolset([edit_file, read_file])
 
 
-def test_the_covering_seam_appends_the_report_to_an_edited_result(
+def test_the_covering_seam_appends_the_report_to_the_next_tool_call(
         tmp_path, monkeypatch):
     workdir = _seed(tmp_path)
-    _fake_runner(monkeypatch, _Captured(code=0, stdout='1 passed'))
+    calls = _fake_runner(monkeypatch, _Captured(code=0, stdout='1 passed'))
 
     wrapped = covering_toolset([_edited_toolset()], workdir)
     assert isinstance(wrapped, CoveringToolset)
-    result = _run(_call(wrapped, 'edit_file', path='alpha.py'))
+    edited = _run(_call(wrapped, 'edit_file', path='alpha.py'))
 
-    assert 'edited alpha.py' in result
+    assert edited == 'edited alpha.py'  # the edit itself runs nothing
+    assert calls == []
+
+    result = _run(_call(wrapped, 'read_file', path='alpha.py'))
+
+    assert 'contents of alpha.py' in result
     assert 'tests/test_alpha.py' in result
 
 
@@ -268,9 +280,9 @@ def test_the_covering_seam_surfaces_a_failing_node_id(tmp_path, monkeypatch):
     _fake_runner(monkeypatch, _Captured(code=1, stdout=RED_STDOUT))
 
     wrapped = covering_toolset([_edited_toolset()], workdir)
-    result = _run(_call(wrapped, 'edit_file', path='alpha.py'))
+    _run(_call(wrapped, 'edit_file', path='alpha.py'))
+    result = _run(_call(wrapped, 'read_file', path='alpha.py'))
 
-    assert 'edited alpha.py' in result
     assert 'tests/test_alpha.py::test_add' in result
 
 
@@ -422,11 +434,12 @@ def test_the_nearest_tests_run_first_and_the_rest_are_left_for_the_full_run(
 
     ran = calls[0]
     assert report.tests[0] == 'tests/test_alpha.py'  # the direct test leads
-    assert len(report.tests) == covering.COVER_MAX_TEST_FILES
-    # argv: interpreter, -m, pytest, -q, then one path per test run
-    assert len(ran) == 4 + covering.COVER_MAX_TEST_FILES
+    # no file ever timed: 6 s assumed each, so the 30 s budget pays for 5
+    assert len(report.tests) == 5
+    # argv: interpreter, -m, pytest, -q, then the one path this call runs
+    assert len(ran) == 4 + 1
     assert 'tests/test_alpha.py' in ran
-    assert len(report.left_for_full_run) == 13 - covering.COVER_MAX_TEST_FILES
+    assert len(report.left_for_full_run) == 13 - 5
     assert not set(report.left_for_full_run) & set(report.tests)
     text = report.render()
     assert 'left for the full run' in text
@@ -498,6 +511,9 @@ def test_a_new_covering_test_refreshes_the_left_for_full_run_list(
         'from alpha import add\n', encoding='utf-8')
     second = _run(cover_files(workdir, ['alpha.py']))
 
-    assert len(first.left_for_full_run) == 5  # 15 covering tests - 10 run
-    assert len(second.left_for_full_run) == 6
-    assert len(calls) == 2, 'the memo answered a test list it had not seen'
+    # 15 covering tests, none ever timed: 6 s assumed each, 30 s budget -> 5 run
+    assert len(first.tests) == 5
+    assert len(first.left_for_full_run) == 10
+    later = set(second.tests) | set(second.left_for_full_run)
+    assert 'tests/test_more14.py' in later
+    assert len(calls) > 1, 'the memo answered a test list it had not seen'
