@@ -49,6 +49,7 @@ from codingdude.approvals import ApprovalPolicy
 from codingdude.archlint import ArchLint, build_archlint_toolset
 from codingdude.artifacts import ArtifactStore, build_artifacts_toolset
 from codingdude.ast_tools import build_ast_toolset
+from codingdude.check_code import build_check_toolset
 from codingdude.config import Config, ThinkingSetting
 from codingdude.db import Database
 from codingdude.deadcode import build_deadcode_toolset
@@ -112,6 +113,8 @@ class PluginContext:
     # R93-A: per-run delegated-spend ledger, so the run's own usage row is
     # charged the remainder (see delegation.DelegatedSpend). None = unwired.
     spend_ledger: object | None = None
+    # R111 DE-9 (#486): the run a delegation outcome belongs to.
+    run_id: str | None = None
     # R111 DE-3 (REQ-12): how many delegation hops deep this assembly is.
     # 0 for a main-agent run; `delegate` refuses at MAX_DEPTH rather than
     # relying on the delegation toolset never being handed to a child.
@@ -119,6 +122,8 @@ class PluginContext:
     # #296 DE-2: the resolved main run model — the evaluator's fallback slot
     # (chain: subagent → main; the registry re-points in #299).
     main_model: Model | None = None
+    # A function profile's model by name, with the configured backup behind it.
+    model_resolver: Callable[[str], Model] | None = None
     # Per-server MCP pre-flight results, populated by build_all: the raw
     # material for the engine's `## MCP Status` instructions block.
     mcp_health: list[dict] = field(default_factory=list)
@@ -182,6 +187,34 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             ),
         ])
 
+    # #296 DE-2: the evaluator pass — a read-only fresh-session grader.
+    # DE-7a (#298): the evaluator staffs from its registry profile
+    # ([models.functions.evaluator]) when configured; otherwise the
+    # subagent→main chain (None when neither slot resolves, and every
+    # trigger then skips with an honest note instead of grading).
+    from codingdude.evaluator import (
+        WorkEvaluator,
+        resolve_evaluator_from_config,
+        resolve_evaluator_model,
+    )
+
+    profile_model, profile_thinking = resolve_evaluator_from_config(
+        ctx.config, ctx.model_resolver)
+    evaluator_model = profile_model or resolve_evaluator_model(
+        ctx.subagent_model, getattr(ctx, 'main_model', None))
+    evaluator_thinking = (
+        profile_thinking if profile_model is not None else ctx.thinking)
+    evaluator = (
+        WorkEvaluator(
+            db=ctx.db, workdir=ctx.workdir, model=evaluator_model,
+            thinking=evaluator_thinking,
+            delegation_config=ctx.config.delegation,
+            db_session=ctx.session_id,
+            models=ctx.config.models,
+        )
+        if evaluator_model is not None else None
+    )
+
     thinking_setting = ctx.thinking
     if ctx.subagent_model is not None:
         toolsets.append(build_delegation_toolset(
@@ -191,8 +224,13 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             approvals=ctx.approvals,
             # DE-7a (#298): function profiles staff delegate sessions
             config=ctx.config,
+            model_resolver=ctx.model_resolver,
             spend_ledger=ctx.spend_ledger,
             depth=ctx.delegation_depth,
+            # R111 DE-8 (#485): what a fan-out assembled is graded by the same
+            # fresh read-only evaluator that grades tickets.
+            grader=evaluator,
+            run_id=ctx.run_id,
         ))
 
     toolsets.append(build_web_toolset())
@@ -225,6 +263,7 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     toolsets.append(build_knip_toolset(ctx.workdir))
     toolsets.append(build_ci_toolset(ctx.workdir))
     toolsets.append(build_audit_toolset(ctx.workdir))
+    toolsets.append(build_check_toolset(ctx.workdir))
     # M11: these were implemented but never attached. rename_symbol is a
     # scripted file edit (same capability class as the edit tools);
     # worktree_merge is gated inside the toolset like other main-tree
@@ -264,9 +303,17 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
             ctx.workdir, SemanticIndex(ctx.embedder, ctx.db),
         ))
 
+    # The plan review thinks at the evaluator's own level when it has one.
+    from codingdude.config import parse_thinking
+
+    reviewer = ctx.config.models.functions.get('evaluator')
     toolsets.append(build_planning_toolset(
         ctx.db, ctx.session_id, ctx.approvals, ctx.emitter,
-        review_model=ctx.review_model, thinking=thinking_setting,
+        review_model=ctx.review_model,
+        thinking=(
+            parse_thinking(reviewer.thinking)
+            if reviewer is not None and reviewer.thinking
+            else thinking_setting),
         models=ctx.config.models,
     ))
 
@@ -284,46 +331,18 @@ async def build_all(ctx: PluginContext) -> list[AbstractToolset]:
     toolsets.append(
         build_project_notes_toolset(ProjectNoteStore(ctx.db), str(ctx.workdir))
     )
-    toolsets.append(build_roadmap_toolset(RoadmapStore(ctx.db), str(ctx.workdir), session_id=ctx.session_id))
+    toolsets.append(build_roadmap_toolset(
+        RoadmapStore(ctx.db), str(ctx.workdir), session_id=ctx.session_id,
+        approvals=ctx.approvals))
     toolsets.append(build_references_toolset(ctx.db, ctx.workdir))
 
     from codingdude.research import build_research_toolset
 
     toolsets.append(build_research_toolset(ctx.workdir))
     toolsets.append(build_artifacts_toolset(ctx.db, ctx.session_id))
-    # #296 DE-2: the evaluator pass — a read-only fresh-session grader.
-    # DE-7a (#298): the evaluator staffs from its registry profile
-    # ([models.functions.evaluator]) when configured; otherwise the
-    # subagent→main chain (None when neither slot resolves, and every
-    # trigger then skips with an honest note instead of grading).
-    from codingdude.evaluator import (
-        WorkEvaluator,
-        resolve_evaluator_from_config,
-        resolve_evaluator_model,
-    )
-
-    profile_model, profile_thinking = resolve_evaluator_from_config(
-        ctx.config)
-    evaluator_model = profile_model or resolve_evaluator_model(
-        ctx.subagent_model, getattr(ctx, 'main_model', None))
-    evaluator_thinking = (
-        profile_thinking if profile_model is not None else ctx.thinking)
-    evaluator = (
-        WorkEvaluator(
-            db=ctx.db, workdir=ctx.workdir, model=evaluator_model,
-            thinking=evaluator_thinking,
-            delegation_config=ctx.config.delegation,
-            db_session=ctx.session_id,
-            models=ctx.config.models,
-        )
-        if evaluator_model is not None else None
-    )
     toolsets.append(build_execution_toolset(
         ExecutionStore(ctx.db, str(ctx.workdir)), ctx.session_id,
         evaluator=evaluator,
-        # #300 DE-6: the evaluator blocks release in long-run modes.
-        evaluator_blocking=getattr(
-            ctx.approvals, 'mode', None) is not None,
         approvals=ctx.approvals,
     ))
 

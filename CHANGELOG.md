@@ -2,7 +2,187 @@
 
 ## Unreleased
 
+### Settings
+
+- **Settings replaces the Config panel**: one line says whether CodingDude is
+  ready and where messages go, models are picked by name from what is connected,
+  and every choice saves at once with Undo. Model servers on this computer are
+  found for you and need no key; they used to be reported as "no key" and never
+  listed their models.
+- **A model and a thinking level for each function**, side by side. Changing a
+  model never rewrites a saved level; when the model does not offer it, the row
+  says what is used instead. Settings warns when the jobs name more than one
+  model on this computer.
+- **The Reviewer uses its own model everywhere**: the branch review and the plan
+  review ran on the helper model whatever `[models.functions.evaluator]` said,
+  and an evaluator with only a thinking level was ignored.
+
+### Fixed
+
+- **Code tools work in every language they list.** `find_definition` finds Go
+  types, code inside C# and C++ namespaces, C typedefs, arrow functions,
+  interfaces and enums; `find_references` covers PHP and shell and no longer
+  lists the definition as a use. The language list and `rename_symbol` say what
+  they leave out.
+- **The dependency audit runs**: it finds npm and pip-audit on Windows, which it
+  called "not installed", and checks your project's packages.
+- **Agents and subagents can ask for a call graph and the impact of a change**,
+  and the main agent has `check_code`, which runs the linter and type checker
+  your project is set up for.
+- **An edit that breaks a file's syntax says so**, in every supported language.
+- **One answer thinks for at most 8,000 tokens on a model on this computer**, then
+  it is asked again without thinking. `[models] max_thinking_tokens` changes the
+  limit, 0 turns it off. Hosted models have none unless you set it.
+- **A search pattern that is no valid expression goes back to the model** instead
+  of ending the run.
+- **Subagents that write code work on your files as they are now**, uncommitted
+  changes included, and edit with the same tools as the main agent instead of
+  shell scripts that could rewrite a file's line endings. An edit outside their
+  task is refused on the spot.
+- **Every subagent can look up where something is defined and used**, in its own
+  copy of the project, and so can the evaluator and the reviewer. The two lookups
+  took 11 to 21 seconds in this project and now take under one.
+- **ruff checks what a subagent changed**, in projects that use ruff. New findings
+  go back to it once; what it leaves is named in the result.
+- **An evaluator that ran out of steps judges what it has read.** Its last question
+  went out without the ticket, the change or anything it had looked at, so it
+  answered "needs work, nothing was provided". It now keeps all of that.
+- **The question before a fan-out names its price**: about how many tokens and
+  minutes the subagents will take, going by earlier ones on the same model.
+- **The backup model covers every job**: a helper, specialist, evaluator or
+  reviewer whose model does not answer goes on with the backup you chose in
+  Settings, and the chat names both models. Before, only your main model had one.
+  "No backup" now holds for every job.
+- **The architecture map shows your own code (#257)**: folders above 40 files,
+  readable, and in a quarter of the time. It says "Loading…" instead of "No
+  source files yet" while it works.
+- **Chat and approval cards (#256, #257)**: wide code scrolls inside its message,
+  "Revert" and "Approve all matching" are easy to see, and long commands wrap.
+- **Archived memories get a summary written by a model (#338)**: what a chain of
+  thought concluded, whether a tool call worked and what came out. Only a model
+  on this computer writes them, right after a run while it is still loaded, and
+  it stops when you start something. The original stays as it was, and an entry
+  without a summary keeps the cut-down text it had.
+- **A ticket closes on the evaluator's PASS or on your word (R111)**: before, the
+  evaluator's "needs work" was shown and the ticket closed anyway, and marking it
+  done on the board skipped the evaluator altogether. Now its findings go back to
+  the agent. When it gives no verdict, or has said no three times, you get a card
+  to close the ticket or keep it open. The Planning panel shows what the
+  evaluator said and offers "Close anyway". No switch, `--yolo` included, answers
+  for you, and an override is kept on the ticket's record.
+- **The evaluator grades the work since the ticket was claimed**: it was shown
+  only uncommitted changes, so committed work looked like no work. A grader that
+  runs out of reads is asked for its verdict instead of ending in silence.
+- **A change that leaves other files unable to load is repaired first (R111)**:
+  after every run the project's Python is read, without running it and without a
+  model. An import of something that is gone goes back to the agent, twice at
+  most; what is still broken is shown under the answer. A group of subagents is
+  not accepted while anything it touched off no longer loads. Ticket 374's four
+  correct edits broke a fifth file, and two of four models called it done.
+- **The main agent checks its work with the project's quick check**: it is told
+  to run `[fleet].gate`, or the tests that cover what it changed, and to leave
+  the whole suite for when a user asks or a push needs it. One measured run had
+  working code after 758 s and waited for the suite until its 1,500 s limit.
+- **Local context overruns**: `Model token limit (N) exceeded before any
+  response was generated` was a runaway thinking loop, not a full window. A run
+  that hits it is now retried once with thinking off and its history intact,
+  `max_tokens` never exceeds the completion cap the endpoint advertises, the
+  token estimate is corrected from the prompt size the provider reports, and
+  magnitude's overflow wording is parsed for both of its numbers.
+- **`off` now turns thinking off**: the setting was dropped before the request,
+  and a model that thinks by default (the local gemma) went on thinking. One
+  module, `capabilities.py`, decides what every agent sends and how much answer
+  room a thinking model gets; fix-loop retries follow the configured level too.
+- **A long turn is trimmed before it is refused**: trimming waited for 80% of
+  the history budget, while a model with a 32k answer was refused as soon as
+  that room was gone, 73% into a 131k window. Trimming now starts at whichever
+  comes first.
+- **A coding subagent starts with the project's locked packages installed**, so
+  a gate such as `uv run --no-sync pytest` works in its worktree. They come
+  from a store on the project's own drive, where uv links instead of copying.
+  Its folder goes when it ends: git left 13,550 files behind on a path past 260
+  characters.
+- **A local request that times out is no longer sent three times**: the OpenAI
+  client's own resends are off for loopback endpoints, and the wait grows with
+  the prompt (300 s to 900 s), since a 200k-token prompt can take six minutes to
+  read.
+
+### Changed
+
+- **Models are described by the platform that serves them**: context window,
+  output cap and thinking modes are read from each configured provider's
+  `/models` at run start, cloud providers included, for the lineup, the per-role
+  models and a model picked for one run. Settings in `config.toml` still win;
+  the built-in tables only fill gaps. DeepSeek V4/flash is now 1M in that table.
+- **Each model gets its own full window**: a run is budgeted for the model that
+  answers first, not the smallest one in the failover chain. A fallback with a
+  smaller window trims the request itself (`failover_fit.py`). Set
+  `models.context_limits` to use less of a large window.
+- **Switching to a smaller model** plans with the measured token correction from
+  the first request, summarises from both ends of the old conversation (48,000
+  characters, was the first 8,000), and carries on if the summary fails.
+
+- **The chat says when a run changed no files (R111)**: "This run changed no
+  files." under the answer, by git's account and not the model's. Without git,
+  and for a long run on its own branch, nothing is shown.
+
+- **An answer that only repeats itself is stopped within seconds (R111)**: once
+  the last 2,000 characters are one short fragment, the answer is cut off and
+  asked for once more, for the main agent and for subagents. Subagents stream
+  their answers now. The local gemma-4-12B wrote ` /c` for 372 s before this.
+
+- **Subagents of a group prove their work with the project's own gate (R111)**:
+  the main agent could hand them the whole test suite, which never fitted the
+  300 s one command gets. On ticket 374 three quarters of two runs went on
+  suites that were cut off and started again. A command out of time now says
+  that running it again will not help.
+
+- **A subagent's command of several lines runs to its end on Windows (R111)**:
+  cmd.exe stopped at the first newline and still reported `exit 0`, so a script
+  did nothing and said it had. Subagents, sandboxes and gates now use the main
+  agent's shell, Git Bash. A `[fleet].gate` has to be a bash command.
+
+- **A stuck subagent no longer holds up its group (R111)**: a subagent answer
+  that takes over 300 s, or thinks until its allowance is gone, is stopped, and
+  the subagent continues once from the same point with thinking off. A second one
+  ends that subagent alone. Before, the OpenAI client resent the timed-out
+  request twice by itself, so one runaway could hold its place for 900 s. The
+  reviewer of a fan-out recovers the same way.
+
 ### Added
+
+- **`tools/fanout_probe.py` measures a fan-out against doing the ticket serially
+  (#487, R111)**. First result, in the roadmap: the main agent's context grew by
+  1,475 tokens instead of 10,252, the work took 494 s instead of 200 s, and two
+  repeats did not finish in 15 minutes on the local model.
+
+- **An archived memory says how much its digest kept**: every entry carries a
+  `lossy` flag and a `compaction_ratio`, and `recall` marks the digests that were
+  cut. The original is still kept in full.
+
+- **What became of each delegation is recorded (#486, R111)**: profile, model,
+  cost and whether the change survived validation, with every refusal named from a
+  closed list of eight reasons. A profile refused three times in a row is called
+  out. `[delegation] max_parallel` (1 to 4, default 2) caps a fan-out and is
+  priced into its quote.
+
+- **A fan-out is graded by a reviewer that built none of it (#485, R111)**: after
+  the changes have landed, a fresh read-only session compares what each subagent
+  claimed with the assembled diff. Its NEEDS_WORK, or its silence, marks the
+  change NOT ACCEPTED and names the findings.
+
+- **One plan, several subagents, one change back (#484, R111)**: `delegate_many`
+  runs a `plan_fanout` plan in parallel, each subagent in its own worktree and
+  limited to its own files. Their changes then land one at a time behind the
+  gate, so the one that turns the tree red is named and only it is taken back
+  out. The answer is a single summary with the evidence and the price.
+
+- **A subagent's change is proved before it is kept (#483, R111)**: applying a
+  delegation now runs the project's gate over it (`[fleet].gate` in
+  `.codingdude.toml`, else the brief's acceptance command, else the project's
+  test command), re-runs what the subagent claimed where that is safe, and takes
+  the change back out if either fails, naming the claim that did not hold.
+  Claims nobody re-ran are listed as such.
 
 - **The map authors its own inputs (#376, R103)**: floorplan cannot know what a
   part of the codebase is for, so it expects three authored files ? and until now
@@ -94,6 +274,20 @@
   matched no file, which is the only signal that the authored input is wrong.
 
 ### Fixed
+
+- **`/health` no longer calls a current UI bundle stale**: `ui.stale` was true
+  after any commit, even one that did not touch the UI. It now compares only what
+  the bundle is built from.
+
+- **A returned subagent change can be applied at all (#483, R111)**: the patch
+  lost its final newline on the way back, which git rejects as corrupt. It now
+  arrives byte for byte, including work the subagent staged or committed.
+
+- **Stopping a command always finishes, and is recorded (#494, R115)**: a
+  cancelled command stayed listed as running forever, and a failed `taskkill`
+  left the timeout path waiting for an exit nobody had caused. Both paths now
+  share one teardown that ends in an observed exit. The flaky kill tests were
+  misreading dead processes as alive; they now ask whether the process exited.
 
 - **The build stamp now speaks about the UI, and a bundle that predates the
   running commit says so (#382, R104)**: `gitSha()` ran `git status --porcelain`

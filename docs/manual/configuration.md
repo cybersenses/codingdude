@@ -13,12 +13,12 @@ is either a built-in (`deepseek`, `zai`, `openai`, `anthropic`, `google`,
 `github`, `groq`, `mistral`, `ollama`, `bedrock`) or any name you define
 under `[providers.<name>]`.
 
-In the Settings tab's model lineup, **Fetch model list** queries each
-configured OpenAI-compatible provider live and turns its model ids into
-datalist suggestions (`provider:model-id`), so you can pick instead of
-typing from memory. Native providers (anthropic, google) have no
-OpenAI-compatible listing endpoint — their fields stay free-text. The
-fetch is read-only; typing a literal id always still works.
+You rarely need to type one. The **Settings** panel lists the models of every
+connection you have, by plain name, and writes the `provider:model` name for
+you. Model servers on this computer (Ollama, LM Studio, Magnitude, llama.cpp,
+vLLM) are found by **Add a connection** and need no key. Native providers
+(anthropic, google) have no OpenAI-compatible listing endpoint, so for those
+you type the model id.
 
 ## Worked examples
 
@@ -55,8 +55,8 @@ thinking = "low"
 Despite the name, `fallback_base_url` routes **every** `zai:` binding
 (`main`, `subagent` and `fallback`) to that endpoint — so one coding-plan
 key works everywhere. If `fallback` is a `zai:` model and
-`fallback_base_url` is unset, the Config panel warns you; the key
-verification smoke test also uses the endpoint.
+`fallback_base_url` is unset, Settings warns you; the key check also uses
+the endpoint.
 
 ### 3. A custom OpenAI-compatible provider (OpenRouter)
 
@@ -99,8 +99,9 @@ endpoints must be `https://`.
 - Storing a key in `config.toml` is convenient (it is `setdefault`-ed into
   the environment at load); it is displayed back only as *presence*, never
   as text, in the UI and API.
-- **Verify keys** in the Config panel sends one minimal request per
-  provider. For GitHub it checks `api.github.com/user`; for chat providers
+- **Check again** on a connection in Settings tests that connection only, with one
+  minimal request. A keyless server on this computer is asked for its model
+  list instead, so checking it never starts a generation. For GitHub it checks `api.github.com/user`; for chat providers
   any of HTTP 200/400/404 counts as *authenticated* (a 400 just means the
   smoke model name isn't on your plan).
 
@@ -112,7 +113,7 @@ endpoints must be `https://`.
 |---|---|---|
 | `main` | `deepseek:deepseek-v4-pro` | primary agent loop |
 | `subagent` | `deepseek:deepseek-v4-flash` | delegated sub-agents |
-| `fallback` | `zai:glm-5.3` | automatic failover when the main model errors |
+| `fallback` | `zai:glm-5.3` | takes over when a model errors: yours, a helper's, a specialist's or the evaluator's; the chat says when. Memory notes and images have no backup |
 | `fallback_base_url` | *(unset)* | endpoint override — see example 2; applies to all `zai:` bindings |
 | `vision` | *(unset)* | vision-capable model for image input; unset disables image input |
 | `thinking` | *(unset)* | reasoning depth for models that support it: `minimal`–`xhigh`, or `off` |
@@ -127,6 +128,7 @@ endpoints must be `https://`.
 | `request_limit` | `500` | max model requests per run (the library default of 50 is too low for agentic sessions) |
 | `max_cost_usd` | *(unset)* | hard USD ceiling applied to **each `agent.run()`** in a run — see [Run ceilings](#run-ceilings) |
 | `max_total_tokens` | *(unset)* | hard token ceiling applied to **each `agent.run()`** in a run |
+| `max_thinking_tokens` | *(unset)* | tokens one answer may think for before it is asked again without thinking. Unset: 8,000 for a model on this computer, no limit for a hosted one. `0` = no limit |
 | `pricing` | *(unset)* | cost rates — see [pricing](#pricing) |
 
 ### Run ceilings
@@ -138,7 +140,7 @@ request and raises, so the call is refused rather than narrated afterwards. They
 apply to **every `agent.run()` inside the run** — the main loop, the fix loop, the
 claims retry, the evaluator, the planning reviewer, the summariser, memory
 extraction, the claims auditor and the vision inspector — not just the main loop. Both are unset by
-default, so an unconfigured install behaves exactly as before. The Config panel
+default, so an unconfigured install behaves exactly as before. Settings
 carries both keys through a save unchanged, but has no input for them yet — set
 them in `config.toml`.
 
@@ -249,6 +251,7 @@ default = "bash"        # or "powershell"
 [delegation]            # how much MORE one `delegate` call may spend
 max_requests = 40
 # max_cost_usd = 1.00   # unset = no cost ceiling (a ceiling, enforced, not a note)
+max_parallel = 2        # sub-agents one fan-out runs at a time, 1 to 4
 
 [planning]
 github_mirror = true    # mirror tickets/roadmap items to GitHub issues via gh
@@ -263,6 +266,11 @@ it is a ceiling, not a receipt — the call is refused before the money goes out
 and the abort message names the limit that fired. Delegated requests and tokens
 count against the run that caused them — they appear in the run's usage and its
 limits.
+
+`max_parallel` caps how many sub-agents of one `delegate_many` run at the same
+time. It is priced into the quote as `waves`: four pieces of work at the default
+of 2 take two rounds. With a local model server, set it to the number of
+requests the server can really serve at once.
 
 ### `[trace]`
 
@@ -511,8 +519,15 @@ model = "zai:glm-5.3"
 thinking = "xhigh"
 ```
 
-The recommended setup (also shown in the Config panel; guidance, not a
-hidden mode):
+In Settings these are the rows under **Functions** (`evaluator` is shown as
+**Reviewer**), each with its own model and thinking level. The evaluator's
+model and level cover work grading, the branch review and the plan review. With
+only `thinking` set, it runs on the `subagent` model at that level.
+
+A level the model does not offer stays saved: the row shows what the model uses
+instead, and the saved level applies again once a model supports it.
+
+The recommended setup (guidance, not a hidden mode):
 
 | Function | Staffs | Recommended setup |
 |---|---|---|
@@ -603,7 +618,7 @@ publish/promotion rules are unchanged.
 
 A `.codingdude.toml` in the project workdir overrides the global config for
 sessions in that project. Currently supported: `shell`, a `[models]`
-overlay, and `[kickoff]` prompts. The models overlay is a **field-wise
+overlay, `[fleet]`, and `[kickoff]` prompts. The models overlay is a **field-wise
 merge** — only keys you set win — and it is validated; an invalid override
 logs a warning and the global lineup is used unchanged.
 
@@ -614,6 +629,9 @@ shell = "powershell"
 [models]
 main = "openrouter:anthropic/claude-sonnet-4"   # this project only
 
+[fleet]
+gate = "uv run pytest -q"   # must pass after each sub-agent's change is applied
+
 [kickoff]
 existing = """
 Our pipeline: plan first, open a GitHub issue, implement, run
@@ -621,6 +639,14 @@ Our pipeline: plan first, open a GitHub issue, implement, run
 Never push without an explicit "push" from me.
 """
 ```
+
+### The fleet gate
+
+`[fleet] gate` is the command that must exit 0 after each delegated change is
+applied; if it does not, that change is taken back out. Without one, CodingDude
+uses the check the delegation itself names, then `gates.bat`, `uv run pytest -q`
+or `npm test`, whichever the project has. A project with none of these cannot
+accept delegated changes.
 
 ### Kickoff prompts
 
@@ -652,14 +678,20 @@ pricing = { deepseek-v4-pro = { input = 0.27, output = 1.1 } }
 Substring matching means one entry can cover a model family (e.g. key
 `glm-5` matches `glm-5.3` and `glm-5.3-flash`).
 
-## The Config panel's save semantics
+## How Settings saves
 
 Worth knowing because it prevents accidents:
 
-- Saving the lineup is a **merge**: only fields you changed are written; an
+- Every choice saves at once, and **Undo** puts back exactly what was there.
+- "Same as your model" is not a separate setting: a job follows your model when
+  both name the same model. Changing your model moves the jobs that matched it
+  and leaves the others, and every thinking level, alone.
+- "No backup" stores the main model as `fallback`; a fallback equal to the main
+  model is never tried a second time.
+- Saving is a **merge**: only fields you changed are written; an
   explicit clear is required to empty one. A partial save can never wipe
   `fallback_base_url` (the classic way to silently break a coding-plan key).
-- Stored keys round-trip as a sentinel ("set"); saving the panel verbatim
+- Stored keys round-trip as a sentinel ("set"); saving Settings unchanged
   cannot overwrite a real key with the placeholder.
 - A payload that fails validation is rejected before any write — a bad save
   cannot brick the next boot.

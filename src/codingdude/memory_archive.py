@@ -38,6 +38,23 @@ from .db import utc_now_iso as _now
 _SOURCES = ('history', 'memory')
 
 
+def _with_fidelity(entry: dict) -> dict:
+    """What the digest kept of the original (issue 338, rule 4).
+
+    Derived from the row, so entries archived before this existed carry it too.
+    `lossy` is about the digest alone: the original is always kept, and `open`
+    returns it. Folding whitespace is not a loss. The ratio is None when the
+    writer did not measure the tokens.
+    """
+    before, after = entry.get('tokens_before'), entry.get('tokens_after')
+    return {
+        **entry,
+        'lossy': ' '.join(entry['original'].split()) != entry['digest'],
+        'compaction_ratio': (round(after / before, 3)
+                             if before and after is not None else None),
+    }
+
+
 class MemoryArchiveStore:
     """SQLite-backed archive of compacted memories (R107)."""
 
@@ -149,7 +166,7 @@ class MemoryArchiveStore:
             ranked = [r for r in ranked if score(r)[0] > 0]
         hits = []
         for row in ranked[:limit]:
-            hit = dict(row)
+            hit = _with_fidelity(dict(row))
             hit.pop('original', None)
             hits.append(hit)
         return hits
@@ -158,7 +175,7 @@ class MemoryArchiveStore:
         """The whole archive, newest first - what an empty query returns."""
         return self._db._conn.execute(
             'SELECT id, source, kind, subject, digest, original, workdir,'
-            ' created_at'
+            ' tokens_before, tokens_after, digest_by, created_at'
             ' FROM memory_archive ORDER BY created_at DESC, id DESC'
         ).fetchall()
 
@@ -178,7 +195,7 @@ class MemoryArchiveStore:
             return []
         return self._db._conn.execute(
             'SELECT id, source, kind, subject, digest, original, workdir,'
-            ' created_at'
+            ' tokens_before, tokens_after, digest_by, created_at'
             ' FROM memory_archive'
             ' WHERE id IN (SELECT rowid FROM memory_archive_fts'
             '               WHERE memory_archive_fts MATCH ?)'
@@ -192,7 +209,32 @@ class MemoryArchiveStore:
         row = self._db._conn.execute(
             'SELECT * FROM memory_archive WHERE id = ?', (archive_id,)
         ).fetchone()
-        return dict(row) if row is not None else None
+        return _with_fidelity(dict(row)) if row is not None else None
+
+    def without_summary(self, kinds: tuple[str, ...], min_chars: int,
+                        limit: int) -> list[dict]:
+        """The newest entries whose digest no model has written or declined."""
+        return [dict(r) for r in self._db._conn.execute(
+            'SELECT id, kind, original FROM memory_archive'
+            f" WHERE digest_by IS NULL AND kind IN ({','.join('?' * len(kinds))})"
+            '   AND length(original) >= ? ORDER BY id DESC LIMIT ?',
+            (*kinds, min_chars, limit)).fetchall()]
+
+    def replace_digest(self, archive_id: int, subject: str, digest: str,
+                       *, by: str) -> None:
+        """A better digest for the same memory. The original has no such method."""
+        from .context import CHARS_PER_TOKEN
+
+        self._db._conn.execute(
+            'UPDATE memory_archive SET subject = ?, digest = ?, digest_by = ?,'
+            ' tokens_after = ? WHERE id = ?',
+            (subject[:80], digest, by, len(digest) // CHARS_PER_TOKEN, archive_id))
+        self._db._conn.commit()
+
+    def set_digest_by(self, archive_id: int, by: str) -> None:
+        self._db._conn.execute(
+            'UPDATE memory_archive SET digest_by = ? WHERE id = ?', (by, archive_id))
+        self._db._conn.commit()
 
     def pending(self, limit: int = 50) -> list[dict]:
         """The memory-source backlog: newest-first `memory` rows that have no
@@ -234,6 +276,14 @@ def build_archive_toolset(archive: MemoryArchiveStore,
     injection.
     """
 
+    def _cut(hit: dict) -> str:
+        if not hit['lossy']:
+            return ''
+        if hit.get('digest_by') not in (None, 'plain'):
+            return ' (summary)'
+        ratio = hit['compaction_ratio']
+        return ' (cut)' if ratio is None else f' (cut to {ratio:.0%})'
+
     def recall(query: str, kind: str | None = None, limit: int = 10) -> str:
         """Search the memory archive for memories compacted out of the conversation.
 
@@ -246,7 +296,7 @@ def build_archive_toolset(archive: MemoryArchiveStore,
         if not hits:
             return f'no archived memory matches {query!r}'
         lines = [
-            f"- #{h['id']} [{h['kind']}] {h['subject']} | {h['digest']}"
+            f"- #{h['id']} [{h['kind']}] {h['subject']} | {h['digest']}{_cut(h)}"
             for h in hits
         ]
         return ('archived memories (digests - open_archive(id) for the original):\n'

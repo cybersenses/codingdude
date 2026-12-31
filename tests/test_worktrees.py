@@ -186,3 +186,23 @@ async def test_create_gated_headless_aborts(repo):
     toolset = build_worktree_toolset(repo, approvals=ApprovalPolicy())
     with pytest.raises(GateRequired):
         await toolset.tools['worktree_create'].function(name='m3')
+
+
+def test_remove_worktree_takes_the_files_git_leaves_behind(repo):
+    """Git for Windows gives up on a path past 260 characters, after it has
+    forgotten the worktree: a subagent's 13,550 installed files stayed."""
+    import os
+
+    from codingdude.worktrees import create_worktree, remove_worktree
+
+    path = create_worktree(repo, 'deep')
+    deep = str(path.resolve() / '.venv' / ('d' * 120) / ('e' * 120))
+    if os.name == 'nt':
+        deep = '\\\\?\\' + deep
+    os.makedirs(deep)
+    with open(os.path.join(deep, 'long.py'), 'w', encoding='utf-8') as f:
+        f.write('x = 1\n')
+
+    remove_worktree(repo, 'deep')
+
+    assert not path.exists()

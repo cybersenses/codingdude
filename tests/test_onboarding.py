@@ -79,6 +79,18 @@ def test_instructions_skip_onboarding_when_recorded(db, tmp_path, monkeypatch):
     assert 'Project onboarding' not in text
 
 
+def test_instructions_say_which_check_to_run(db, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    from codingdude.guidance import checks_block
+    from codingdude.run_pipeline import PromptAssembler
+
+    text = PromptAssembler().instructions(
+        _services_stub(db, tmp_path), tmp_path, 'do the thing',
+        _empty_registry(), MemoryStore(db), embedder=None,
+    )
+    assert checks_block(tmp_path) in text
+
+
 def test_builtin_ticket_directive_always_present(db, tmp_path):
     """The standing 'tracked item before non-trivial work' rule ships built-in,
     even with no DIRECTIVES.md or AGENT.md on disk."""

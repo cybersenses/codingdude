@@ -29,7 +29,7 @@ import { groupEventsByRun, pickRunId } from '../runs'
 import { buildSpans } from '../waterfall'
 import { buildTour } from '../tour'
 import { buildDesignDocPrompt } from '../designdoc'
-import { callgraphMermaid, graphView, hasGraphFor } from '../callgraph'
+import { archView, callgraphMermaid, graphView, hasGraphFor } from '../callgraph'
 import { cfgMermaid } from '../cfgView'
 import { buildRepoQuestionPrompt } from '../repoqa'
 import { structureRows } from '../structure'
@@ -37,6 +37,7 @@ import { Mermaid } from '../ui.jsx'
 import { useSessionData } from '../store/sessionData'
 import { SPAN_KIND_COLOR, groupSpansByTrace, spanKind } from '../otelView'
 import { errMsg } from '../pollErrors'
+import { resolveModelSend } from '../modelpick'
 import { MEMORY_LIMIT } from '../limits'
 import { Terminal } from '../panels/dock/Terminal.jsx'
 import { Notes } from '../panels/dock/Notes.jsx'
@@ -49,7 +50,7 @@ import { Artifacts } from '../panels/dock/Artifacts.jsx'
 import { Map as ArchitectureMap } from '../panels/dock/Map.jsx'
 import { Planning } from '../panels/dock/Planning.jsx'
 import { Standards } from '../panels/dock/Standards.jsx'
-import { ModelsConfig } from '../panels/dock/ModelsConfig.jsx'
+import { Settings } from '../panels/settings/Settings.jsx'
 import { DiffPanel } from '../panels/dock/Diff.jsx'
 
 // Shared shell access: { store, sessionId, workdir, activePath, onAsk }.
@@ -634,23 +635,30 @@ export function ProcessesPanel() {
 }
 
 // ---------------------------------------------------------------------------
-// Config (ModelsConfig keeps a local draft; store is the load path)
+// Settings (each choice saves itself; store is the load path)
 // ---------------------------------------------------------------------------
 
 export function ConfigPanel() {
-  const { store } = useShell()
+  const { store, prompt } = useShell()
   const snap = useSessionData(store, 'config', null)
-  // ModelsConfig mutates through setData; a local mirror keeps its contract
-  // while the store remains the poll/error source of truth.
-  const [local, setLocal] = useState({})
+  // A save answers with the new settings; the mirror shows them at once and
+  // the store remains the poll/error source of truth.
+  const [local, setLocal] = useState(null)
   useEffect(() => {
-    if (snap.data) setLocal((d) => ({ ...d, config: snap.data }))
+    if (snap.data) setLocal(snap.data)
   }, [snap.data])
   return (
     <div data-panel="config" className="h-full min-h-0 overflow-y-auto p-2 text-xs">
       {snap.error && <PollErrorBanner topic="config" error={snap.error} />}
-      {(snap.data || local.config) && <ModelsConfig data={local} setData={setLocal} />}
-      {!snap.data && !local.config && !snap.error && (
+      {local && (
+        <Settings
+          cfg={local}
+          setCfg={setLocal}
+          chatModel={resolveModelSend(prompt.models, prompt.model).send}
+          clearChatModel={() => prompt.setModel('')}
+        />
+      )}
+      {!local && !snap.error && (
         <div className="rounded border border-line bg-surface p-4 text-xs text-ink-muted">loading…</div>
       )}
     </div>
@@ -903,8 +911,8 @@ export function GraphPanel() {
           <div className="border-b border-line px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-ink-muted">architecture map</div>
           <div className="max-h-[40vh] overflow-auto p-2">
             {data.archmap && data.archmap.nodes.length > 0
-              ? <Mermaid code={callgraphMermaid(data.archmap)} />
-              : <div className="text-xs text-ink-muted">No source files yet.</div>}
+              ? <Mermaid code={callgraphMermaid(archView(data.archmap))} />
+              : <div className="text-xs text-ink-muted">{data.archmap ? 'No source files yet.' : 'Loading…'}</div>}
           </div>
           {onAsk && (
             <form
@@ -930,7 +938,7 @@ export function GraphPanel() {
           <div className="max-h-[70vh] overflow-auto p-2 text-[11px]">
             {(() => {
               const rows = structureRows(data.structure)
-              if (rows.length === 0) return <div className="text-xs text-ink-muted">No source files yet.</div>
+              if (rows.length === 0) return <div className="text-xs text-ink-muted">{data.structure ? 'No source files yet.' : 'Loading…'}</div>
               const byPath = new Map()
               for (const r of rows) {
                 if (!byPath.has(r.path)) byPath.set(r.path, { lines: r.lines, symbols: [] })

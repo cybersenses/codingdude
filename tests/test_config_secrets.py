@@ -145,7 +145,7 @@ def test_config_verify_route_never_echoes_keys(tmp_path, monkeypatch):
     c.put("/config/models", json={"providers": {"github": "ghp_whatever"}})
     monkeypatch.setattr(
         "codingdude.config.verify_provider_keys",
-        lambda cfg, timeout_s=8.0, transport=None: {
+        lambda cfg, timeout_s=8.0, transport=None, only=None: {
             "github": {"configured": True, "ok": False, "status": 401,
                        "detail": "Bad credentials"}},
     )

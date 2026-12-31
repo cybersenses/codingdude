@@ -30,6 +30,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from .config import ThinkingSetting
 from .db import utc_now_iso as _now
+from .errors import failure_text
 from .limits import review_request_limit, spend_limits
 from .review_gate import changed_file_count, collect_review_diff
 
@@ -251,8 +252,8 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     from pydantic_ai import Agent
 
     from .agent_caps import ONE_SHOT, cache_capabilities
+    from .ast_tools import reading_tools
     from .prompts import load_prompt
-    from .tools import build_toolset
 
 
     workdir = db.session_workdir(session_id)
@@ -272,7 +273,7 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     # the evaluator: glob/grep/list_dir/read_file against the session workdir.
     # Without it the Agent raised "No tools available" for any read attempt
     # and the directives were unfulfillable by construction.
-    toolsets = [build_toolset(Path(workdir), read_only=True)] if workdir else []
+    toolsets = reading_tools(Path(workdir)) if workdir else []
     # R91 #338: one-shot cache profile — the reviewer re-sends its long
     # instructions with a different diff every call, so only the prefix is
     # worth caching.
@@ -300,7 +301,8 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     from .tooloverhead import tool_schema_tokens
 
     instructions = load_prompt('review')
-    reviewer_cm = one_shot_context_manager(models, review_model)
+    reviewer_cm = one_shot_context_manager(
+        models, review_model, thinking=thinking)
     overhead = await tool_schema_tokens(toolsets, review_model, reviewer_cm)
     reviewer_cm.reserve(
         reviewer_cm.estimate_tokens(instructions + prompt) + overhead.tokens,
@@ -333,7 +335,7 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
         logger.warning('review pass failed: %s: %s', type(exc).__name__, exc)
         return (
             'REVIEW FAILED — the reviewer did not run '
-            f'({type(exc).__name__}: {exc}). Treat this diff as UNREVIEWED, '
+            f'({failure_text(exc)}). Treat this diff as UNREVIEWED, '
             'never as clean: re-run the review before pushing.'
         )
     output = result.output.strip()

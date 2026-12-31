@@ -22,6 +22,7 @@ import { resolveModelSend } from './modelpick'
 import { clearPendingPrompts } from './askUser'
 import { pendingArtifacts, emittedArtifacts } from './artifacts'
 import { parseRevealArgs } from './citations'
+import { changedNoFiles, loadProblems, takeover } from './runs'
 
 // Chrome (fixed surfaces) and panels (dockable in P1). App keeps only the
 // session/SSE state machine and the layout; every visible surface lives in
@@ -68,6 +69,11 @@ export default function App() {
   const [artifactsAll, setArtifactsAll] = useState([])
   const [focusDiffTab, setFocusDiffTab] = useState(0)
   const [status, setStatus] = useState('idle')
+  // The session whose last run changed no files, by git's account and not the model's.
+  const [unchangedSession, setUnchangedSession] = useState(null)
+  // What the last run left unable to load: { session, problems }.
+  const [broken, setBroken] = useState(null)
+  const [takeovers, setTakeovers] = useState({ run: null, lines: [] })
   const [srv, setSrv] = useState(null)
   const [theme, setTheme] = useState(() =>
     localStorage.getItem('cd-theme') === 'light' ? 'light' : 'dark'
@@ -130,9 +136,14 @@ export default function App() {
     if (!loggedIn) return
     // #307: no silent catch — the picker must explain itself when the
     // lineup is unavailable.
-    api.listModels()
+    const load = () => api.listModels()
       .then((m) => { setModels(m); setModelsError('') })
       .catch((e) => setModelsError(String(e.message || e)))
+    load()
+    // A menu entry sends the model name it was loaded with, so a change in
+    // Settings must reload the menu or the next message goes to the old model.
+    window.addEventListener('cd-settings-changed', load)
+    return () => window.removeEventListener('cd-settings-changed', load)
   }, [loggedIn])
   useEffect(() => { localStorage.setItem('cd-model', model) }, [model])
   useEffect(() => { localStorage.setItem('cd-yolo', yolo ? '1' : '0') }, [yolo])
@@ -485,6 +496,13 @@ export default function App() {
         const target = parseRevealArgs(ev.args)
         if (target) window.dispatchEvent(new CustomEvent('cd-open-file', { detail: target }))
       }
+      const took = takeover(ev)
+      if (took) {
+        setTakeovers((t) => {
+          const lines = t.run === run_id ? t.lines : []
+          return lines.includes(took) ? t : { run: run_id, session: activeSession, lines: [...lines, took] }
+        })
+      }
       const askId = ev.type === 'ASK_USER' ? ++askSeqRef.current : null
       setMessages((msgs) => {
             const copy = [...msgs]
@@ -532,6 +550,8 @@ export default function App() {
                   : ev.type === 'WORKER_HALTED' ? 'stopped' : 'finished',
               )
               if (ev.type === 'RUN_ERROR') setError(ev.message || 'run error')
+              setUnchangedSession(changedNoFiles(ev) ? activeSession : null)
+              setBroken({ session: activeSession, problems: loadProblems(ev) })
               es.close()
               attachedRunRef.current = null
               setStreaming(false)
@@ -697,6 +717,9 @@ export default function App() {
     suggestMode,
     onEditRevert,
     runId: runRef.current,
+    changedNothing: unchangedSession !== null && unchangedSession === activeSession,
+    takeovers: takeovers.session === activeSession ? takeovers.lines : [],
+    loadProblems: broken?.session === activeSession ? broken.problems : [],
   }
   const footerProps = {
     activeSession,

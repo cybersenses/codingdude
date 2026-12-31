@@ -32,23 +32,23 @@ export function ModelPicker({ models, model, setModel }) {
   const showSuffix = () => {
     const send = resolveModelSend(models, model)
     return !send.literal && send.send
-      ? <span className="text-[10px] text-neutral-500">→ {send.send}</span>
+      ? <span className="max-w-[12rem] truncate text-[10px] text-neutral-500" title={send.send}>→ {send.send}</span>
       : null
   }
   if (customOpen) {
     return (
       <span className="flex items-center gap-1">
         <select
-          className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-ink"
+          className="max-w-[14rem] rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-ink"
           value={CUSTOM_OPTION}
           aria-label="Model"
-          title="Per-run model: a configured slot, or a custom provider:model typed below."
+          title="The model for your messages. Type connection:model beside this menu."
           onChange={(e) => {
             setCustomOpen(false)
             setModel(e.target.value)
           }}
         >
-          <option value="">default (main)</option>
+          <option value="">Model from Settings</option>
           {modelOptions(models).map((o) => (
             <option key={o.value} value={o.value}>{o.label}</option>
           ))}
@@ -69,16 +69,16 @@ export function ModelPicker({ models, model, setModel }) {
   return (
     <span className="flex items-center gap-1">
       <select
-        className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-ink"
+        className="max-w-[14rem] rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-ink"
         value={selection}
         aria-label="Model"
-        title="Per-run model: a configured slot, or custom… to type provider:model. Default = the configured main model."
+        title="The model for your messages. Change the usual one in Settings."
         onChange={(e) => {
           if (e.target.value === CUSTOM_OPTION) { setCustomOpen(true); return }
           setModel(e.target.value)
         }}
       >
-        <option value="">default (main)</option>
+        <option value="">Model from Settings</option>
         {modelOptions(models).map((o) => (
           <option key={o.value} value={o.value}>{o.label}</option>
         ))}

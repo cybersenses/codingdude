@@ -34,6 +34,21 @@ def home(tmp_path, monkeypatch):
     return h
 
 
+@pytest.fixture(autouse=True)
+def _no_cloud_model_probe(monkeypatch):
+    """The boot probe asks real providers when the shell holds their keys."""
+    from codingdude import context
+
+    real = context._http_get
+
+    def guarded(url, headers, body):
+        if not context._is_loopback(url):
+            raise OSError('no cloud requests from tests')
+        return real(url, headers, body)
+
+    monkeypatch.setattr(context, '_http_get', guarded)
+
+
 @pytest.fixture
 def db(home) -> Database:
     return Database.connect(home)

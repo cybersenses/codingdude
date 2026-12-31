@@ -157,7 +157,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
 
+    from .context import prime_context_lengths
+
     config = load_config()
+    prime_context_lengths(config.models, config.providers, extra=(args.model,))
     engine = Engine(
         config=config,
         db=Database.connect(config_home()),

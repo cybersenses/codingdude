@@ -52,10 +52,20 @@ class LanguageSpec:
     # Config languages (JSON/YAML/TOML): navigation symbols are mapping keys,
     # found via each pair node's 'key' field.
     nav_keys: bool = False
+    #: Further named definitions, for find_definition and the symbol edits. Not
+    #: in `class_nodes`: the dead-code check reports only functions and classes.
+    type_nodes: frozenset[str] = frozenset()
 
 
-_JS_NODES = frozenset({'function_declaration', 'function_definition', 'method_definition'})
+_JS_NODES = frozenset({
+    'function_declaration', 'generator_function_declaration',
+    'function_definition', 'method_definition',
+})
 _JS_CLASSES = frozenset({'class_declaration', 'class_definition'})
+_TS_TYPES = frozenset({
+    'abstract_class_declaration', 'interface_declaration',
+    'enum_declaration', 'type_alias_declaration',
+})
 
 
 def _js_spec(suffix: str) -> LanguageSpec:
@@ -77,6 +87,7 @@ def _ts_spec(suffix: str) -> LanguageSpec:
         ),
         function_nodes=_JS_NODES,
         class_nodes=_JS_CLASSES,
+        type_nodes=_TS_TYPES,
     )
 
 
@@ -114,6 +125,7 @@ def _c_spec() -> LanguageSpec:
         class_nodes=frozenset(
             {'struct_specifier', 'union_specifier', 'enum_specifier'}
         ),
+        type_nodes=frozenset({'type_definition'}),
     )
 
 
@@ -127,6 +139,7 @@ def _cpp_spec() -> LanguageSpec:
         grammar=Language(tscpp.language()),
         function_nodes=frozenset({'function_definition'}),
         class_nodes=_CPP_CLASSES,
+        type_nodes=frozenset({'type_definition'}),
     )
 
 
@@ -146,6 +159,7 @@ def _csharp_spec() -> LanguageSpec:
                 'record_declaration',
             }
         ),
+        type_nodes=frozenset({'enum_declaration'}),
     )
 
 
@@ -159,6 +173,9 @@ def _rust_spec() -> LanguageSpec:
         class_nodes=frozenset(
             {'struct_item', 'enum_item', 'impl_item', 'trait_item'}
         ),
+        type_nodes=frozenset(
+            {'type_item', 'const_item', 'static_item', 'macro_definition'}
+        ),
     )
 
 
@@ -169,6 +186,7 @@ def _go_spec() -> LanguageSpec:
         grammar=Language(tsg.language()),
         function_nodes=frozenset({'function_declaration', 'method_declaration'}),
         class_nodes=frozenset(),
+        type_nodes=frozenset({'type_spec', 'type_alias'}),
     )
 
 
@@ -200,6 +218,7 @@ def _java_spec() -> LanguageSpec:
                 'record_declaration',
             }
         ),
+        type_nodes=frozenset({'annotation_type_declaration'}),
     )
 
 
@@ -214,6 +233,7 @@ def _php_spec() -> LanguageSpec:
         class_nodes=frozenset(
             {'class_declaration', 'interface_declaration', 'trait_declaration'}
         ),
+        type_nodes=frozenset({'enum_declaration'}),
     )
 
 

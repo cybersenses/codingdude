@@ -34,6 +34,13 @@ export function Mermaid({ code }) {
         const { svg } = await mermaid.render(`mmd-${Math.random().toString(36).slice(2)}`, code)
         if (!cancelled && ref.current) {
           ref.current.innerHTML = svg
+          // A big graph squeezed into the panel is unreadable: let it scroll.
+          const drawn = ref.current.querySelector('svg')
+          const natural = drawn?.viewBox?.baseVal?.width || 0
+          if (natural > ref.current.clientWidth * 1.5) {
+            drawn.style.maxWidth = 'none'
+            drawn.style.width = `${Math.round(natural * 0.75)}px`
+          }
           setError(null)
         }
       } catch (e) {

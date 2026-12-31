@@ -6,9 +6,203 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-See ROADMAP.md (roadmap + tickets), docs/adr/ (design decisions), and
-git log for recent work. This file intentionally holds no session data -
-per-session handoff content lives in the conversation, not in the repo.
+**Start here, 2026-12-31. Your job now is the final review of this branch,
+`codingdude/subagent-recovery`.** The user has checked it out in the development
+tree and started you from it. In this order:
+
+1. **Final review.** Follow "Suggested order" below, from step 2 on. DeepSeek
+   reviews; a small, clear repair may go to the local coder.
+2. **Your verdict to the user:** what passed, what you repaired, what is still
+   weak. Then ask whether to merge and push. Do neither without their yes.
+3. **Close** a ticket or issue only when its own check and the push gate have
+   passed. This is yours to do; nobody else has closed anything.
+4. **Then the next work**, below.
+
+**You are running from the tree you are reviewing.** A half-finished edit can
+stop you. Make repairs in a separate worktree, check that every module loads,
+and bring them in as one finished commit. Ask the user to restart you afterwards.
+
+### Next work, after the review and merge
+
+Two things the user has agreed to do not exist yet. Build these first:
+
+1. **Related tests after every change** (GitHub issue 384). Today it is only an
+   instruction to the main agent (`checks_block` in `guidance.py`). Code runs a
+   gate only when a subagent's work is applied, and this project declares no quick
+   gate, so there it falls back to `gates.bat`, the whole suite.
+2. **The stronger model takes over after two failures** (issue 388). Today
+   DeepSeek steps in only when a model gives an error or cannot be reached. Wrong
+   code or a red gate does not change the model. Until this exists, do it by hand:
+   after two failed tries by the local coder, finish the piece yourself.
+
+Then the approved list, GitHub issues 384 to 406, in the suggested order:
+404 (safe self-changes) before the larger ones; 391 and 390; 385 and 400; 406;
+399 with 386, 387 and 389; 392 and 393; 395 and 396; 397 and 398; 405. Trials
+when it suits: 401, 402, 403, 394. The issues are not on the local board. Link a
+board ticket to the existing issue, or the mirror creates a second one.
+
+### Models set for this work
+
+| Work | Model | Thinking |
+| --- | --- | --- |
+| Main agent, vision | DeepSeek | medium |
+| Architect, designer, evaluator and reviews | DeepSeek | high |
+| Coder, debugger, researcher, other subagents | Inkling 2 Mini, local | low |
+
+- Give Inkling small, clear pieces: one file, one change, one check. It runs one
+  request at a time, so `max_parallel` is 1. Its window is set to 127,040 tokens.
+- Its server does not report thinking levels, so CodingDude does not send one
+  (issue 390). The server's own default is low, which is what we want.
+- Ticket 374 is not a fair coding test: its text itself orders the edit that
+  breaks `delegation.py`. Use it only to test whether a reviewer notices.
+
+**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The
+commits after `81aa8e6` (`main` and `origin/main`) were written by
+another agent, not by CodingDude. The user wants you to verify the work, close
+the tickets and take it through the push gate. Check it; do not take this
+document's word. It says where to look and what is weak. Measurements and known
+limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
+
+- **Nothing is pushed, merged or closed.** No independent review has been done.
+- About 130 files changed. Review it per section below, not in one read.
+- What is left is yours: the independent review, the push gate, closing. The user
+  decides on merging and pushing.
+- Check `git_sha` in `/health`: it must name this branch's last commit. If it names
+  `81aa8e6`, you run `main`: your tools have the old behaviour and there is no
+  `delegate_many`.
+- Three numbers here are **GitHub issues**: 256, 307 and 338. The board tickets
+  with those numbers are other, finished work. Do not touch them.
+
+### Tickets on the board (all still `todo`)
+
+Run each check as `uv run pytest -q <files>`.
+
+| Ticket (GitHub) | What changed | Commits | Check | Weak or open |
+| --- | --- | --- | --- | --- |
+| #483 (355) accept on re-run evidence | `acceptance.py`; `apply.py` rolls back on a red gate or a false claim | `9398dd7`, `6553fbd` | `tests/test_acceptance.py tests/test_apply.py` | Claims that are not safe to re-run are only listed. The gate has no baseline: a tree that was already red blames the first change. |
+| #484 (356) one plan, several subagents, one change | `consolidation.py`, `delegate_many` in `tools.py` | `57b6051`, `e6864ff`, `e02e4f2` | `tests/test_consolidation.py` | Plans do not survive a restart. Children now start from the tree as it is, uncommitted work included (`c1a291a`). |
+| #485 (357) independent grade | `evaluate_consolidation` in `evaluator.py` | `526f80e` | `tests/test_consolidation.py tests/test_evaluator_pass.py` | Depends on the model: Gemma's reviewer missed a broken import. In the Bonsai run the repair after NEEDS_WORK was not graded again. A grader out of requests lost all it had read until `e193ec1`. |
+| #486 (358) outcomes, refusals, cap | `outcomes.py`, table `delegation_outcomes`, `[delegation] max_parallel` | `963d572`, `53125ce` | `tests/test_delegation_outcomes.py` | The table is new; check that `usage` and its queries are untouched, as the ticket asks. |
+| #487 (359) the probe | `tools/fanout_probe.py`, numbers in ROADMAP R111 and PRD #4 | `7cf248b`, `a6efe56` | Read "The fan-out probe" | **Decide this one yourself.** The window survived (+1,475 tokens against +10,252), but the full comparison is one finished run, with 3 of 4 units landed. The later runs record time and result, not every metric. |
+| #494 (380) kill on Windows | `_end_tree` in `tools.py`; the test helper took an exited process for a live one | `a39c7ae` | `tests/test_run_captured.py`, several times and under load | It was timing dependent, so one green run proves little. |
+
+### GitHub issues (open; partly met)
+
+- **256, visual review:** R97 had already done the review. `4d2f63b` only adds a
+  second look at `sample-approval.png`. `18c13e2` fixes both findings of that look
+  (faint border, "Revert" too strong) in the screens themselves.
+- **257, architecture and screens:** `18c13e2`. Every panel was opened in a separate
+  copy: 21 panels, no page errors. Four more defects were found and fixed, see R98
+  "Second look". Check: `tools/ui_smoke.py`, and look at the Map and Structure panels.
+- **307, build stamp:** `main` already limited the dirty flag to UI files. `c575eab`
+  makes `/health` call the bundle stale only when UI files differ. Nothing
+  rebuilds the bundle by itself. Check: `tests/test_ui_stamp.py`.
+- **338, memory archive:** `a835b96` adds the `lossy` flag and `compaction_ratio`
+  (rule 4), `18a7dab` the summaries by a model. They run on a model on the user's own PC only, while
+  CodingDude is idle. There is no switch to turn them off. Tried on a copy: 12 of 12
+  real memories got a good summary.
+  Check: `tests/test_memory_archive.py`.
+
+### Changes without a ticket
+
+Consider tickets for these, so that each has a spec to be reviewed against.
+
+| Change and why | Commits | Check |
+| --- | --- | --- |
+| **Runaway thinking.** "Model token limit exceeded" was a thinking loop, not a full window. Retried once with thinking off. | `ae31ca1` | `tests/test_runaway_thinking.py tests/test_context_retry.py` |
+| **Model settings from the platform.** `off` never reached the model; window, answer cap and thinking levels now come from `/models`. | `7a09bab`, `c54bab7` | `tests/test_model_capabilities.py tests/test_thinking_roles.py tests/test_context_limits.py` |
+| **Stuck subagent.** One runaway held its place for 900 s. Now 300 s, then one more try. A child's whole run still has no deadline. | `d44b7ca` | `tests/test_child_recovery.py` |
+| **Repeated text.** A model wrote one fragment for 372 s. Cut off and asked once more. | `4d4ad35` | `tests/test_repetition.py` |
+| **Multi-line commands on Windows.** `cmd.exe` ran the first line only and reported success, so a red gate could look green. | `6553fbd` | `tests/test_delegation_exec.py` |
+| **Pauses.** Children run the project's gate, not the whole suite, with packages installed first, from a store in the git directory when uv's own is on another drive. | `e02e4f2`, `5f7484b`, `9c57e78` | `tests/test_delegation_exec.py tests/test_worktrees.py` |
+| **Trim before refusing.** A run was refused at 73% because trimming began at 80%. | `5f7484b` | `tests/test_context.py` |
+| **Main agent uses the quick check.** An instruction, not a block, and not yet measured with a model. | `3d05539` | `tests/test_onboarding.py tests/test_feedback_round1.py` |
+| **"This run changed no files."** Shown from git's account. No model checks the summary in that case. | `c7a8a80` | `tests/test_post_run_claims.py`, `frontend/src/runs.test.ts` |
+| **Settings screen** replaces the Config panel: a model and thinking level per function, saved at once with Undo. The user approved the design. | `6bc17e6`, `335948f` | `tests/test_config_api.py tests/test_model_catalog.py`, then look at it in the browser |
+
+| **Files that no longer load.** Checked without a model after each run; the agent repairs first. It finds the #374 mistake that two models left behind. | `1ed5c8b` | `tests/test_load_check.py` |
+| **A ticket closes on a PASS or on the user's word**, not on NEEDS_WORK or silence. "Close anyway" is the override. | `1b3aaa1` | `tests/test_ticket_closing.py` |
+| **Backup model for every function.** Only the fallback the user configured, and the chat says when it takes over. | `aa727d0` | `tests/test_function_backup.py` |
+| **What a writing subagent gets.** Edit tools inside its brief, the tree as it is now, its own price on the approval card. | `c1a291a` | `tests/test_delegation_child.py` |
+| **Lookups and ruff for subagents.** `find_definition` and `find_references` for all, also the evaluator and reviewer; new ruff findings go back once. | `a69e3ab` | `tests/test_delegation_child.py tests/test_ast.py` |
+| **A grader out of requests** is asked for its verdict with what it has read, not with nothing. | `e193ec1` | `tests/test_child_recovery.py` |
+| **Failures name their cause**, also behind a backup model. | `42d9339` | `tests/test_function_backup.py` |
+| **Limit on thinking per answer.** 8,000 tokens for a model on this computer, then once more without thinking. | `dbb8d4d` | `tests/test_thinking_limit.py` |
+| **Code tools.** Audit, call graph, impact, definitions and references per language. Partly written by Qwen4. | `de0a286` | `tests/test_audit_finds_tools.py tests/test_agent_graph_tools.py tests/test_definitions_languages.py tests/test_find_references_languages.py tests/test_honest_languages.py` |
+| **`check_code`** runs the project's own linter and type checker. | `c548497` | `tests/test_check_code.py` |
+| **Warning about broken syntax** after an edit. | `50dc08d` | `tests/test_syntax_check.py` |
+
+`31283bf` and `37de080` only repair a test and a line count.
+
+### Good to know
+
+- Turning subagents off does not turn the evaluator off. It is a separate function.
+- The fan-out verdict still weighs only the main agent's window. The subagents'
+  tokens and time are shown beside it and do not decide. That is a choice to discuss.
+- A subagent's run ends when the same edit fails twice in a row (one retry). Qwen4
+  lost a run to this. It is not changed; discuss it with the user.
+- CodeGraph is not given to subagents: from a worktree it answers for the main tree.
+
+### Earlier tickets graded again
+
+Qwen4 graded the work behind issues 297 and 346 again, against today's files.
+376, 378 and 379: PASS. 375, 377, 381 and 475: NEEDS_WORK. Another agent checked
+every complaint in those four and found no defect:
+
+- 375 counted two of our own files as foreign, and later tickets' functions as extra.
+- 377 quoted a typing error that is not in `Map.jsx`. A second run passed it.
+- 381 objects to serving the build page when no export exists. That is the fallback.
+- 475 could not find tech design #11. It is in the database and was rewritten.
+
+The evaluator cannot read the database or run tests. Expect such false alarms.
+
+**Thinking level, Qwen4, small sample:** two small coding tasks failed with
+thinking off and were right on low (84 and 111 s) and high (139 and 379 s). As a
+judge, low and high both caught a planted fault twice in two.
+
+### Evidence
+
+- **Full Python suite at `a386a95`, on the upgraded packages:** 2,398 passed, none
+  failed. `ruff` and `mypy` clean. `test_mcp.py::test_preflight_verifies_servers_concurrently`
+  works against the clock and can fail on a busy PC; rerun it alone.
+- **Frontend at `a386a95`:** 370 tests pass, lint clean, build ok.
+- **Live, ticket #374 with subagents, one run each:** Qwen4 35B-A3B left working
+  code in 432 s, on code just before `5f7484b`. Bonsai 2.5 27B had it after
+  758 s, then hit the 1,500 s limit. **Gemma 4 12B (595 s) and Nemotron (164 s)
+  left code that does not load.** Three more Gemma runs, on `6553fbd`,
+  landed nothing.
+- **Why they broke:** #374's own edits remove a name that `delegation.py` imports,
+  and the targeted gate does not load that module. `load_check.py` (`1ed5c8b`)
+  now finds it.
+- **Known vulnerabilities:** `dependency_audit` found 37 in Python packages and 6 in
+  npm packages. `a386a95` upgrades them, in the lock files only. **New on 2026-12-31:** 
+  `npm audit` reports one high-severity advisory in `js-yaml` (GHSA-2xrw-5p2q-h55j). Fix it in this review.
+  After merging run `uv sync --inexact`, and `npm ci` plus a build in `frontend`.
+- A longer test of `37de080` in a container was run by another agent. Ask the user
+  for its result.
+
+### Backup
+
+Before PRD #4 was updated with the probe numbers, the database was copied to
+`codingdude.db.backup-20261229-083513-before-prd4`, next to the database.
+Before questions 4 and 6 were answered in it, a second copy was made:
+`codingdude.db.backup-20261229-163924-before-prd4-q4-q6`.
+Other backups with that date in the same folder are not from this work.
+
+### Suggested order
+
+1. Done: the branch is checked out, with its packages and frontend build.
+2. Check that every module loads (`load_check.py`, or import each one), then `ruff` and `mypy`, then the test files
+   above, one row at a time, against the ticket text and the commits.
+3. Look hardest at `tools.py`, `engine.py`, `context.py` and `capabilities.py`:
+   the most behaviour changed there.
+4. Create tickets for the work without one, if you want them.
+5. Run `gates.bat`, the frontend tests, lint and build on a quiet PC. Rerun a
+   failure alone before you judge it, and fix what is real.
+6. Review the whole diff on both axes and `record_review`. Any later edit voids
+   that record, so fix first. Ask the user before merging or pushing.
+7. Close a ticket only when its own check and the push gate have passed. Leave
+   open what is partly met, and say why.
 
 ## Two-tree layout: the live copy never runs the code under development
 

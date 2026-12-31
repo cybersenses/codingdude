@@ -31,10 +31,14 @@ from pathlib import Path
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 
+from .capabilities import thinking_setting, will_think
 from .checkpoints import CheckpointStore
 from .config import Config, ThinkingSetting, parse_thinking
-from .context import ContextManager
+from .context import ContextManager, _is_loopback
 from .db import Database
+from .errors import failure_text
+from .failover_fit import FitsOwnWindow
+from .load_check import import_problems, listed, new_problems
 from .operator_files import OperatorHalt
 from .run_pipeline import (
     HistoryManager,
@@ -45,7 +49,6 @@ from .run_pipeline import (
     failover_names,
     operator_model_name,
     shell_bin_for,
-    thinking_reaches,
 )
 from .tools import (
     GateRequired,
@@ -74,6 +77,9 @@ _OVERFLOW_BIAS_MAX = 4.0
 # repo, commitless HEAD). Stable across calls so before/after equality
 # means "no tracked-file change" (#310).
 _DIFF_UNAVAILABLE = 'unavailable'
+
+#: How often an agent is asked to repair what its run left unable to load.
+_LOAD_REPAIRS = 2
 
 
 def _failover_on(exc: Exception,
@@ -114,6 +120,18 @@ def _failover_on(exc: Exception,
     return True
 
 
+class WithBackup(FallbackModel):
+    """A function's own model, with the configured backup behind it.
+
+    It keeps the name of the function's model: budgets, records and warnings are
+    about that one. Spend is priced by the model that answered.
+    """
+
+    @property
+    def model_name(self) -> str:
+        return self.models[0].model_name
+
+
 def _zai_fallback(model_name: str, base_url: str | None) -> Model:
     """Build the ZAI fallback model, optionally pointed at a custom endpoint."""
     from openai import AsyncOpenAI
@@ -146,24 +164,24 @@ def _custom_provider_model(
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .config import local_reasoning_efforts, provider_effective_key
+    from .capabilities import thinking_support_for
+    from .config import provider_effective_key
 
     client = AsyncOpenAI(
         api_key=provider_effective_key(name, d) or 'not-set',
         base_url=d.base_url,
+        # The client resends a request that timed out, twice by default. A
+        # local server is still working on the first one, so each resend queues
+        # another copy behind it: 900 s for one 300 s timeout.
+        max_retries=0 if _is_loopback(d.base_url) else 2,
     )
-    # Pin the accepted reasoning efforts so the configured `thinking` level is
-    # clamped to what the model actually accepts instead of 400ing (R108 #472).
-    # `supports_thinking` must be set too: without it the unified `thinking`
-    # setting never reaches the request, so no reasoning_effort would be sent
-    # at all.
-    efforts = local_reasoning_efforts(model_name)
+    # Give the model a profile that says what its endpoint reports about
+    # thinking, so the configured level is clamped to what it accepts instead of
+    # 400ing (R108 #472), and `off` reaches it at all.
+    support = thinking_support_for(f'{name}:{model_name}')
     profile = (
-        cast(
-            OpenAIModelProfile,
-            {'openai_reasoning_efforts': efforts, 'supports_thinking': True},
-        )
-        if efforts is not None else None
+        cast(OpenAIModelProfile, support.profile())
+        if support is not None else None
     )
     return OpenAIChatModel(
         model_name, provider=OpenAIProvider(openai_client=client), profile=profile,
@@ -215,6 +233,11 @@ class RunOutcome:
     # #297 DE-3: the degraded-tier summary line (None on container tier —
     # every exec result already carries the tier line).
     lane_note: str | None = None
+    #: Did the run change files in the workdir? None when nobody can say: no
+    #: git, or a long run, whose work is on its own branch.
+    files_changed: bool | None = None
+    #: What the run left unable to load, after the agent was asked to repair it.
+    load_problems: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -229,6 +252,32 @@ class PhaseTransition:
     model: Model | None = None
     thinking: ThinkingSetting | None = None
     overlay: str | None = None
+
+
+def tree_state(workdir: Path) -> str | None:
+    """A fingerprint of every file git does not ignore; None without git.
+
+    Wider than `Engine._diff_fingerprint`, which arms the claims audit: a new
+    file and a commit count here as well, because this one is told to the user.
+    """
+    import hashlib
+    import subprocess
+
+    digest = hashlib.sha256()
+    try:
+        for args in (['rev-parse', 'HEAD'], ['diff', 'HEAD'],
+                     ['ls-files', '-z', '--others', '--exclude-standard']):
+            out = subprocess.run(['git', *args], cwd=workdir, capture_output=True,
+                                 timeout=30)
+            if out.returncode != 0:
+                return None
+            digest.update(out.stdout + b'\0')
+        for name in filter(None, out.stdout.split(b'\0')):
+            stat = (workdir / os.fsdecode(name)).stat()
+            digest.update(f'{stat.st_size} {stat.st_mtime_ns}\n'.encode())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return digest.hexdigest()
 
 
 def _ends_with_pending_request(messages) -> bool:
@@ -268,6 +317,9 @@ class AgentSpec:
     # list — its message_history is the grown main-run history, so an
     # unguarded retry would re-ship the over-limit payload the guard stops.
     capabilities: list | None = None
+    #: The run's ModelSettings, for the same reason: a fix-loop retry without
+    #: them ignored the configured thinking level, `off` included.
+    settings: object = None
 
 
 def _utcnow():
@@ -332,6 +384,11 @@ class Engine:
         fallback_name = fallback or self._config.models.fallback
         base_url = self._config.models.fallback_base_url
         providers = self._config.providers
+        if isinstance(primary, str) and (
+                primary == fallback_name or not (fallback or self._has_backup())):
+            # Failing over to the model that just failed would only repeat the
+            # request.
+            return _model_from_name(primary, base_url, providers)
         # The fallback is a safety net: build the primary first (its failure
         # is a real error), then the fallback — a fallback that cannot be
         # constructed is dropped with a warning, keeping the primary run.
@@ -345,14 +402,47 @@ class Engine:
                 if isinstance(fallback_name, Model)
                 else _model_from_name(fallback_name, base_url, providers)
             )
-            return FallbackModel(
-                primary_model, fallback_model,
-                fallback_on=lambda exc: _failover_on(exc, self._note_failover),
-            )
+            # The run is budgeted for the primary's window; the fallback trims
+            # to its own when it is the one that serves a request.
+            return self._chain(FallbackModel, primary_model, fallback_model)
         except Exception as exc:  # noqa: BLE001 — any fallback-construction failure
             logger.warning(
                 'fallback model unavailable (%s); running without failover', exc)
             return primary_model
+
+    def _has_backup(self) -> bool:
+        """Settings writes "No backup" as the main model being its own."""
+        return self._config.models.fallback != self._config.models.main
+
+    def _chain(self, kind: type[FallbackModel], primary: Model, backup: Model) -> Model:
+        return kind(
+            primary,
+            FitsOwnWindow(backup, self._config.models, self._note_fitted),
+            fallback_on=lambda exc: _failover_on(
+                exc, lambda e: self._note_failover(
+                    e, primary.model_name, backup.model_name)),
+        )
+
+    def function_model(self, name: str) -> Model:
+        """The model a function names, with the configured backup behind it.
+
+        Only the main chain had one, so a helper or an evaluator whose model was
+        down failed its job while the backup sat idle. The jobs around a run
+        (memory extraction, summaries) keep none: they have a fallback of their
+        own, and must not spend on a paid model with nobody watching.
+        """
+        lineup = self._config.models
+        model = _model_from_name(
+            name, lineup.fallback_base_url, self._config.providers)
+        if not self._has_backup() or name == lineup.fallback:
+            return model
+        try:
+            backup = _model_from_name(
+                lineup.fallback, lineup.fallback_base_url, self._config.providers)
+        except Exception as exc:  # noqa: BLE001 - a missing safety net is no error
+            logger.warning('no backup for %s: %s', name, exc)
+            return model
+        return self._chain(WithBackup, model, backup)
 
     @property
     def extraction_model(self) -> Model | None:
@@ -380,8 +470,18 @@ class Engine:
         from .tracing import configure_tracing
 
         configure_tracing(self._config, session_id=session_id)
-        findings = await self.review_diff(session_id)
-        return findings or 'CLEAN — no findings'
+        takeovers: list[dict] = []
+        self._failover_sink = takeovers.append
+        try:
+            findings = await self.review_diff(session_id)
+        finally:
+            self._failover_sink = None
+        findings = findings or 'CLEAN — no findings'
+        used = next((e for e in takeovers if e['type'] == 'MODEL_FAILOVER'), None)
+        if used:
+            findings += (f"\n\n(Reviewed by the backup model {used['backup']}: "
+                         f"{used['model']} did not answer.)")
+        return findings
 
     def _build_subagent_model(self) -> Model | None:
         """The cheap model Subagents run on; None if its provider isn't configured.
@@ -390,14 +490,26 @@ class Engine:
         the subagent/extraction slots exactly as they do for the main run.
         """
         try:
-            return _model_from_name(
-                self._config.models.subagent,
-                self._config.models.fallback_base_url,
-                self._config.providers,
-            )
+            return self.function_model(self._config.models.subagent)
         except Exception as exc:  # noqa: BLE001 — missing credentials etc.
             logger.warning('subagent model unavailable (%s); delegation disabled', exc)
             return None
+
+    def _build_review_model(self) -> Model | None:
+        """The model reviews run on: the evaluator's own when one is set.
+
+        Reviews already think at the evaluator's level, but ran on the helpers'
+        model even when the evaluator had been given a different one.
+        """
+        entry = self._config.models.functions.get('evaluator')
+        if entry is not None and entry.model:
+            try:
+                return self.function_model(entry.model)
+            except Exception as exc:  # noqa: BLE001 — missing credentials etc.
+                logger.warning(
+                    'evaluator model unavailable (%s); reviewing on the '
+                    'subagent model', exc)
+        return self._extraction_model
 
     def _config_home(self) -> Path:
         from .config import config_home
@@ -411,7 +523,7 @@ class Engine:
 
         return await review_diff_findings(
             self._db, session_id, self._config_home(),
-            self._extraction_model or self._build_subagent_model(),
+            self._build_review_model() or self._build_subagent_model(),
             thinking=parse_thinking(
                 (resolve_function_config(self._config, 'evaluator') or (None, None))[1]),
             models=self._config.models,
@@ -519,7 +631,13 @@ class Engine:
             return primary
         return self.build_model(main=primary)
 
-    def _note_failover(self, exc: Exception) -> None:
+    def _note_fitted(self, event: dict) -> None:
+        """Trace a failover that had to shrink the request, if a run is on."""
+        if self._failover_sink is not None:
+            self._failover_sink(event)
+
+    def _note_failover(self, exc: Exception, model: str = 'the model',
+                       backup: str = 'the backup model') -> None:
         """Record that a request went to the fallback, not the primary (R111).
 
         A failover is invisible by construction: `FallbackModel` swallows the
@@ -536,12 +654,14 @@ class Engine:
         from .errors import context_overflow_from, output_token_limit_from
 
         text = str(exc).strip() or type(exc).__name__
-        logger.warning('failed over to the fallback model: %s', text[:400])
+        logger.warning('%s failed, using the backup %s: %s', model, backup, text[:400])
         sink = self._failover_sink
         if sink is None:
             return
         sink({
             'type': 'MODEL_FAILOVER',
+            'model': model,
+            'backup': backup,
             'error': text[:400],
             'error_type': type(exc).__name__,
             # The two spent-window shapes never reach the fallback
@@ -589,6 +709,7 @@ class Engine:
         self, session_id: str, resolved: Model, instructions: str, toolsets,
         history: list, result, workdir: Path, test_command: str, shell_bin: str,
         max_test_iterations: int, emit, lane=None, capabilities: list | None = None,
+        settings=None,
     ) -> tuple[object, list]:
         """Fix-until-green: run the tests, feed failures back, repeat.
 
@@ -625,7 +746,7 @@ class Engine:
             if passed:
                 break
             retry_agent = self._prompts.agent(
-                resolved, instructions, toolsets, retries=1,
+                resolved, instructions, toolsets, settings, retries=1,
                 capabilities=capabilities, name='fix-loop',
             )
             history = history + list(result.new_messages()) if result else history
@@ -655,6 +776,53 @@ class Engine:
             self._history.persist(session_id, result.all_messages())
             self._services.check_budget(session_id)
         return result, usages
+
+    async def _repair_load(
+        self, session_id: str, prepared: PreparedRun, agent_spec: AgentSpec,
+        result, workdir: Path, before: frozenset[str] | None, emit,
+    ) -> tuple[object, list, list[str]]:
+        """Hand back what the run left unable to load, before it counts as done.
+
+        Returns (result, usages of the extra requests, what is still broken).
+        It ends early when a round repaired nothing: asking a third time for
+        what two answers did not give only costs time.
+        """
+        usages: list = []
+        found: list[str] = []
+        for round_ in range(_LOAD_REPAIRS + 1):
+            previous = found
+            found = new_problems(
+                before, await asyncio.to_thread(import_problems, workdir))
+            if found or previous:
+                emit({'type': 'LOAD_CHECK', 'ok': not found, 'problems': found})
+            if not found or found == previous or round_ == _LOAD_REPAIRS:
+                break
+            agent = self._prompts.agent(
+                prepared.resolved, agent_spec.instructions, agent_spec.toolsets,
+                agent_spec.settings, retries=1,
+                capabilities=agent_spec.capabilities, name='load-repair',
+            )
+            ask = (
+                'This is an automatic check, not the user. After your changes '
+                f'these files no longer load:\n{listed(found)}\n'
+                'Repair this now: keep what the user asked for, and update what '
+                'still relies on the old name or file. Then give your final '
+                'summary of the whole task again, this repair included.')
+            try:
+                result = await agent.run(
+                    ask, message_history=result.all_messages(),
+                    usage_limits=self._services.ceiling_limits(),
+                )
+            except Exception as exc:  # noqa: BLE001 - the work itself is done
+                # A dead model or the stop file ends the repair, not the run:
+                # its answer stands, and what is broken is said next to it.
+                emit({'type': 'LOAD_CHECK', 'ok': False, 'problems': found,
+                      'repair_failed': failure_text(exc)})
+                break
+            usages.append(result.usage)
+            self._history.persist(session_id, result.all_messages())
+            self._services.check_budget(session_id)
+        return result, usages, found
 
     async def run(
         self,
@@ -750,6 +918,8 @@ class Engine:
         # arm the gate for a turn that changed nothing or miss the tail's
         # revert. Off-loop is the win that matters here; overlap is not.
         diff_before = await asyncio.to_thread(self._diff_fingerprint, workdir)
+        tree_before = await asyncio.to_thread(tree_state, workdir)
+        load_before = await asyncio.to_thread(import_problems, workdir)
         run_touched: list[str] = []
 
         # #297 DE-3: the long-run lane — one container-tier sandbox when
@@ -823,7 +993,7 @@ class Engine:
                 test_command=test_command,
                 on_edit=on_edit_dispatch, capture=capture_for_checkpoints,
                 traced=traced, lane=lane, phase=phase,
-                spend_ledger=spend_ledger, on_event=on_event,
+                spend_ledger=spend_ledger, run_id=run_id, on_event=on_event,
             )
             try:
                 result = await self._run_agent(
@@ -872,13 +1042,18 @@ class Engine:
             if lane is not None:
                 await lane.cleanup()
 
-        return await self._finalize_run(
-            session_id, workdir, result, prepared, agent_spec,
-            approvals=approvals, fix_loop=fix_loop, test_command=test_command,
-            max_test_iterations=max_test_iterations, emit=emit, traced=traced,
-            started=started, lane=lane, diff_before=diff_before,
-            run_touched=run_touched, spend_ledger=spend_ledger,
-        )
+        self._failover_sink = traced  # the repair turns are still this run
+        try:
+            return await self._finalize_run(
+                session_id, workdir, result, prepared, agent_spec,
+                approvals=approvals, fix_loop=fix_loop, test_command=test_command,
+                max_test_iterations=max_test_iterations, emit=emit, traced=traced,
+                started=started, lane=lane, diff_before=diff_before,
+                tree_before=tree_before, load_before=load_before,
+                run_touched=run_touched, spend_ledger=spend_ledger,
+            )
+        finally:
+            self._failover_sink = None
 
     def _detect_phase(
         self, session_id: str, workdir: Path,
@@ -890,7 +1065,6 @@ class Engine:
         """
         from .execution import ExecutionStore
         from .functions import function_spec, resolve_function_config
-        from .run_pipeline import supports_thinking
 
         store = ExecutionStore(self._db, str(workdir))
         nxt = store.next_phase(session_id)
@@ -911,17 +1085,10 @@ class Engine:
         if resolved is None or spec is None:  # pragma: no cover - registry
             return None
         model_name, thinking_str = resolved
-        model = _model_from_name(
-            model_name, self._config.models.fallback_base_url,
-            self._config.providers,
-        )
-        thinking = None
-        if thinking_str is not None:
-            parsed = parse_thinking(thinking_str)
-            if parsed is not None and supports_thinking(model):
-                thinking = parsed
+        model = self.build_model(main=model_name)
         return PhaseTransition(
-            function=target, model=model, thinking=thinking,
+            function=target, model=model,
+            thinking=thinking_setting(model, thinking_str),
             overlay=spec.overlay,
             handoff=store.phase_handoff(nxt) if nxt is not None else '',
         )
@@ -1026,7 +1193,8 @@ class Engine:
         return chosen if chosen in FUNCTIONS else 'main'
 
     def _configured_thinking(self, session_id: str | None = None):
-        """The thinking level the session's role runs at (None when unset/off).
+        """The thinking level the session's role runs at (None when unset, False
+        when off).
 
         R114: thinking is per role. `main` is a registry role like any other
         (functions.py), so the session's own level comes from
@@ -1078,7 +1246,7 @@ class Engine:
             history: list = []
             cm = self._history.context_manager(
                 model_name, chain=failover_names(resolved),
-                thinking_on=thinking_reaches(resolved, thinking),
+                thinking_on=will_think(resolved, thinking),
             )
             ctx_stats = cm.usage(history)
             traced({
@@ -1105,7 +1273,7 @@ class Engine:
         traced(boot_event)
         cm = self._history.context_manager(
             model_name, chain=failover_names(resolved),
-            thinking_on=thinking_reaches(resolved, thinking),
+            thinking_on=will_think(resolved, thinking),
         )
         # R106 #462: the summarising compaction moved into _assemble_agent.
         # Its budget is "what is left of the window", and what is left is not
@@ -1146,6 +1314,7 @@ class Engine:
         lane=None,
         phase: PhaseTransition | None = None,
         spend_ledger=None,
+        run_id: str | None = None,
         on_event: Callable[[object], None] | None = None,
     ) -> AgentSpec:
         """Toolsets + instructions + the Agent, and the prompt to feed it."""
@@ -1180,7 +1349,7 @@ class Engine:
             approvals=approvals,
             subagent_model=subagent,
             thinking=thinking,
-            review_model=self._extraction_model,
+            review_model=self._build_review_model(),
             vision_model=vision_model,
             embedder=self.embedder,
             on_edit=on_edit,
@@ -1188,7 +1357,9 @@ class Engine:
             emitter=traced,
             lane=lane,
             main_model=prepared.resolved,
+            model_resolver=self.function_model,
             spend_ledger=spend_ledger,
+            run_id=run_id,
         )
         toolsets = await build_all(plugin_ctx)
         # Surface dead MCP servers to the agent: a mandated-but-unavailable
@@ -1320,9 +1491,10 @@ class Engine:
             per_request=self._config.models.compact_per_request,
             models=self._config.models,
         )
+        settings = self._prompts.model_settings(
+            self._services, prepared.resolved, thinking)
         agent = self._prompts.agent(
-            prepared.resolved, instructions, toolsets,
-            self._prompts.model_settings(self._services, prepared.resolved, thinking),
+            prepared.resolved, instructions, toolsets, settings,
             capabilities=caps, name='main',
         )
 
@@ -1364,6 +1536,7 @@ class Engine:
         return AgentSpec(
             agent=agent, run_prompt=run_prompt, instructions=instructions,
             toolsets=toolsets, history=prepared.history, capabilities=caps,
+            settings=settings,
         )
 
     async def _finalize_run(
@@ -1383,6 +1556,8 @@ class Engine:
         started,
         lane=None,
         diff_before: str,
+        tree_before: str | None = None,
+        load_before: frozenset[str] | None = None,
         run_touched: list | None = None,
         spend_ledger=None,
     ) -> RunOutcome:
@@ -1407,10 +1582,19 @@ class Engine:
                 agent_spec.toolsets, agent_spec.history, result, workdir,
                 test_command, shell_bin, max_test_iterations, emit, lane=lane,
                 capabilities=agent_spec.capabilities,
+                settings=agent_spec.settings,
             )
             # #81: the loop returns every request's usage (main + retries);
             # bill the whole sequence exactly once below.
             usages = retry_usages
+
+        # A long run's work is on its own branch, so this tree is not it.
+        load_problems: list[str] = []
+        if lane is None:
+            result, repair_usages, load_problems = await self._repair_load(
+                session_id, prepared, agent_spec, result, workdir, load_before,
+                traced)
+            usages = [*usages, *repair_usages]
 
         from .telemetry import sum_usages
 
@@ -1432,6 +1616,10 @@ class Engine:
         # thread, not the event loop (review finding on b3817ad).
         diff_after = await asyncio.to_thread(self._diff_fingerprint, workdir)
         run_changed = bool(run_touched) or diff_after != diff_before
+        tree_after = await asyncio.to_thread(tree_state, workdir)
+        files_changed = None
+        if lane is None and tree_before and tree_after:
+            files_changed = bool(run_touched) or tree_after != tree_before
         # Post-run passes (extraction + claims audit) run in the background:
         # RUN_FINISHED must not wait ~90s on them (user friction). The next
         # turn drains them before its prompt is assembled, so extraction
@@ -1446,6 +1634,8 @@ class Engine:
             output=result.output,
             model_name=prepared.model_name,
             lane_note=lane.summary_note() if lane is not None else None,
+            files_changed=files_changed,
+            load_problems=tuple(load_problems),
         )
 
     async def _post_run_tail(self, session_id: str, result, workdir, approvals,
@@ -1598,15 +1788,25 @@ class Engine:
             fraction = min(
                 1.0, max(0.05, cm.history_target / max(1, cm.available)),
             )
-            trimmed, cleared = mechanical_compact(
-                history, cm, keep_budget_fraction=fraction, force=True,
-            )
-            if not cleared:
+            # A thinking run is retried with thinking off (`_run_agent`), which
+            # is a different request whatever the history weighs. So a history
+            # that already fits is left whole: trimming it cannot help. Measured
+            # 2026-12-26: cut to 39,593 real tokens, the retry looped again and
+            # spent 49,256.
+            thinking = cm.answer_floor is not None
+            trimmed, cleared = history, 0
+            if not thinking or estimated_before > cm.history_target:
+                trimmed, cleared = mechanical_compact(
+                    history, cm, keep_budget_fraction=fraction, force=True,
+                )
+            if not cleared and not thinking:
                 return None
-            self._history.persist(session_id, trimmed)
+            if cleared:
+                self._history.persist(session_id, trimmed)
             traced({
                 'type': 'CONTEXT_RETRY',
                 'reason': 'output token limit',
+                **({'thinking': 'off'} if thinking else {}),
                 'target_history': cm.history_target,
                 'answer_floor': cm.completion_floor,
                 'estimated_before': estimated_before,
@@ -1669,6 +1869,9 @@ class Engine:
         The retry is deliberately not a loop: a second identical rejection
         means the trim cannot make it fit, and repeating it would spend money
         on a request the provider has already refused.
+
+        An answer that was only repeating itself gets the same one retry, from
+        the request it was answering (`repetition.RepetitionWatch`, R111).
         """
         if stream:
             traced({'type': 'RUN_STARTED'})
@@ -1677,25 +1880,45 @@ class Engine:
         # has already spent requests, so the retry adds to those totals instead
         # of replacing them — otherwise the refused attempt is free in the
         # budget and the per-run ceiling is applied twice.
+        from pydantic_ai import capture_run_messages
         from pydantic_ai.usage import RunUsage
 
+        from .child_run import unanswered
+        from .repetition import RepeatedAnswer
+
         usage = RunUsage()
+        thinking = cm is not None and cm.answer_floor is not None
         try:
-            return await self._drive_agent(
-                agent, prompt, history or None, traced, cp_holder,
-                persist=persist, stream=stream, usage_limits=usage_limits,
-                usage=usage,
-            )
+            with capture_run_messages() as messages:
+                return await self._drive_agent(
+                    agent, prompt, history or None, traced, cp_holder,
+                    persist=persist, stream=stream, usage_limits=usage_limits,
+                    usage=usage,
+                )
         except Exception as exc:
-            if on_overflow is None:
+            repeated = isinstance(exc, RepeatedAnswer)
+            if repeated:
+                # Not the persisted history: that one lacks the results of the
+                # last tools, and they would run a second time.
+                trimmed = unanswered(messages)
+                traced({'type': 'CONTEXT_RETRY', 'reason': str(exc),
+                        **({'thinking': 'off'} if thinking else {})})
+            elif on_overflow is None:
                 raise
-            trimmed = on_overflow(exc)
+            else:
+                trimmed = on_overflow(exc)
             if trimmed is None:
                 raise
             if stream:
                 # The overflowing attempt may have opened a text message; close
                 # it so the retry's deltas do not append to a dead one.
                 traced({'type': 'TEXT_MESSAGE_END'})
+            from .errors import output_token_limit_from
+
+            # The model thought until its allowance was gone. Asked the same way
+            # it does so again, so the rest of this run goes without thinking;
+            # the next run is back on the configured level.
+            runaway = thinking and (repeated or output_token_limit_from(exc))
             return await self._drive_agent(
                 agent,
                 # A mid-run history already ends with the unanswered request.
@@ -1703,11 +1926,12 @@ class Engine:
                 trimmed or None, traced, cp_holder,
                 persist=persist, stream=stream, usage_limits=usage_limits,
                 usage=usage,
+                model_settings={'thinking': False} if runaway else None,
             )
 
     async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
                            persist=None, stream: bool = True, usage_limits=None,
-                           usage=None):
+                           usage=None, model_settings=None):
         """One pass of the agent loop; `_run_agent` owns retry and events."""
         from pydantic_ai.messages import (
             FunctionToolCallEvent,
@@ -1718,17 +1942,22 @@ class Engine:
             TextPartDelta,
         )
 
+        from .repetition import RepetitionWatch, thinking_limit
+
         emit = traced
         async with agent.iter(prompt, message_history=history or None,
-                              usage_limits=usage_limits,
-                              usage=usage) as run:
+                              usage_limits=usage_limits, usage=usage,
+                              model_settings=model_settings) as run:
             async for node in run:
                 if agent.is_model_request_node(node):
                     if not stream:
                         continue
                     emit({'type': 'TEXT_MESSAGE_START', 'role': 'assistant'})
+                    watch = RepetitionWatch(
+                        thinking_limit(self._config.models, run.ctx.deps.model))
                     async with node.stream(run.ctx) as node_stream:
                         async for event in node_stream:
+                            watch.see(event)
                             if isinstance(event, PartStartEvent) and isinstance(
                                 event.part, TextPart
                             ):

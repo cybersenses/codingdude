@@ -28,6 +28,23 @@ __all__ = ['SymbolInfo', 'describe_ts_change', 'ts_symbol_spans']
 
 _WRAP_NODES = frozenset({'export_statement'})
 
+#: Nodes that only hold declarations. Function bodies are never looked into, so
+#: a block here is always the body of another holder.
+_HOLDERS = frozenset({
+    'namespace_declaration', 'namespace_definition', 'internal_module',
+    'module', 'ambient_declaration', 'expression_statement', 'mod_item',
+    'linkage_specification', 'preproc_ifdef', 'preproc_if', 'preproc_else',
+    'template_declaration', 'type_declaration',
+    'if_statement', 'else_clause', 'elif_clause', 'for_statement',
+    'while_statement', 'do_group',
+    'declaration_list', 'statement_block', 'compound_statement',
+})
+#: Holders that are part of the definition in them: `template<...>`, Go's `type`.
+_PREFIXES = frozenset({'template_declaration', 'type_declaration'})
+_FUNCTION_VALUES = frozenset({
+    'arrow_function', 'function_expression', 'generator_function',
+})
+
 
 @dataclass(frozen=True)
 class SymbolInfo:
@@ -85,7 +102,8 @@ def _signature_text(node, source: bytes) -> str:
 
 
 def _is_symbol(node, spec: LanguageSpec) -> bool:
-    return node.type in spec.function_nodes or node.type in spec.class_nodes
+    return (node.type in spec.function_nodes or node.type in spec.class_nodes
+            or node.type in spec.type_nodes)
 
 
 def _name_node(node, spec):
@@ -99,9 +117,14 @@ def _name_node(node, spec):
     # type, not the symbol name.
     declarator = node.child_by_field_name('declarator')
     while declarator is not None:
-        if declarator.type in ('identifier', 'field_identifier'):
+        if declarator.type in (
+                'identifier', 'field_identifier', 'type_identifier',
+                'qualified_identifier', 'destructor_name', 'operator_name'):
             return declarator
-        declarator = declarator.child_by_field_name('declarator')
+        inner = declarator.child_by_field_name('declarator')
+        if inner is None and declarator.type == 'reference_declarator':
+            inner = declarator.named_children[-1]
+        declarator = inner
     # Rust impl_item: the type lives in the 'type' field.
     type_field = node.child_by_field_name('type')
     if type_field is not None:
@@ -127,32 +150,37 @@ def _collect(source: bytes, spec: LanguageSpec) -> dict[str, SymbolInfo]:
 
     tree = Parser(spec.grammar).parse(source)
     found: dict[str, SymbolInfo] = {}
-    for child in tree.root_node.named_children:
-        node = _unwrap(child)
-        if not _is_symbol(node, spec):
-            continue
-        name = _node_name(node, spec)
-        if name is None:
-            continue
+
+    def add(name: str, node) -> None:
         found[name] = SymbolInfo(
-            node.start_byte,
-            node.end_byte,
-            _signature_text(node, source),
-        )
-        if node.type in spec.class_nodes:
-            body = _body_container(node)
-            if body is None:
-                continue
-            for member in body.named_children:
-                if not _is_symbol(member, spec):
-                    continue
-                member_name = _node_name(member, spec)
-                if member_name:
-                    found[f'{name}.{member_name}'] = SymbolInfo(
-                        member.start_byte,
-                        member.end_byte,
-                        _signature_text(member, source),
-                    )
+            node.start_byte, node.end_byte, _signature_text(node, source))
+
+    def visit(node, prefix: str = '', whole=None) -> None:
+        node = _unwrap(node)
+        if _is_symbol(node, spec):
+            name = _node_name(node, spec)
+            if name is None:
+                return
+            add(prefix + name, whole or node)
+            if node.type not in spec.function_nodes:
+                body = _body_container(node)
+                for member in body.named_children if body is not None else ():
+                    visit(member, f'{prefix}{name}.')
+        elif node.type in _HOLDERS:
+            alone = node.type in _PREFIXES and sum(
+                _is_symbol(c, spec) for c in node.named_children) == 1
+            for child in node.named_children:
+                visit(child, prefix, node if alone else None)
+        elif node.type in ('lexical_declaration', 'variable_declaration'):
+            for child in node.named_children:
+                value = child.child_by_field_name('value')
+                if value is not None and value.type in _FUNCTION_VALUES:
+                    name = _node_name(child, spec)
+                    if name is not None:
+                        add(prefix + name, node)
+
+    for child in tree.root_node.named_children:
+        visit(child)
     return found
 
 

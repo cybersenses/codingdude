@@ -1533,6 +1533,13 @@ committed `docs/Screenshots/` captures):
 Eight defect images, six clean. The defects are tracked as R98 rather than
 folded in here - this item was "run the gate", and the gate is run.
 
+`sample-approval.png` is not an app screen, so R98 did not cover it. Looked at
+again on 2026-12-29, two of its five findings stand: the border of "Approve all
+matching" is faint, and the filled "Revert" competes with "Approve once". The
+other three do not show in the current render: the metadata row has clear gaps,
+no diff line overflows, and the code header has room. Fix the two before that
+graphic is published; it is untracked and re-rendering it is out of scope here.
+
 Operator config, written under explicit permission (2026-11-16):
 
 1. `[models] vision = "deepseek:deepseek-flash"` is **set** in
@@ -1685,6 +1692,25 @@ response after more than 180 seconds, so the Diff panel stays on "loading..." an
 the live diff could not be photographed for the verdict above. The handler
 (`src/codingdude/server.py:1024`) runs `git diff HEAD` under a 30s cap and then
 `summarize()` plus `impact_graph()` with none.
+
+**Second look (2026-12-29)**, in a separate copy of the app with a copy of the
+real data: the walk opened all 21 panels with no page error and no 5xx, and the
+chat, editor, call graph, control flow, cost, waterfall, trace, diff and planning
+panels were each looked at. None of the findings above is back, and the live diff
+now loads. Four new defects, all fixed:
+
+- Chat: a wide code block ran out of its bubble and off the window. It scrolls
+  inside the bubble now.
+- Architecture map: it said "No source files yet" while it was still loading.
+- Architecture map: it listed `.venv` and `node_modules` before leaving them out
+  (22 s here with the structure list, now about 6 s), and stopped at 200 files,
+  which dot folders used up before the project's own code.
+- Architecture map: with that many files every box was a few pixels wide. Above
+  40 files it shows folders with their file counts, at a readable size.
+
+The two flaws R97 found in the approval card are fixed in the same change: Revert
+is visible at rest, "Approve all matching" has a clear border, and a long command
+wraps.
 
 ## R99 — Trace viewer: verify the documented collector instead of asserting it
 **Status:** done
@@ -2117,11 +2143,112 @@ Tool surface grows by exactly two: `plan_fanout` and `delegate_many` (fan-out in
 
 **Decisions taken for this item:** apply is gated once per Session then pattern-unlocked (ADR #211 — PRD Q2 answered); a collision is refused, never hand-merged (REQ-6); consolidation is graded by a fresh read-only grader, not by the agent that built it (REQ-9).
 
-**Still unmeasured:** PRD Q1 — does the generalist's window survive real fan-out? Answered by the first real fan-out probe (last ticket), not by a document. No requirement waits on it: REQ-7/REQ-8 are enforced by the quote and the partition check.
+**PRD Q1, measured (#487):** the generalist's window survived the one fan-out that finished. Two of three did not finish in 15 minutes on the local model, where doing the work serially took under four. See "The fan-out probe" below.
 
 ## Sequence
 
 Ten tracer-bullet tickets, in order: DE-1 envelope, DE-2 coding brief, DE-3 depth control, DE-4 partition + quote, DE-5 apply primitive, DE-6 acceptance, DE-7 consolidation, DE-8 consolidation grading, DE-9 outcomes + config, DE-10 the fan-out probe. DE-3 and DE-5 are independent of the envelope chain; DE-9 and DE-10 branch off DE-7.
+
+## The fan-out probe (#487, 2026-12-29)
+
+Three fan-out runs and one serial run. Only the first fan-out finished, so the
+table is that run against the serial one: a data point, not an average. The work is
+ticket #374 replayed from its starting commit (`8799569`): four files, one small
+edit in each, no unit importing another. Model: local Gemma 4 12B for the
+generalist, the children and the grader, thinking `low`, `max_parallel` 2.
+
+| | Fan-out | Serial |
+| --- | --- | --- |
+| Generalist window, first request | 10,914 | 10,927 |
+| Generalist window before the work | 35,483 | 40,872 |
+| Generalist window right after the work | 36,958 (+1,475) | 51,124 (+10,252) |
+| Generalist peak | 39,938 | 51,319 |
+| Generalist requests | 13 | 31 |
+| Input tokens, everyone | 900,443 | 1,112,810 |
+| Output tokens, everyone | 32,508 | 5,072 |
+| Wall time | 494 s | 200 s |
+| Units right in the tree | 3 of 4 | 4 of 4 |
+
+- **Quote against actual.** The quote said 958 tokens for the fan-out and 15,551
+  serial. The generalist's window grew by 1,475, so as a price for the window it
+  is the right order. The four children sent 516,617 input tokens between them,
+  which the quote does not price at all.
+- **Collisions:** 0. **Artifacts for the human:** 1.
+- **Gate per application (PRD Q6):** 5.6 to 6.5 s with a targeted 43-test gate.
+  This project's default gate is the whole suite, which takes minutes, once per
+  unit.
+- **`_make_venv` (PRD Q4):** 0.1 s per delegation. It is an empty venv: a child
+  cannot run this project's tests in it.
+- **The fourth unit** was correct work, refused. The generalist's one acceptance
+  command was a `grep` for the old pattern over all four files, which exits 1
+  exactly when the last file is done. Repaired: the gate alone judges each
+  application. No complete fan-out has run on the repaired code, so the repair
+  rests on its test.
+- **The two repeats** were stopped at 15 minutes with children still working (in
+  the third, 3 of 4 had come back). In both there is a stretch of four to five
+  minutes in which the GPU was busy and no request completed, which fits one
+  generation running until the 300 s client timeout. In the second the
+  generalist also chose the whole test suite as every child's proof; in the third
+  it named a test file that does not exist.
+- **So**: with this model a fan-out of four small edits is slower and less
+  reliable than serial. It buys context, not time. PRD REQ-7 and REQ-8 should be
+  read with that in mind: the quote said `take` each time.
+
+Command, run once per arm (`--arms fleet`, `--arms serial`) on a throwaway clone:
+
+```
+uv run python tools/fanout_probe.py --repo COPY --files src/codingdude/ast_tools.py \
+  src/codingdude/callgraph.py src/codingdude/deadcode.py src/codingdude/structure.py \
+  --task ticket.md --model magnitude:MODEL --base-url URL --out result.json
+```
+
+### The runs after the repairs (2026-12-29)
+
+Same ticket, files and thinking setting, with the targeted 43-test gate. "Before"
+is `6553fbd`; "after" has children running the gate, their packages installed and
+answers that only repeat themselves cut off. One run each unless noted.
+
+| Run | Units landed | Code loads | Wall time | Model answering |
+| --- | --- | --- | --- | --- |
+| Gemma 4 12B, serial, before | 4 of 4 | no | 200 s | not measured |
+| Gemma 4 12B, fan-out, before (3 runs) | 0 of 4 | unchanged | 512 s, 1,508 s, 930 s | 22% and 23% |
+| Gemma 4 12B, fan-out, after | 4 of 4 | no | 595 s | 89% |
+| Qwen4 35B-A3B, serial, before | 4 of 4 | no | 349 s | not measured |
+| Qwen4 35B-A3B, fan-out, before | 4 of 4 | yes | 1,019 s, refused | 76% |
+| Qwen4 35B-A3B, fan-out, after | 4 of 4 | yes | 432 s | 53% |
+| Nemotron 3.5 Bolt E4B, fan-out, after | 2 of 4 | no | 164 s | 64% |
+| Bonsai 2.5 27B, fan-out, after | 4 of 4 | yes, after 758 s | 1,500 s, time limit | 41% |
+
+- **The ticket's own instructions break a fifth file.** `delegation.py` imports
+  `SKIP_DIRS` from `ast_tools.py`. Neither serial run noticed, and "4 of 4" in the
+  table above counts files, not working code. The targeted gate does not import
+  that module. Qwen4's reviewer named it in both fan-outs and the generalist
+  repaired it; Gemma's reviewer missed it.
+- **The refused run** had landed everything. Trimming waited for 80% of the budget
+  and the 32,768-token answer room ended the run at 73%; it now trims first.
+- **Bonsai 2.5 27B ran on its own llama.cpp server with one slot**, so its two
+  children took turns. The generalist then started the whole suite itself and
+  the limit ended the run; it is now told to use the project's quick check.
+  Ternary Bonsai 2 9B answered with gibberish in Magnitude and was not timed.
+- **The Qwen4 "after" run had no packages in the children's environments**, so
+  they installed test tools by hand: the 53% is from before that repair.
+- **Thinking `low` is not the same setting on both.** Gemma offers off and high
+  only and ran on high.
+
+## Known limits
+
+- The load check (`load_check.py`) reads names and imports without running them:
+  it finds a missing import, not a wrong result.
+- The quote decides on the generalist's window and shows the children's tokens and
+  time beside it, from earlier subagents on that model. It can still say `take`
+  for work that is faster done serially: the person sees both before approving.
+- One answer of a child has a deadline (300 s, then one more try with thinking
+  off), its whole run has none: only `max_requests` bounds many slow answers.
+- The gate has no baseline: on a tree that is already red it blames the first
+  change.
+- A child's shell is confined by the approval policy, not by the file system.
+- Plans and returned patches live in memory and do not survive a restart.
+- With one local model server, children share it: `max_parallel` buys little.
 
 **Not in scope:** the professional half (the closed tree's acceptance policy) — design #8 §4.4 fixes the vocabulary so it can be added without touching an open file (decision #200).
 
@@ -2255,4 +2382,11 @@ The same file passed in the full-suite run minutes earlier (1949 passed, 1 skipp
 ## Why it stays open
 
 Out of scope for R114 (nothing in that diff touches run_captured), and the repair is a process-kill problem on Windows: the kill needs to cover the whole tree and be observable — the test asserts immediately after cancellation, so a kill that is asynchronous or partial shows as "alive". Needs diagnosis, not a guess.
+
+## Diagnosis (#494)
+
+The kill was complete in 128 of 128 measured runs; the test's liveness probe
+misread exited processes whose handle was still open. Two real defects found on
+the way (an unrecorded cancellation, an endless wait when `taskkill` fails) are
+repaired. Design record: `code-design.md` (R115 #494).
 

@@ -188,7 +188,8 @@ mountable panel.
 | `cards/chatCards.jsx` | `ToolTimeline`, `EditBlock`, `AskUserCard`, `PendingArtifactCard`, `ApprovalCard`, `PlanCard` |
 | `store/useFileWorkspace.js` | shared tab/draft/dirty/diff state |
 | `panels/` | `Explorer` (TreeNode + FileTree), `Editor` (EditorPane), `Chat`, `Prompt` |
-| `panels/dock/` | `Terminal`, `Notes`, `Artifacts`, `ModelsConfig` (+`CfgTextField`/`CfgNumField`), `Planning`, `Standards`, `Diff` (`DiffPanel`) |
+| `panels/dock/` | `Terminal`, `Notes`, `Artifacts`, `Planning`, `Standards`, `Diff` (`DiffPanel`) |
+| `panels/settings/` | `Settings`, `ModelChoice`, `Connections`, `parts` - the Settings screen; its logic is `settingsModel.ts` |
 
 **Why `cards/` groups six components in one file:** they share one lifecycle —
 they appear mid-run and settle with the run — and the codebase already
@@ -1100,7 +1101,7 @@ Round 5 replaces inference-from-stored-value with an effect-generation token: ea
 
 ### R59 P4 - post-push review round 6 (GraphPanel residuals)
 
-Both round-5 delegates found the token pattern sound but incomplete. Fixed: (a) the CFG function-select fetch is user-triggered and sat outside the effect, so its writes were ungated - it now captures and re-checks the generation token, discarding responses that land after a path/session switch; (b) `structure`/`archmap` were missing from the effect-start reset, so the previous session's architecture map and structure tree bled across a session switch in repo view, silently (the repo-view catch is a bare transient-retry); they are now reset; (c) the callgraph error write ran unconditionally, so one transient poll failure blanked an already-rendered graph for ~4 s - graphError is now stamped only when that path has no successful callgraph; (d) the cfg-list success write cleared `cfg`/`cfgFn` on every 4 s poll, wiping the user's function selection every tick - path changes are owned by the effect-start reset, so the poll no longer clears them; (e) the generation token is bumped before the no-session early return, so a switch to "no session" also invalidates in-flight fetches. Also corrected round 5's note overclaim ("every fetch write" -> "every poll-effect fetch write"; the select-handler fetch was ungated until this round). Known residuals, waived: TracePanel rewind and McpPanel toggle error strings are not session-stamped (a failed mutation error can render under a different session); the dedupe of the errMsg inline form is file-scoped (ModelsConfig.jsx and sessionData.ts still carry their own copies). Verification: review-only; no jsdom, none of these guards execute under test.
+Both round-5 delegates found the token pattern sound but incomplete. Fixed: (a) the CFG function-select fetch is user-triggered and sat outside the effect, so its writes were ungated - it now captures and re-checks the generation token, discarding responses that land after a path/session switch; (b) `structure`/`archmap` were missing from the effect-start reset, so the previous session's architecture map and structure tree bled across a session switch in repo view, silently (the repo-view catch is a bare transient-retry); they are now reset; (c) the callgraph error write ran unconditionally, so one transient poll failure blanked an already-rendered graph for ~4 s - graphError is now stamped only when that path has no successful callgraph; (d) the cfg-list success write cleared `cfg`/`cfgFn` on every 4 s poll, wiping the user's function selection every tick - path changes are owned by the effect-start reset, so the poll no longer clears them; (e) the generation token is bumped before the no-session early return, so a switch to "no session" also invalidates in-flight fetches. Also corrected round 5's note overclaim ("every fetch write" -> "every poll-effect fetch write"; the select-handler fetch was ungated until this round). Known residuals, waived: TracePanel rewind and McpPanel toggle error strings are not session-stamped (a failed mutation error can render under a different session); the dedupe of the errMsg inline form is file-scoped (ModelsConfig.jsx (removed) and sessionData.ts still carry their own copies). Verification: review-only; no jsdom, none of these guards execute under test.
 
 ### R59 P4 - post-push review round 7 (cfgError recovery + testable guard)
 
@@ -1268,7 +1269,7 @@ Tests at the pre-agreed seams (tech design #3 tests line) live in a NEW tests/te
 
 #322 (R86) — full upstream ss-* family shipped + file-granularity seed backfill, from the user-requested registry audit. Method first: a registry-integrity test pair (`tests/test_seed_integrity.py`) makes the #319/#322 bug class mechanically impossible — every backticked `ss-*` token in a shipped SKILL.md must resolve to a shipped skill dir (two curated escape sets, each entry documented: `HELPER_CLASSES` = recipe-generated CSS helpers that share the prefix; `DELIBERATE_ABSENCES` = skills intentionally unshipped that routing prose must stay able to name, currently `ss-learn` only), and every relative `.md` link in a shipped SKILL.md must resolve to a real file. RED was richer than the manual audit: the audit found 6 dangling names, the test found 11 (ss-score to ss-review/ss-motion, ss-setup to ss-update/ss-component/ss-reference, ss-tokens to ss-component/ss-pattern, styleseed to ss-learn/ss-studio/ss-audit/ss-update, on top of ss-lint to ss-review/ss-a11y/ss-audit, ss-build to ss-reference, frontend-design to ss-copy). Scope correction discovered mid-flight: the 15 upstream workflows route to each other in their When-NOT-to-use sections, so shipping only the referenced 10 would have re-created the bug one layer down — "full family" honestly means all 15 missing workflows (22 upstream minus 7 shipped). Shipped: ss-a11y, ss-audit, ss-component, ss-copy, ss-dial, ss-feedback, ss-flow, ss-motion, ss-page, ss-pattern, ss-reference, ss-restyle, ss-review, ss-studio, ss-update — each SKILL.md adapted from upstream WORKFLOW.md (frontmatter to JSON line 1 per house format; slash commands to backticked skill names; $0/$1/$ARGUMENTS kept per ss-lint/ss-tokens precedent; "CodingDude notes" footer with MIT provenance and per-skill reality notes). Verbatim imports (byte-identical, from a shallow clone): 8 ss-reference scripts, studio-run.mjs + studio references, 3 ss-update scripts + preflight + upgrade-notice, applied-checks.md into the existing ss-verify (the file ss-review/ss-audit link to), engine docs placed where their consumers live (UX-WRITING to ss-copy; PRODUCT-PRINCIPLES/RULESETS/ADAPTERS/REFERENCE-COMPILER/cases-README to ss-reference; STUDIO-PIPELINE + PRODUCT-PRINCIPLES to ss-studio; DESIGN-LANGUAGE to ss-flow and ss-feedback; PRESETS to ss-restyle). Revision discipline: our ss-resolve snapshot is NOT current (4 of 6 spot-checked files differ from upstream), and upstream's own ss-update forbids mixed-revision payloads — so the newer resolver extras (spacing scripts, recommend-spacing.mjs) were NOT imported into ss-resolve; ss-dial ships references/spacing.md (pure doc, 12KB) in its own dir and its body gates the proposal script on engine revision. ss-update's body is honestly re-scoped for CodingDude: install channel here is the seed backfill (add-missing, never overwrite), so upstream npx/marketplace refresh steps and the consolidation script against upstream's unified layout are marked not-applicable; an update-available verdict routes to "tell the user, let them update the vendored seed as a deliberate change". styleseed's router list no longer claims ss-reference/ss-studio/ss-audit/ss-update are "Not installed" (they now are); ss-learn stays listed as deliberately absent with the report-and-route protocol. writing-skills gained its long-missing companion testing-skills-with-subagents.md (the SKILL.md linked it; upstream never published the file — 0 search hits; authored from the skill's own methodology: pressure-scenario design rules, the five pressure types, plugging-holes loop, micro-testing with no-guidance controls, meta-testing). Second code change, second propagation gap: seed.py backfill was child-granularity, so a file added to an already-user-owned skill dir never reached existing homes (exactly the applied-checks.md and companion cases) — `_backfill_files` (recursive add-missing, file-vs-dir collision guarded by target.is_dir()) now runs inside existing children; the never-overwrite invariant is unchanged and test-pinned both ways (companion arrives, user's edited SKILL.md/NOTES.md byte-identical). Known limit, disclosed: seed-level corrections to files the user already owns (styleseed's routing list, ss-lint's body) reach fresh installs only; per the design, user-owned files are never overwritten. RED evidence: 4 tests failed (2 backfill, 2 integrity) before code/skills; one test-side fix during RED (findall tuple bug) and one wrong expectation corrected against the implementation's correct no-op behavior (documented, not silent). GREEN: integrity pair 11 passed; full gates pytest 1179 passed, 1 skipped (9m22s), ruff clean, mypy clean (79 files). Registry: 51 to 66 skills.
 
-#321 (R86) — lineup slot picker: reachable-model suggestions for the config screen's `provider:model` fields (the R84 spec partial, shipped as prefix-suggest free text). Design, confirmed with the operator (Q1–Q4): hybrid source (live fetch, free-text fallback), datalist upgraded in place (input stays the single write path per R84b), slots + per-function fields both covered, native providers stay free-text. Backend: `list_provider_models(config, timeout_s=10.0, transport=None)` in config.py beside `verify_provider_keys`, mirroring its proven structure — catalog-driven root resolution (`d.base_url` → `config.models.fallback_base_url` when `smoke_prefers_fallback_base_url` → `catalog.base_url` → `catalog.smoke_url`), `_LEGACY_ENV_VARS` inclusion (env-only zai still lists), injectable transport for tests (GET, no body — the `payload is None` branch), per-provider result `{'configured', 'ok', 'status', 'detail', 'models'}`. OpenAI-compatible only: `GET {root}/models`, parse the `{'data': [{'id': …}]}` shape (Ollama's `/v1/models` shim returns it too), ids sorted; native providers (anthropic/google — no catalog endpoint) report `ok None, models []` with the not-listed reason (Q4: free-text stays); `needs_key=False` (ollama) fetches without an Authorization header; no key + needs_key → `configured False`, no request. Read-only: no config writes, no secrets echoed (transport-level detail strings are truncated like smoke's). Endpoint `GET /config/provider-models` beside `/config/verify` (same `{'providers': …}` envelope). Frontend: new `frontend/src/lineup.ts`, pure `lineupSuggestions(cfg, fetched)` — `fetched null` → today's bare prefixes (byte-compat default); fetched → one `provider:model-id` option per listed model, bare prefix retained for failed/empty/native providers, sorted and deduped. `ModelsConfig` section 2 gains a "fetch model list" button (fetching/error/fetched state, terse per-provider status line) feeding the existing `provider-model-suggest` datalist; `CfgTextField` gains an optional `list` prop so non-model fields (fallback_base_url) stop receiving model suggestions. Impact audited: composer `/models` and `models_payload` untouched; engine untouched; the endpoint is additive; `/config/models` PUT path untouched. Tests: backend in tests/test_config_api.py (injected transports, secret-leak probe on the raw response), frontend lineup.test.ts (pure function).
+#321 (R86) — lineup slot picker: reachable-model suggestions for the config screen's `provider:model` fields (the R84 spec partial, shipped as prefix-suggest free text). Design, confirmed with the operator (Q1–Q4): hybrid source (live fetch, free-text fallback), datalist upgraded in place (input stays the single write path per R84b), slots + per-function fields both covered, native providers stay free-text. Backend: `list_provider_models(config, timeout_s=10.0, transport=None)` in config.py beside `verify_provider_keys`, mirroring its proven structure — catalog-driven root resolution (`d.base_url` → `config.models.fallback_base_url` when `smoke_prefers_fallback_base_url` → `catalog.base_url` → `catalog.smoke_url`), `_LEGACY_ENV_VARS` inclusion (env-only zai still lists), injectable transport for tests (GET, no body — the `payload is None` branch), per-provider result `{'configured', 'ok', 'status', 'detail', 'models'}`. OpenAI-compatible only: `GET {root}/models`, parse the `{'data': [{'id': …}]}` shape (Ollama's `/v1/models` shim returns it too), ids sorted; native providers (anthropic/google — no catalog endpoint) report `ok None, models []` with the not-listed reason (Q4: free-text stays); `needs_key=False` (ollama) fetches without an Authorization header; no key + needs_key → `configured False`, no request. Read-only: no config writes, no secrets echoed (transport-level detail strings are truncated like smoke's). Endpoint `GET /config/provider-models` beside `/config/verify` (same `{'providers': …}` envelope). Frontend: new `frontend/src/lineup.ts` (removed), pure `lineupSuggestions(cfg, fetched)` — `fetched null` → today's bare prefixes (byte-compat default); fetched → one `provider:model-id` option per listed model, bare prefix retained for failed/empty/native providers, sorted and deduped. `ModelsConfig` section 2 gains a "fetch model list" button (fetching/error/fetched state, terse per-provider status line) feeding the existing `provider-model-suggest` datalist; `CfgTextField` gains an optional `list` prop so non-model fields (fallback_base_url) stop receiving model suggestions. Impact audited: composer `/models` and `models_payload` untouched; engine untouched; the endpoint is additive; `/config/models` PUT path untouched. Tests: backend in tests/test_config_api.py (injected transports, secret-leak probe on the raw response), frontend lineup.test.ts (pure function).
 
 R87 (#323-#327) - wireframes v2: proportions, widget sketches, flow map, artifact chat card. Live-use verdict on the first real pack (operator: "a kid with a crayon could have done better") grounded four defects in the shipped R85 renderer: no proportions (grid auto-sizing made every column content-width), widget vocab rendered as text tags instead of drawings, notes crammed inline, and a minimal flow map; plus the #189 bug class repeating - emitted wireframes/html had zero chat presence. Backend unchanged (artifacts.py `_validate_wireframe` passes extra fields through, verified before design). Seam: wireframes.ts adds optional per-screen `columns`/`rows` weight lists (tolerant parse: present-but-invalid dropped with a problems entry, absent stays absent via conditional spread so old packs keep byte-identical shape) and `screenTracks()` mapping authored weights onto the template's own track counts as fr tracks (wrong length or bad values degrade to an equal split with a reported problem; absent is the silent v1 path). WireframeView v2: fixed 16:10 canvas per templated screen with a title bar, `Sketch` glyph per widget kind (nav/list/text bars, indented code lines, chart polyline, form fields+button, crossed image box, ruled table grid, action/tab pills, header band, placeholder hatch; unknown kinds get an honest generic box), notes moved to the region title attribute, flow map moved below the canvases. WireframeFlowMap v2: nodes carry title + region count (`data-map-regions`), trigger/label moved into hover `<title>` (negative test pins no visible text spam), arrowhead contract pinned. Chat surfacing: `emittedArtifacts()` (pending html+wireframe, cap 3) feeds a read-only `EmittedArtifactCard` (title, kind, View, dismiss) whose View goes through `requestArtifactFocus` - a module-level bus in artifacts.ts that records the id AND dispatches `cd-focus-artifact`; the shell (always mounted) activates the Artifacts panel on the event, while the panel consumes the bus at mount, so a View click on a CLOSED panel still scrolls to and rings the artifact (evaluator-caught race on attempt #148: a bare event dies while the panel mounts - fixed, real dispatch + jsdom open/closed-panel ring/scroll tests added, jsdom added as a dev dep for them). Docs: wireframes skill gains the proportions authoring rule (rule 5 + mistakes-table row) and columns/rows DSL reference; manual updated (proportions, sketches, hover notes, map-below, worked example carries columns/rows). Gates: vitest 277 passed (28 files), eslint rc=0, vite build ok (26.22s); scoped wireframes 47 + artifacts 16. Visual gate (webapp-testing, live server, evidence .scratch/wf_gate_*.png, inspected via vision): chat card renders, View click focuses + rings the artifact in the opened Artifacts panel, computed `grid-template-columns` on the live canvas = 110.078/137.594/302.719/137.609 px (exactly 16/20/44/20 of 692), aspect-ratio 16/10, 13 sketch glyphs, flow map legible (two titled nodes, region counts, arrowhead). Demo pack re-emitted with proportions (artifact nCQDeLPtero); frontend is dist-served, so a hard refresh shows v2 without a bounce. Two evaluator NEEDS_WORK rounds were taken and fixed (placeholder-vocab omission + under-covered glyph map on #324; the closed-panel focus race + missing dispatch/scroll tests on #326) - both re-released PASS.
 
@@ -3532,6 +3533,40 @@ expects) and `tests/test_context_reserve.py`, whose stubbed `context_manager`
 lambda did not accept the new `thinking_on` keyword. Both were the tests doing
 their job; neither was a defect in the fix.
 
+## Settings - the Config panel is replaced
+
+The Config panel asked for `provider:model` strings, base URLs and token limits
+before anything worked. `panels/settings/` replaces it: a line saying whether a
+message would reach a model, the model by name, a row per function, connections,
+and the rest under Expert settings. The logic is pure and lives in
+`frontend/src/settingsModel.ts`; the panels only render it.
+
+- **Every choice saves at once and has an exact Undo.** There is no Save button
+  to forget. Undo writes back the values that were there, not a default.
+- **"Same as your model" is equality, not a new config value.** Changing the
+  main model moves the slots that named the old one and leaves the rest. The
+  config shape is unchanged, so hand-written files keep working.
+- **A thinking level is never rewritten by a model change.** Levels belong to
+  the function. When the model lacks the saved level the row says what is used
+  instead, following the same rounding the request path applies.
+- **Keyless loopback servers are first-class.** They were reported as having no
+  key and never listed. Checking one reads `/models`; it never starts a
+  generation.
+- **The evaluator role covers every review.** `review_diff` and the plan review
+  ran on the subagent model. Both now resolve the `evaluator` entry, and an
+  entry with only `thinking` keeps the subagent model at that level.
+
+*Every function's model has the backup.* `Engine.function_model(name)` builds a
+helper's, specialist's, evaluator's or reviewer's model as `WithBackup`: the
+configured `fallback` behind it, `FitsOwnWindow` as in the main chain, and the
+function's own model name, so budgets and records stay about that one while spend
+is priced by the model that answered. The run hands it to its tools as
+`PluginContext.model_resolver`. `fallback == main` ("No backup" in Settings) now
+means none anywhere; it only held for the main model itself. `MODEL_FAILOVER`
+carries `model` and `backup`, the chat shows them (`runs.takeover`), and a review
+from the button says it in its last line. Memory extraction and summaries keep
+none: they can be skipped, and run when nobody is watching the spend.
+
 ## R114 — thinking is a per-role setting; `off` reserves nothing
 
 Two defects, one change, because they are the same defect seen twice: a knob
@@ -3598,7 +3633,7 @@ left `SyntaxError`-truncated and broke the AST-scan guards in
 them.
 
 **The panel still offered the retired knob** (found on the live dev server, not
-by a test). `ModelsConfig.jsx` section 4 rendered a `thinking` select bound to
+by a test). `ModelsConfig.jsx` (removed) section 4 rendered a `thinking` select bound to
 `model.thinking` and the per-role select's empty option read `(global setting)`;
 the payload no longer carries the key, so touching that dropdown and pressing
 Save hit `save_models`' unknown-key guard — proven against a throwaway config
@@ -3608,3 +3643,352 @@ limits", and the empty option reads `(provider default)` — the honest meaning
 of an unset role. Bundle rebuilt: `/health` reports `ui.stale: false` with sha
 `19e79d3-dirty`. Evidence: vitest 351/351, `npm run build` exit 0, full
 `uv run pytest -q` → 1949 passed, 1 skipped, exit 0.
+
+## R115 #494 - the kill was complete; the test's eyesight was not
+
+**Which of the two was it.** The ticket asked not to paper over the flake
+without knowing whether the kill is incomplete. Measured on Windows with a
+probe that ran 64 cancellations and 64 timeouts under eight-way concurrency and
+asked two questions of every killed process: 0 of 128 were still running, and
+the test's own probe called 68 of them alive. The test asked whether
+`OpenProcess` succeeds. It does for a dead process while anyone still holds a
+handle, and asyncio's transport holds one until it is collected.
+`processes._pid_alive` already asked the right question
+(`WaitForSingleObject`), so the tests now use it and the second probe is gone.
+
+**Two defects the investigation did find in `run_captured`.**
+
+- A cancelled command stayed `running` in the `ProcessRegistry` forever: only
+  the timeout path called `finish`.
+- `taskkill` is itself a process with a timeout. When it failed, the timeout
+  path polled for an exit nobody had caused, without end.
+
+**Design.** `_end_tree(proc, registry)` is the one teardown for both paths: kill
+the tree, wait for the exit, close the pipes, record `killed`. If the tree kill
+has not shown up as an exit within `_KILL_GRACE_SECONDS`, the direct child is
+terminated by handle, so the wait always ends. Cancellation awaits it under
+`asyncio.shield`, so the child is reaped before `CancelledError` propagates and
+a test can assert that with no sleep.
+
+**Limit, stated.** The by-handle fallback reaches the direct child only. If
+`taskkill` fails, grandchildren survive; a Windows job object would close that
+and is a larger change than this ticket.
+
+## R111 #483 - acceptance is re-derivation, not belief (DE-6, REQ-4)
+
+**What it does.** `apply_delegation` now runs patch -> gate -> verdict as one
+step. `acceptance.resolve_gate_command` picks the gate, `acceptance.rederive`
+runs it and the return's claims in the workdir, and anything that does not
+survive is reverse-applied. `ApplyVerdict` refuses to be constructed as
+`accepted` without a green `CommandEvidence`, and `apply` calls `rederive`
+directly rather than through an injectable hook, so there is no seam through
+which a verdict could be accepted unproven.
+
+**Order of the gate, a conflict resolved.** Design #8 section 4.6 puts the
+brief's `acceptance` first; ticket #483, written later, puts the project's
+`[fleet].gate` first. The ticket wins, and it is the safer order: the brief is
+written by the agent whose work is being judged. `[fleet].gate` lives in the
+project's `.codingdude.toml`. The brief's `acceptance` is still re-run second.
+
+**Open tree or professional tree, a second conflict.** Design section 4.4
+reserves a refusal on a false claim for the professional tree. Ticket #483 asks
+for it here ("a contradiction blocks acceptance and names which claim failed"),
+so it is here.
+
+**Decisions worth stating.**
+
+- *The gate is chosen before the patch lands.* A patch cannot pick its own gate.
+- *A claimed command is text a child model wrote.* `--yolo` approves every
+  command, so the policy alone would let a claimed `git push` push. A claim is
+  executed only if it is one plain test, lint or type-check command, the policy
+  allows it, and the workdir has the program. Otherwise it is `not-re-derived`
+  and the verdict says so.
+- *The gate's own commands need shell consent.* The apply Pattern Approval
+  grants no shell command (#482), so an unapproved gate raises its own card,
+  asked while the tree is still untouched.
+- *Only a claim of success can be contradicted*, on exit codes, and a child is
+  held to its last word per command.
+- *One application at a time.* `DelegationLedger.applying` is held from patch to
+  verdict: a model can emit two applies in one turn.
+- *Stopping mid-gate takes the change back out*, then re-raises.
+
+**The defect this uncovered.** No real delegation could be applied. The
+delegation tool captured the sandbox diff with `.strip()`, and a patch without
+its final newline is, to git, corrupt. Every test of #482 built its patch with
+`git diff` directly, so none saw it. The capture also glued git's stderr warnings
+to the patch, lost work the child had staged or committed, and carried bytecode
+in as unappliable binary files. `_worktree_patch` returns git's stdout untouched,
+measured against the commit the worktree started from. The new tests go through
+the production tools, from the child's edit to the verdict.
+
+## R111 #484 - consolidated fan-out: apply one, gate, apply the next (DE-7)
+
+**What it does.** `delegate_many(plan_id, tasks)` runs one child per unit of a
+`plan_fanout` plan inside one tool call, then lands the returns in plan order,
+each behind its own gate, and answers with ONE summary
+(`consolidation.ConsolidationSummary`). `consolidation.py` owns the order, the
+collision verdicts and the rendering; `tools.py` owns consent, the children and
+the spend.
+
+**Decisions worth stating.**
+
+- *Everything that can refuse for free refuses first*: depth, plan id, task
+  count, approval policy, function profile, gate, budget share, then consent.
+  Consent is one card naming the files, asked before any child spends.
+- *A plan is taken once* (`PlanRegistry.retire`). Its units have landed or been
+  refused; running it again pays for the same answer.
+- *Collisions are decided over the untouched tree.* Once one of the two has
+  landed, "neither" is no longer available. `detect_collision` now honours what
+  its docstring always said: `file:*` contains every unit of that file and a
+  class contains its methods. It used to compare strings, so a module-level
+  change and a function change in one file slipped past each other.
+- *Each child spends on its own accumulator*, folded into the run's in list
+  order. Snapshots of a shared one would charge a child for what its siblings
+  spent meanwhile. The price is that no child can see the session's ceiling
+  being approached, so `delegation.fanout_share` splits what is left between
+  them up front.
+- *One child's failure is its own.* A dead endpoint becomes an `aborted` return;
+  an operator halt or a cancellation still stops everything, with the spend
+  billed and the worktrees gone (`worktrees.delegation_worktree`).
+- *The gate is chosen once per consolidation*, so an early change cannot
+  redefine the gate the later ones face.
+- *The diffs are not in the summary.* They are in the tree; N diffs in the
+  generalist's window is the cost fan-out exists to avoid (PRD Q1).
+
+**Fixed on the way.** A delegation staffed by a function profile was billed under
+the default subagent model's name; it is billed under the model that ran.
+
+**Limits, stated.** Children branch from `HEAD`: they do not see uncommitted work
+in the main tree, including changes an earlier consolidation just landed there.
+And the gate has no baseline: a tree that was already red blames the first
+return.
+
+## R111 #485 - the consolidation is graded by something that did not build it (DE-8)
+
+**What it does.** After the last application `delegate_many` hands the summary to
+`WorkEvaluator.evaluate_consolidation`: a fresh, read-only session that sees each
+specialist's task, its claim, the gate evidence, what did not land, and the
+assembled diff. Its record becomes `ConsolidationSummary.grade`, and
+`ConsolidationSummary.accepted` is true only when something landed and that grade
+is PASS. The event is `CONSOLIDATION_GRADED{verdict}`.
+
+**Decisions worth stating.**
+
+- *Only the assembled diff is graded*, not `git diff HEAD`: the workdir may hold
+  the user's own unfinished work.
+- *No verdict is NEEDS_WORK*, whatever the cause: silence, a spent budget, a dead
+  endpoint. No grader at all reads NOT ACCEPTED, "not graded".
+- *The grade is kept on the ticket attempt but never counts for it.* Release looks
+  for any PASS on the attempt and the cap counts records, so a consolidation PASS
+  written there would have unblocked a release and three of them would have used
+  up the ticket's own passes. `ExecutionStore.ticket_evaluations` is what both
+  read now; `evaluations` stays the whole history.
+- *A refused change stays in the tree.* Unlike a red gate, NEEDS_WORK is an
+  opinion about work whose gate is green, and the findings are only actionable
+  with the code in front of the reader. The summary says NOT ACCEPTED first and
+  says what to do.
+- *`evaluate` and `EVALUATOR_CAP` are untouched*, as the ticket requires. The
+  price is that the agent assembly is written twice, and the docstring says so.
+
+## R111 - what a writing subagent gets (after the model comparison)
+
+- *Edit tools.* `edit_file`, `edit_symbol` and `write_file` over its own worktree,
+  behind the same checks as the main agent's. `build_toolset(refuse_edit=...)`
+  names a path outside the brief at the edit; before, the whole patch was refused
+  after the run. Without an isolated worktree there are none.
+- *The tree as it is now.* `delegation_worktree` starts from a commit of
+  `content_tree`, on no branch, so uncommitted and untracked work is there, a
+  second fan-out builds on the first, and the patch holds the child's change
+  alone. The user's index and branches are not touched. Ignored files stay out.
+- *Finding its way.* `ast_tools.navigation` (`find_definition`, `find_references`,
+  `call_graph`, `impact`)
+  for every child, the evaluator and the reviewer. They read the files, so they
+  are right in a child's own worktree. CodeGraph is not given: started inside a
+  worktree it answers from the main tree's index and misses the child's edits.
+- *`ruff_check.new_findings`.* The changed files before and after, only what is
+  new, only where the project configures ruff. One repair round on the same
+  history and limits; what is left goes in `could_not_do`. A repair that dies
+  does not lose the work. `RUFF_CHECK` is the event.
+- *Its own price.* `delegation_outcomes.seconds` is new. `FanoutQuote` carries
+  `children_tokens`, `children_seconds` and `children_basis`: the median of the
+  last 20 coding children on that model, per unit and per wave. Without history
+  only what they must read is known, and the text says so. The approval card shows
+  it. The verdict still weighs the generalist's context alone: children always
+  cost more tokens in total, so counting them there would refuse every fan-out.
+
+## R111 #486 - outcomes, refusals and the cap (DE-9)
+
+**What it does.** `delegation_outcomes` gets a row when a child comes back,
+stops on its budget or dies, and its verdict when the return is validated.
+`db.delegation_track_record` reads it per (profile, model); a profile on three or
+more refusals in a row is named at the end of the fan-out's answer. Every
+`DELEGATION_REFUSED` and `APPLY_REFUSED` carries one reason from
+`outcomes.REFUSAL_REASONS`. `[delegation].max_parallel` is 1..4, default 2, and
+the quote prices it as `waves`.
+
+**Decisions worth stating.**
+
+- *Two vocabularies, one mapping.* `ApplyVerdict.reason` tells the agent what to
+  do next and is finer than the ticket's eight reasons; `refusal_reason` folds it
+  onto the closed set and the event carries both.
+- *`scope-violation` is now its own verdict.* A path the brief forbade and one it
+  never named were both `forbidden-path`. The first is a child ignoring its
+  brief, the second often a brief too narrow for the work.
+- *A project with no gate is refused as `red-gate`*: nothing can turn it green.
+- *The token columns are a copy.* `usage` stays the only home of spend, and
+  `session_usage` does not read the new table.
+- *The last verdict wins.* A return refused once may be applied later.
+
+## R111 #487 - the probe, and what it changed (DE-10)
+
+`tools/fanout_probe.py` runs one ticket through the production engine twice, once
+as a fan-out and once serially, and records the size of every request the main
+agent sent. The numbers and their command are in ROADMAP R111.
+
+The probe changed one decision of #484. `delegate_many` takes one `acceptance`
+for the whole plan, and it was re-run after every unit. That cannot be right for
+a command about the plan as a whole, so it now briefs the children and only the
+gate judges an application. It still is the gate when the project declares none.
+
+## R111 - a stuck answer costs a child one answer
+
+**What it does.** `child_run.run_child` runs a delegated agent and the reviewer
+of a fan-out. An answer past `ANSWER_DEADLINE_S`, or a thinking model that spent
+its allowance and said nothing (`errors.output_token_limit_from`, the main run's
+own test), is continued once from the unanswered request with thinking off.
+`child_guards` gives a child the main run's context guard, which it lacked, and
+the advertised completion cap.
+
+**Decisions worth stating.**
+
+- *The deadline sits outside the client.* A child is not streamed, so its 300 s
+  timeout covered a whole answer, and the OpenAI client resends a timeout twice
+  without saying so. A test over a real socket holds this: two requests reach the
+  server, not six, and both connections are closed.
+- *The deadline is the old timeout's number.* A model that needs longer than
+  300 s for one answer never got one here before either.
+- *`Engine._run_agent` is left alone.* It recovers from the persisted session,
+  which a child does not have. The test for a runaway is shared, the loop is not.
+- *No `max_tokens` is invented.* A child sends the configured one or the
+  advertised one; for a model with neither the provider decides, as before.
+
+## R111 - one shell for the child, its claims and the gate
+
+**What it does.** `exec_in_sandbox_dir` and `run_gate` run a command through
+`shell_argv`, like the main agent's shell tool. Both used cmd.exe on Windows.
+
+**Decisions worth stating.**
+
+- *It was found by reading a child's requests.* One spent all 40 on a one-line
+  edit: each `python -c` script of several lines came back `exit 0` and had not
+  run. The same cut made a red gate of two lines green.
+- *The gate moved too.* A claim is checked by running the child's command again,
+  and in another shell single quotes alone make a true claim false.
+- *Always bash, whatever `[shell].default` says.* Models write bash unasked. Git
+  brings it on Windows, and without git there is no worktree to run in.
+
+## R111 - a group's children run the gate they are judged by
+
+**What it does.** `delegate_many` gives each child the command
+`resolve_gate_command` chose: the project's `[fleet].gate`, else the brief's
+`acceptance`, else the project default. The brief's command used to win for the
+child and lose at the gate.
+
+**Decisions worth stating.**
+
+- *Measured before it was changed.* In two runs of ticket 374 the model answered
+  for 22% and 23% of the time. Children running the full suite were 75% and 72%,
+  and ten of those commands ended at the 300 s limit with nothing learned.
+- *A command out of time is told so, not refused.* A child may have fixed the
+  hang that stopped it, so running it again has to stay possible.
+- *The environment is installed before the child starts.* The gate may be
+  `uv run --no-sync ...`; in an empty environment children then spent their
+  requests on installing the test tools by hand (`sandbox.prepare_child_env`).
+- *Packages come from the project's own drive* (`sandbox.package_store`). uv
+  links from a store on the same drive and copies from any other: two children
+  at once took 13.3 s from another drive and 3.2 s from this one, and about
+  8 MB each on disk in place of 390 MB. The store costs 400 MB and one slower
+  first install, sits in the git directory, and is not used when uv's own store
+  is on that drive already.
+
+## R111 - an answer that repeats itself is cut off
+
+**What it does.** `RepetitionWatch` sees each part of an answer while it streams.
+When the last 2,000 characters are one fragment of at most 200, it raises
+`RepeatedAnswer`. The main agent and `run_child` ask once more, from the request
+that got no answer, with thinking off if it was on.
+
+**Decisions worth stating.**
+
+- *The text is judged, not the time.* The captured loop was a tool call: nothing
+  was thinking and tokens kept coming, so neither older recovery could see it.
+- *The rule was tried on real output first.* Of 460 logged answer parts it stops
+  the loop, at character 2,200 of 48,721, and nothing else. No tracked file of
+  this repository contains a stretch it would stop.
+- *Real output can still repeat*, a long rule of dashes for one. That costs one
+  more answer, and a second one ends the run with the fragment named.
+- *A child streams now.* `StopRepetition` hooks the event stream, and that makes
+  pydantic-ai stream the run. The spend is unchanged, except that an answer cut
+  off is charged by what had arrived.
+- *Only an exact repeat counts.* A model circling in new words is still left to
+  the answer deadline and the token allowance.
+
+## R111 - does it still load, answered without a model
+
+`src/codingdude/load_check.py` reads every Python file git knows and lists what cannot load: a
+file that does not parse, and an import of a module or name the project does not
+have. It never imports anything, because importing runs the code. The price is
+that it misses what only fails while running, such as `tools.gone`.
+
+Callers compare before and after, so a project that was already broken, or code
+this misreads, is never blamed on a run. `Engine._repair_load` hands new problems
+back to the agent before the run counts as done: twice at most, and only once
+when the first answer changed nothing. A repair that dies leaves the answer
+standing and names what is broken (`RUN_FINISHED.load_problems`). `consolidate`
+does the same comparison over a fan-out. There it marks the whole change not
+accepted instead of taking one return back out: the broken file is usually one
+that no specialist was given, so the generalist has to repair it.
+
+Not covered: other languages, projects without git, and trees over 5,000 files.
+
+## R111 - who may close a ticket
+
+This replaces DE-6's `evaluator_blocking`, which held a release back in long-run
+modes only. `release_ticket('done')` checks the step evidence, then asks
+`ExecutionStore.close_objection`: the newest verdict about the whole ticket on
+its newest attempt. A milestone's PASS does not count, and a PASS counts for the
+files it graded: `content_tree` is git's tree id over a copy of the index, equal
+before and after a commit. With no valid PASS the evaluator runs. NEEDS_WORK
+returns its findings to the agent. NO_VERDICT, a failure, or a spent cap goes to
+`ask_to_close`, a card only a person answers: `--yolo` does not, and an
+unattended run keeps the ticket open.
+
+The board's `update_ticket` tool and `PUT /planning/tickets/{id}` go through the
+same objection. The endpoint answers 409 with the reason, and the panel sends
+`override` once the user insists. A ticket that nobody claimed is the user's own
+to tick off there. Overrides are kept as an evaluation with verdict OVERRIDDEN.
+
+`ticket_execution.base_sha` is the commit at claim time and the evaluator diffs
+against it. Attempts from before this have none, and are graded on what is not
+committed. Turning subagents off does not turn the evaluator off: it is the check
+on the work, not a helper with it.
+
+## 338 - summaries a model writes
+
+`memory_summary.summarise_while_idle` runs after each compactor sweep and turns
+the plain digest (`digest_of`, both ends of the text) of `thinking`, `text` and
+`tool-return` entries into a headline and a few sentences. `digest_by` names the
+model, `plain` marks an entry the model had its chance at, NULL is still to do.
+Only the digest and subject change; `replace_digest` has no counterpart for the
+original.
+
+`local_model` decides whether to ask at all: a loopback endpoint, the model of
+the newest run, 1 to 15 minutes after that run ended, and nothing running. After
+that window the server may have unloaded it, and asking would load it again under
+whatever uses the graphics card by then. A run that starts cancels the pass. The
+server process asks the endpoint how thinking is turned off first: without that,
+Qwen4 spent the whole answer thinking on 4 of 12 entries, and with it all 12 real
+entries were summarised in 1.3 to 5.1 s each.
+
+Each entry is summarised by itself. Several tool calls are not folded into one
+entry, because the stub in the conversation points at one original.

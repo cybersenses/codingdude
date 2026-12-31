@@ -153,9 +153,14 @@ OVERFLOW_PHRASES = (
 )
 
 #: The provider reports the two numbers that make a trim target computable.
-_PROMPT_TOKENS = re.compile(r'prompt \(?(\d+)(?: tokens)?\)?')
+#: Magnitude words it `prompt is too long: 400016 tokens leave no generation
+#: capacity in a 262144-token context`: the window comes before the word.
+_PROMPT_TOKENS = re.compile(
+    r'prompt (?:is too long: )?\(?(\d+)(?: tokens)?\)?'
+)
 _WINDOW_TOKENS = re.compile(
-    r'context(?:\s+(?:window|length))?\s*(?:is|of)?\s*\(?(\d{3,})\)?'
+    r'(?:context(?:\s+(?:window|length))?\s*(?:is|of)?\s*\(?'
+    r'|(?=\d+-token context))(\d{3,})\)?'
 )
 _ANY_TOKENS = re.compile(r'(\d{3,})\s*tokens')
 
@@ -200,6 +205,16 @@ def failure_roots(exc: BaseException) -> list[BaseException]:
     for member in members:
         roots.extend(failure_roots(member))
     return roots or [exc]
+
+
+def failure_text(exc: BaseException) -> str:
+    """`Type: message` of what went wrong, each distinct cause once.
+
+    With a backup model armed the group's own message is "All models from
+    FallbackModel failed", which tells the reader nothing.
+    """
+    return '; '.join(dict.fromkeys(
+        f'{type(root).__name__}: {root}' for root in failure_roots(exc)))
 
 
 def output_token_limit_from(exc: BaseException) -> bool:

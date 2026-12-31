@@ -160,9 +160,9 @@ def test_ast_navigation_and_generic_walkers_skip_side_venvs(project: Path) -> No
 
 
 def test_callgraph_files_skip_side_venvs(project: Path) -> None:
-    files = list(callgraph._iter_source_files(project, 10_000))
-    assert _leaked(files) == []
-    assert [f.name for f in files] == ['app.py']
+    nodes = [Path(n['name']) for n in callgraph.build_module_graph(project)['nodes']]
+    assert _leaked(nodes) == []
+    assert [n.name for n in nodes] == ['app.py']
 
 
 def test_deadcode_files_skip_side_venvs(project: Path) -> None:

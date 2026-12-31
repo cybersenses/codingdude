@@ -27,7 +27,7 @@ from pathlib import Path
 
 from codingdude.pyparse import parse_python
 
-from .tools import skip_parts
+from .repo_map import source_files
 
 PY = '.py'
 JS_EXTENSIONS = {'.js', '.jsx', '.mjs', '.ts', '.tsx'}
@@ -158,23 +158,9 @@ def _js_graph(path: Path) -> dict:
 # C4-lite: every source file is a node; a cross-file import is an edge. Humans
 # read the shape of a generated project without opening every file.
 
-_SOURCE_EXTENSIONS = ('.py', '.js', '.jsx', '.mjs', '.ts', '.tsx')
 _JS_IMPORT_RE = _re.compile(
     r"""(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"]([^'"]+)['"]""")
 _JS_EXTS = ('.js', '.jsx', '.mjs', '.ts', '.tsx')
-
-
-def _iter_source_files(root: Path, max_files: int):
-    count = 0
-    for f in sorted(root.rglob('*')):
-        if not f.is_file() or f.suffix not in _SOURCE_EXTENSIONS:
-            continue
-        if skip_parts(f.relative_to(root)):
-            continue
-        yield f
-        count += 1
-        if count >= max_files:
-            return
 
 
 def _module_names(files: list[Path], root: Path) -> dict[str, Path]:
@@ -189,14 +175,14 @@ def _module_names(files: list[Path], root: Path) -> dict[str, Path]:
     return names
 
 
-def build_module_graph(workdir: Path, max_files: int = 200) -> dict:
+def build_module_graph(workdir: Path, max_files: int = 1000) -> dict:
     """Architecture map of a project: files as nodes, imports as edges (#101).
 
     Mirrors build_call_graph's shape: {"nodes": [...], "edges": [[a, b]]},
     with orphan flagging (in-degree 0) via _finish.
     """
     root = Path(workdir)
-    files = list(_iter_source_files(root, max_files))
+    files = source_files(root, max_files)
     by_module = _module_names(files, root)
     rel_of = {f: f.relative_to(root).as_posix() for f in files}
 

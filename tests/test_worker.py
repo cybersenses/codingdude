@@ -23,6 +23,8 @@ flag is parsed but never forwarded (self-review H2: `--fix-loop`).
 import argparse
 from pathlib import Path
 
+import pytest
+
 
 def _args(**over) -> argparse.Namespace:
     base = dict(
@@ -697,3 +699,37 @@ def test_wire_interactions_ask_user_works_in_yolo_mode(monkeypatch):
         assert answers == {'q?': 'yes'}
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize('changed, said', [
+    (False, {'files_changed': False}), (True, {'files_changed': True}), (None, {})])
+def test_the_finished_event_says_whether_files_changed(monkeypatch, changed, said):
+    import asyncio
+    from types import SimpleNamespace
+
+    from codingdude import worker
+
+    monkeypatch.setattr(worker, 'trace_terminal', lambda *a: None)
+    events = []
+    asyncio.run(worker._finish_run(
+        object(), _args(), events.append,
+        outcome=SimpleNamespace(status='complete', output='x', files_changed=changed)))
+    event = events[-1]
+    assert event['type'] == 'RUN_FINISHED'
+    assert {k: v for k, v in event.items() if k == 'files_changed'} == said
+
+
+@pytest.mark.parametrize('broken, said', [
+    (('a.py: why',), {'load_problems': ['a.py: why']}), ((), {})])
+def test_the_finished_event_names_what_no_longer_loads(monkeypatch, broken, said):
+    import asyncio
+    from types import SimpleNamespace
+
+    from codingdude import worker
+
+    monkeypatch.setattr(worker, 'trace_terminal', lambda *a: None)
+    events = []
+    asyncio.run(worker._finish_run(
+        object(), _args(), events.append,
+        outcome=SimpleNamespace(status='complete', output='x', load_problems=broken)))
+    assert {k: v for k, v in events[-1].items() if k == 'load_problems'} == said

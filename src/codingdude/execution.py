@@ -20,9 +20,15 @@ per-step progress with verification evidence, and a heartbeat. A fresh session
 resumes by reading the latest attempt instead of re-deriving state from git.
 """
 
+import asyncio
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from pydantic_ai import FunctionToolset
 
@@ -102,6 +108,66 @@ def _drift_flags(steps: list[dict]) -> dict:
 #: fix loops, and milestone passes share it; exhaustion stops the loop and
 #: surfaces NEEDS_OPERATOR — the convergence alarm against runaway cost.
 EVALUATOR_CAP = 3
+
+#: The user closed the ticket without a PASS.
+OVERRIDDEN = 'OVERRIDDEN'
+#: The evaluator ran and never said anything usable, or failed.
+NO_VERDICT = 'NO_VERDICT'
+
+
+def _git(workdir: str, *args: str, env: dict | None = None) -> str | None:
+    try:
+        out = subprocess.run(
+            ['git', *args], cwd=workdir, capture_output=True, text=True,
+            timeout=60, env={**os.environ, **env} if env else None)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _head(workdir: str) -> str | None:
+    return _git(workdir, 'rev-parse', '--verify', 'HEAD')
+
+
+def content_tree(workdir: str) -> str | None:
+    """What the files say, as git's own tree id; None without git.
+
+    The same before and after a commit, so committing graded work does not make
+    its PASS stale. Written through a copy of the index: the user's is not touched.
+    """
+    index = _git(workdir, 'rev-parse', '--git-path', 'index')
+    if index is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix='codingdude-tree-') as tmp:
+        copy = Path(tmp) / 'index'
+        try:
+            shutil.copyfile(Path(workdir) / index, copy)
+        except OSError:
+            pass  # a repository without an index yet: git makes one
+        env = {'GIT_INDEX_FILE': str(copy)}
+        if _git(workdir, 'add', '--all', '.', env=env) is None:
+            return None
+        return _git(workdir, 'write-tree', env=env)
+
+
+async def ask_to_close(approvals, ticket_id: int, why: str) -> bool:
+    """Ask the person, and only a person, to close a ticket without a PASS.
+
+    No switch answers for them: not `--yolo`, not a long-run mode, not an
+    approved pattern. Nobody to ask means no.
+    """
+    if approvals is None or getattr(approvals, 'ask', None) is None \
+            or getattr(approvals, 'mode', None) == 'unattended':
+        return False
+    return await approvals.ask(
+        f'CLOSE TICKET #{ticket_id} WITHOUT A PASS - {why}'
+    ) in ('approve', 'pattern')
+
+
+#: The trigger of a fan-out's own grade (R111 DE-8). It is kept on the attempt as
+#: history, and is neither the ticket's PASS nor one of its capped passes: it
+#: graded a diff, not the ticket's contract.
+CONSOLIDATION_TRIGGER = 'consolidation'
 
 #: Plan-step marker syntax (DE-2 #296, pinned by test): leading [tag] groups
 #: on a plan step — [milestone] flags a boundary evaluation; [function:name]
@@ -188,8 +254,8 @@ class ExecutionStore:
         cur = self.db._conn.execute(
             'INSERT INTO ticket_execution'
             ' (ticket_id, workdir, session_id, status, plan_json, steps_json,'
-            '  heartbeat_at, created_at)'
-            " VALUES (?, ?, ?, 'claimed', ?, ?, ?, ?)",
+            '  base_sha, heartbeat_at, created_at)'
+            " VALUES (?, ?, ?, 'claimed', ?, ?, ?, ?, ?)",
             (
                 ticket_id,
                 self.workdir,
@@ -200,6 +266,7 @@ class ExecutionStore:
                       **_parse_step_tags(s)}
                      for s in plan_steps or []]
                 ),
+                _head(self.workdir),
                 _now(),
                 _now(),
             ),
@@ -232,8 +299,8 @@ class ExecutionStore:
         cur = self.db._conn.execute(
             'INSERT INTO ticket_execution'
             ' (ticket_id, workdir, session_id, status, plan_json, steps_json,'
-            '  waivers_json, superseded_attempt_id, heartbeat_at, created_at)'
-            " VALUES (?, ?, ?, 'claimed', ?, ?, ?, ?, ?, ?)",
+            '  waivers_json, superseded_attempt_id, base_sha, heartbeat_at, created_at)'
+            " VALUES (?, ?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?)",
             (
                 live['ticket_id'],
                 self.workdir,
@@ -242,6 +309,7 @@ class ExecutionStore:
                 live['steps_json'],
                 live['waivers_json'] if live['waivers_json'] else '[]',
                 live['id'],
+                live['base_sha'],
                 _now(),
                 _now(),
             ),
@@ -487,6 +555,56 @@ class ExecutionStore:
         raw = attempt.get('evaluations_json')
         return json.loads(raw) if raw else []
 
+    def ticket_evaluations(self, attempt_id: int) -> list[dict]:
+        """The verdicts that graded the ticket itself: what the cap counts and
+        a release may rest on."""
+        return [e for e in self.evaluations(attempt_id)
+                if e.get('trigger') != CONSOLIDATION_TRIGGER]
+
+    def close_objection(self, ticket_id: int, tree: str | None = None) -> str | None:
+        """Why the evaluator's word does not let this ticket close, or None.
+
+        Only the newest attempt counts, and on it only a verdict about the whole
+        ticket: a milestone's PASS says nothing of the steps after it. With
+        `tree` (see `content_tree`) a PASS counts for the files it graded.
+        """
+        state = self.resume_state(ticket_id)
+        if state is None:
+            return 'nobody has worked on this ticket through a claim'
+        if state['status'] == 'done':
+            return None
+        graded = [e for e in self.ticket_evaluations(state['id'])
+                  if e.get('trigger') != 'milestone']
+        if not graded:
+            return 'the evaluator has not graded this work'
+        last = graded[-1]
+        verdict, summary = last.get('verdict'), last.get('summary') or 'no summary'
+        if verdict == OVERRIDDEN:
+            return None
+        if verdict == 'PASS':
+            if tree and last.get('tree') and last['tree'] != tree:
+                return 'files changed after the evaluator said PASS'
+            return None
+        return f'{verdict} - {summary}'
+
+    def record_override(self, ticket_id: int, where: str) -> None:
+        """The user closed this ticket without a PASS; kept on the attempt."""
+        state = self.resume_state(ticket_id)
+        if state is not None:
+            self.record_evaluation(state['id'], {
+                'trigger': 'override', 'verdict': OVERRIDDEN, 'findings': [],
+                'summary': f'closed by the user in {where}, although: '
+                           f'{self.close_objection(ticket_id)}'})
+
+    def live_attempt(self, session_id: str) -> int | None:
+        """The attempt this session is working on now, if it claimed one."""
+        row = self.db._conn.execute(
+            "SELECT id FROM ticket_execution WHERE session_id = ?"
+            " AND workdir = ? AND status = 'claimed' ORDER BY id DESC LIMIT 1",
+            (session_id, self.workdir),
+        ).fetchone()
+        return row['id'] if row else None
+
     def render_resume(self, ticket_id: int) -> str:
         """The resume-state render (the get_resume_state tool body): attempt
         line, per-step progress with evidence, drift, waivers, and the
@@ -585,8 +703,7 @@ class ExecutionStore:
 
 
 def build_execution_toolset(
-    store: ExecutionStore, session_id: str, evaluator=None,
-    evaluator_blocking: bool = False, approvals=None,
+    store: ExecutionStore, session_id: str, evaluator=None, approvals=None,
 ) -> FunctionToolset:
     """Agent tools for resumable ticket execution. First move on a claimed
     ticket is get_resume_state, not re-deriving everything from git.
@@ -596,9 +713,9 @@ def build_execution_toolset(
     evaluation pass (persisted, capped); without one the triggers skip with
     an honest note.
 
-    `evaluator_blocking` (#300 DE-6): True in long-run modes — a 'done'
-    release requires at least one PASS verdict on the attempt; NEEDS_WORK
-    blocks with the fix path and the cap escalates to NEEDS_OPERATOR.
+    With an evaluator, a 'done' release needs its PASS in every mode (R111).
+    NEEDS_WORK goes back to the agent; no verdict, or a spent cap, goes to the
+    user, who alone can close the ticket anyway.
 
     `approvals` (#300 DE-6): the session's policy. In 'assisted' mode a
     released 'done' emits the ONE publish-cycle gate card at convergence;
@@ -612,53 +729,82 @@ def build_execution_toolset(
             raise LookupError('No active claim — call claim_ticket first.')
         return active[-1]
 
-    async def _run_evaluation(trigger: str, step_index: int | None = None,
-                              ticket_id: int | None = None) -> str:
-        """One evaluator pass on the active attempt: capped, persisted,
-        honest about a missing evaluator. Never fails the calling tool."""
+    async def _evaluate(trigger: str, step_index: int | None = None,
+                        ticket_id: int | None = None) -> dict:
+        """One evaluator pass on the active attempt: capped, and never fails
+        the calling tool."""
         attempt_id = _attempt()
-        if evaluator is None:
-            return '(evaluation skipped: no evaluator configured)'
-        passed = [
-            e for e in store.evaluations(attempt_id)
-            if e.get('verdict') == 'PASS'
-        ]
-        if passed:
-            return '(evaluation already PASSED on this attempt)'
-        count = len(store.evaluations(attempt_id))
-        if count >= EVALUATOR_CAP:
-            evaluations = store.evaluations(attempt_id)
-            if not evaluations or evaluations[-1].get('verdict') != 'NEEDS_OPERATOR':
+        assert evaluator is not None
+        evaluations = store.ticket_evaluations(attempt_id)
+        if sum(e.get('verdict') != 'PASS' for e in evaluations) >= EVALUATOR_CAP:
+            if evaluations[-1].get('verdict') != 'NEEDS_OPERATOR':
                 store.record_evaluation(attempt_id, {
                     'trigger': trigger,
                     'verdict': 'NEEDS_OPERATOR',
                     'findings': [],
                     'summary': (
                         f'evaluator cap ({EVALUATOR_CAP}) exhausted without'
-                        ' PASS — convergence alarm; operator must decide'
+                        f' PASS; last: {evaluations[-1].get("summary")}'
                     ),
                 })
-            last = [
-                e for e in evaluations if e.get('verdict') == 'NEEDS_WORK'
-            ]
-            findings_note = (
-                f' last findings: {last[-1].get("summary")}' if last else '')
-            return (
-                'NEEDS_OPERATOR: evaluator cap'
-                f' ({EVALUATOR_CAP}) exhausted without PASS{findings_note}.'
-                ' Stop looping — surface to the operator.'
-            )
+            return store.ticket_evaluations(attempt_id)[-1]
+        ticket_id = ticket_id if ticket_id is not None else _ticket_id_of(attempt_id)
         try:
-            record = await evaluator.evaluate(
-                ticket_id if ticket_id is not None else _ticket_id_of(attempt_id),
-                attempt_id, trigger=trigger, step_index=step_index,
-            )
-        except Exception as exc:  # noqa: BLE001 — evaluation never kills the tool
-            return f'(evaluation failed: {type(exc).__name__}: {exc})'
+            return await evaluator.evaluate(
+                ticket_id, attempt_id, trigger=trigger, step_index=step_index)
+        except Exception as exc:  # noqa: BLE001 - evaluation never kills the tool
+            record: dict = {'trigger': trigger, 'step_index': step_index,
+                      'verdict': NO_VERDICT, 'findings': [],
+                      'summary': f'evaluation failed: {type(exc).__name__}: {exc}'}
+            store.record_evaluation(attempt_id, record)
+            return record
+
+    async def _run_evaluation(trigger: str, step_index: int | None = None,
+                              ticket_id: int | None = None) -> str:
+        """`_evaluate`, as the agent reads it."""
+        if evaluator is None:
+            return '(evaluation skipped: no evaluator configured)'
+        record = await _evaluate(trigger, step_index, ticket_id)
+        if record.get('verdict') == 'NEEDS_OPERATOR':
+            return (f'NEEDS_OPERATOR: {record.get("summary")}.'
+                    ' Stop looping and tell the user.')
+        return '\n'.join([
+            f'evaluation [{trigger}]: {record.get("verdict")} — {record.get("summary")}',
+            *(f'- {f.get("file", "?")} {f.get("symbol") or ""}: {f.get("note", "")}'
+              for f in record.get('findings') or [] if isinstance(f, dict))])
+
+    async def _keep_open(attempt_id: int) -> str | None:
+        """Why this attempt may not close its ticket, or None when it may."""
+        if evaluator is None:
+            return None
+        ticket_id = _ticket_id_of(attempt_id)
+        tree = await asyncio.to_thread(content_tree, store.workdir)
+        if store.close_objection(ticket_id, tree) is None:
+            return None
+        report = await _run_evaluation('release')
+        record = store.ticket_evaluations(attempt_id)[-1:]
+        if report.startswith('evaluation [release]: PASS'):
+            return None
+        if not record or record[-1].get('verdict') not in (NO_VERDICT, 'NEEDS_OPERATOR'):
+            return (
+                f'release blocked, ticket #{ticket_id} stays open. {report}\n'
+                'Fix the findings and release again; evaluate_work grades without'
+                f' releasing. After {EVALUATOR_CAP} passes without a PASS the user'
+                ' decides.')
+        why = f'{record[-1]["verdict"]}: {record[-1].get("summary")}'
+        if await ask_to_close(approvals, ticket_id, why):
+            store.record_override(ticket_id, 'the chat')
+            return None
         return (
-            f'evaluation [{trigger}]: {record.get("verdict")} —'
-            f' {record.get("summary")}'
-        )
+            f'release blocked, ticket #{ticket_id} stays open. {report}\n'
+            'Do not try again: tell the user what the evaluator said. Only they can'
+            ' close it without a PASS, by setting it to done in the Planning panel.')
+
+    def _why_closed(attempt_id: int) -> str:
+        if evaluator is None:
+            return '\n(evaluation skipped: no evaluator configured)'
+        last = (store.ticket_evaluations(attempt_id) or [{}])[-1]
+        return f'\nevaluation: {last.get("verdict", "PASS")} — {last.get("summary", "")}'
 
     def _ticket_id_of(attempt_id: int) -> int:
         attempt = store._by_id(attempt_id)
@@ -753,37 +899,26 @@ def build_execution_toolset(
 
     async def release_ticket(status: str = 'released') -> str:
         """Finish the claim: 'done' (closes the ticket) or 'released' (steps aside).
-        'done' is blocked while steps lack verified evidence or ran out of order."""
+        'done' is blocked while steps lack verified evidence or ran out of order,
+        and until the evaluator says PASS; it is asked when you release."""
         attempt_id = _attempt()
-        if status == 'done' and evaluator_blocking and evaluator is not None:
-            # DE-6: blocking evaluator in long-run modes — the release
-            # boundary is where a PASS is required, not just recorded.
-            evals = store.evaluations(attempt_id)
-            if not any(e.get('verdict') == 'PASS' for e in evals):
-                latest = evals[-1] if evals else None
-                verdict = latest.get('verdict') if latest else 'none'
-                summary = latest.get('summary', '') if latest else ''
-                if verdict == 'NEEDS_OPERATOR':
-                    return (
-                        'NEEDS_OPERATOR: the evaluator cap is exhausted'
-                        f' without PASS — {summary} Stop looping; surface'
-                        ' to the operator.'
-                    )
-                return (
-                    'release blocked: the evaluator has not PASSED this'
-                    f' attempt (latest verdict: {verdict} — {summary}).'
-                    ' Fix the findings and re-run evaluate_work; the'
-                    ' attempt-level cap bounds the loop.'
-                )
+        if status == 'done':
+            # The evidence first: it costs nothing, and grading takes minutes.
+            attempt = store._by_id(attempt_id)
+            try:
+                store._enforce_evidence_gate(attempt or {})
+            except EvidenceError as exc:
+                return str(exc)
+            blocked = await _keep_open(attempt_id)
+            if blocked:
+                return blocked
         try:
             store.release(attempt_id, status)
         except EvidenceError as exc:
             return str(exc)
         result = f'attempt #{attempt_id} → {status}'
         if status == 'done':
-            # DE-2: the release-boundary evaluation. Non-blocking until the
-            # long-run flag lands (#300); the verdict is persisted and loud.
-            result += '\n' + await _run_evaluation('release')
+            result += _why_closed(attempt_id)
             result += await _converge_publish(approvals)
         active.pop()
         return result

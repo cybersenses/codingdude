@@ -239,7 +239,7 @@ def test_subagent_model_resolves_custom_provider(monkeypatch):
     cfg = replace(cfg, providers={'openrouter': ProviderDef(base_url=OR_URL)})
     engine = Engine(config=cfg, db=None)  # type: ignore[arg-type]
     model = engine._build_subagent_model()
-    assert isinstance(model, OpenAIChatModel)
+    assert isinstance(model.models[0], OpenAIChatModel), 'its own model comes first'
     assert model.model_name == 'cheap'
 
 

@@ -255,3 +255,45 @@ def test_pending_is_the_memory_rows_without_an_archive_entry(db):
 
     pending = store.pending()
     assert [row['id'] for row in pending] == [newer]
+
+
+# --- what a digest kept (issue 338, rule 4) ---------------------------------
+
+
+def _entry(store, original, digest, ref, **kw):
+    return store.add(source='memory', kind='fact', subject='budget', digest=digest,
+                     original=original, source_ref=ref, **kw)
+
+
+def test_an_entry_says_how_much_of_the_original_its_digest_keeps(db):
+    store = MemoryArchiveStore(db)
+    entry = store.open(_entry(store, 'budget ' * 400, 'budget ... budget', 'memory:1',
+                              tokens_before=700, tokens_after=70))
+    assert entry['lossy'] is True
+    assert entry['compaction_ratio'] == 0.1
+
+
+def test_a_digest_that_only_folds_whitespace_is_lossless(db):
+    store = MemoryArchiveStore(db)
+    entry = store.open(_entry(store, 'budget\n  is 24k\n', 'budget is 24k', 'memory:2'))
+    assert entry['lossy'] is False
+    assert entry['compaction_ratio'] is None, 'nobody measured it'
+
+
+def test_a_search_hit_carries_both(db):
+    store = MemoryArchiveStore(db)
+    _entry(store, 'budget is 24k', 'budget', 'memory:3', tokens_before=4, tokens_after=2)
+    (hit,) = store.search('budget')
+    assert (hit['lossy'], hit['compaction_ratio']) == (True, 0.5)
+
+
+def test_recall_says_which_digests_are_cut(db):
+    from codingdude.memory_archive import build_archive_toolset
+
+    store = MemoryArchiveStore(db)
+    _entry(store, 'budget is 24k', 'budget is 24k', 'memory:4')
+    _entry(store, 'budget ' * 400, 'budget ... budget', 'memory:5',
+           tokens_before=700, tokens_after=70)
+    lines = build_archive_toolset(store).tools['recall'].function('budget').splitlines()
+    cut = [line for line in lines if '(cut to 10%)' in line]
+    assert len(cut) == 1 and 'budget ... budget' in cut[0]

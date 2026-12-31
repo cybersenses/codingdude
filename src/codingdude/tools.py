@@ -18,15 +18,17 @@
 import ast
 import asyncio
 import functools
+import logging
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -40,9 +42,14 @@ from .agent_caps import ONE_SHOT, cache_capabilities
 from .approvals import DENIED, NEEDS_GATE
 from .astdiff import describe_ast_change
 from .config import ThinkingSetting
+from .delegation_result import DelegationResult
 from .directives import project_directives_guard
 from .errors import GateRequired
 from .security import format_findings, scan_source
+
+if TYPE_CHECKING:
+    from .apply import ApplyVerdict
+    from .outcomes import RefusalReason
 
 MAX_READ_BYTES = 256 * 1024
 MAX_GREP_RESULTS = 50
@@ -200,8 +207,34 @@ def _close_pipes(proc: asyncio.subprocess.Process) -> None:
                 pass
 
 
-async def _kill_tree(pid: int) -> None:
-    await asyncio.to_thread(_kill_tree_sync, pid)
+#: How long a tree kill may take to show up as an exit before the direct child
+#: is terminated by handle instead (#494).
+_KILL_GRACE_SECONDS = 5.0
+
+
+async def _end_tree(
+    proc: asyncio.subprocess.Process, registry: 'ProcessRegistry | None',
+) -> None:
+    """Kill a command's process tree and return once it has exited (#494).
+
+    One teardown for the timeout and the cancellation path, so neither can
+    return with the child unreaped or leave the registry saying `running`.
+    `taskkill` is itself a process that can fail or time out on a loaded
+    machine; the direct child is then terminated by handle, so waiting for its
+    exit always ends.
+    """
+    await asyncio.to_thread(_kill_tree_sync, proc.pid)
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while proc.returncode is None:
+        if time.monotonic() >= deadline:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.sleep(0.05)
+    _close_pipes(proc)
+    if registry is not None:
+        registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
 
 
 class Captured(NamedTuple):
@@ -263,12 +296,7 @@ async def run_captured(
         while proc.returncode is None and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         if proc.returncode is None:
-            await _kill_tree(proc.pid)
-            while proc.returncode is None:
-                await asyncio.sleep(0.05)
-            _close_pipes(proc)
-            if registry is not None:
-                registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
+            await _end_tree(proc, registry)
             return None
 
         # Drain the pipes with a per-read grace window: stop as soon as the
@@ -296,8 +324,7 @@ async def run_captured(
         # the process tree — surviving children hold the pipes and wedge
         # the Windows Proactor loop close, hanging worker shutdown.
         if proc.returncode is None:
-            await asyncio.shield(_kill_tree(proc.pid))
-            _close_pipes(proc)
+            await asyncio.shield(_end_tree(proc, registry))
         raise
 
 
@@ -486,12 +513,15 @@ def build_toolset(
     read_only: bool = False,
     approvals=None,
     capture: Callable[[Path], None] | None = None,
+    refuse_edit: Callable[[str], str | None] | None = None,
 ) -> FunctionToolset:  # noqa: C901
     """Build the toolset bound to a Workdir (via closure). read_only strips edits.
     `capture(abs_path)` snapshots a file before the agent modifies it (checkpoints).
 
     `approvals` (an ApprovalPolicy) gates AGENT.md edits — the Project Context
     changes only with explicit consent (spec story 26).
+
+    `refuse_edit(relative path)` says why a file may not be changed here, or None.
     """
 
     def resolve(path: str) -> Path:
@@ -567,7 +597,11 @@ def build_toolset(
         target = resolve(path)
         if not target.exists():
             return f'(path not found: {path} — list_dir "." to see what exists)'
-        rx = re.compile(pattern)
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            raise ModelRetry(
+                f'{pattern!r} is not a valid regular expression: {exc}') from None
         results: list[str] = []
         files = [target] if target.is_file() else sorted(target.rglob('*'))
         for f in files:
@@ -630,22 +664,28 @@ def build_toolset(
 
         Gate diff-scope: only findings on lines this edit touched block the
         write. Pre-existing findings elsewhere come back as a warning string
-        for the tool result — retrying cannot fix them.
+        for the tool result — retrying cannot fix them. So does a syntax error
+        the edit brings in: a change of several edits may pass through one.
         """
         import tempfile
+
+        from .syntax_check import broken_syntax
+
+        syntax = broken_syntax(path, before, content)
 
         with tempfile.TemporaryDirectory() as td:
             findings = scan_source(path, content, suffix, Path(td))
         if not findings:
-            return ''
+            return syntax
         blocking, preexisting = partition_findings(
             findings, changed_line_numbers(before, content)
         )
         if blocking:
             raise ModelRetry(format_findings(path, blocking))
         if not preexisting:
-            return ''
-        lines = [f'security gate: pre-existing findings in {path} '
+            return syntax
+        lines = [syntax] if syntax else []
+        lines += [f'security gate: pre-existing findings in {path} '
                  '(not introduced by this edit, not blocking):']
         lines.extend(
             f'  - :{f["line"]} [{f["severity"]}] {f["id"]}: {f["message"]}'
@@ -906,7 +946,12 @@ def build_toolset(
     def _locked_edit(fn):
         @functools.wraps(fn)
         def wrapper(path: str, *args, **kwargs):
-            with _path_lock(resolve(path)):
+            target = resolve(path)
+            why = refuse_edit(target.relative_to(
+                workdir.resolve()).as_posix()) if refuse_edit else None
+            if why:
+                raise ModelRetry(why)
+            with _path_lock(target):
                 return fn(path, *args, **kwargs)
         return wrapper
 
@@ -1176,6 +1221,41 @@ def _usage_delta(before: _UsageTotals, after) -> _UsageTotals:
     )
 
 
+def _new_delegation_id() -> str:
+    return 'dlg-' + uuid.uuid4().hex[:8]
+
+
+#: Refusals in a row before a profile is called out (PRD #4 metric 6).
+_LOSING_STREAK = 3
+
+
+def _model_label(model) -> str:
+    return str(getattr(model, 'model_name', model))
+
+
+async def _head_sha(worktree: Path) -> str:
+    cap = await run_captured(['git', 'rev-parse', 'HEAD'], cwd=worktree,
+                             timeout=60)
+    return cap.stdout.strip() if cap and cap.code == 0 else 'HEAD'
+
+
+async def _worktree_patch(worktree: Path, base_sha: str) -> str:
+    """Everything the child changed since `base_sha`, as git wrote it (#483).
+
+    Byte for byte: a patch is a format, and stripping its last newline makes
+    git call it corrupt. stdout only: git's line-ending warnings go to stderr.
+    Against the commit the worktree started from, so work the child staged or
+    committed is in it. Bytecode is not a change, and as a binary file it
+    would make the whole patch unappliable.
+    """
+    # intent-to-add so newly created files appear in the diff
+    await run_captured(['git', 'add', '-N', '-A'], cwd=worktree, timeout=60)
+    cap = await run_captured(
+        ['git', 'diff', '--no-color', '--no-ext-diff', base_sha, '--', '.',
+         ':(exclude,glob)**/__pycache__/**'], cwd=worktree, timeout=60)
+    return cap.stdout if cap and cap.code == 0 else ''
+
+
 #: R111 DE-3 (REQ-12): how many delegation hops a run may take, counted from
 #: the main agent (depth 0). One hop — a subagent that calls `delegate` is
 #: refused with a named reason. A module constant, not a config value: the
@@ -1198,11 +1278,14 @@ def build_delegation_toolset(
     model_resolver=None,
     spend_ledger=None,
     depth: int = 0,
+    grader=None,
+    run_id: str | None = None,
 ) -> FunctionToolset:
     """The `delegate` tool: spawn a read-only Subagent on the cheap model.
 
-    Subagents never see edit/write/shell/delegation tools, so Delegation
-    can't route around Approval tiers. R13: the subagent's tools are rooted
+    Subagents never see shell/delegation tools, and edit tools only for a coding
+    task inside their own worktree, so Delegation can't route around Approval
+    tiers. R13: the subagent's tools are rooted
     at a fresh git worktree (torn down afterwards), the run is bracketed by
     DELEGATION_STARTED/COMPLETED trace events, bounded by the configured
     request budget, and billed to the parent session.
@@ -1228,6 +1311,9 @@ def build_delegation_toolset(
     `spend_ledger` (a `delegation.DelegatedSpend`) records each delegation's
     slice so the run's own usage row can be charged the remainder; without it
     the same spend lands in two rows and `session_usage` double-counts it.
+
+    `grader` (an `evaluator.WorkEvaluator`) grades what `delegate_many`
+    assembled; without one the summary says it was not graded.
     """
     from .config import DelegationConfig
 
@@ -1249,7 +1335,7 @@ def build_delegation_toolset(
         if emitter is not None:
             emitter(event)
 
-    def _bill(usage, function_name: str | None = None) -> None:
+    def _bill(usage, function_name: str | None, model: str) -> None:
         # Delegations are real spend: attribute to the parent Session (H6).
         # The ledger takes the slice regardless of whether a row can be
         # written, so the parent's own row is always charged the remainder.
@@ -1261,7 +1347,7 @@ def build_delegation_toolset(
             cost = getattr(usage, 'cost', None)
             db.record_usage(
                 session_id,
-                model=str(getattr(subagent_model, 'model_name', subagent_model)),
+                model=model,
                 requests=getattr(usage, 'requests', 0) or 0,
                 input_tokens=getattr(usage, 'input_tokens', 0) or 0,
                 output_tokens=getattr(usage, 'output_tokens', 0) or 0,
@@ -1276,6 +1362,60 @@ def build_delegation_toolset(
                 session_id, exc_info=True,
             )
 
+    def _refused(event: str, reason: 'RefusalReason', **facts) -> None:
+        """Every refusal is named from the one closed set (REQ-14)."""
+        _emit({'type': event, 'reason': reason, **facts})
+
+    def _record_outcome(result: DelegationResult, write: bool,
+                        seconds: float | None = None) -> None:
+        """REQ-11: which profile and model, and did it come back at all."""
+        if db is None or not session_id:
+            return
+        from .execution import ExecutionStore
+
+        try:
+            db.record_delegation_outcome(
+                session_id, delegation_id=result.delegation_id,
+                function=result.function, model=result.model,
+                brief_kind='coding' if write else 'research',
+                status=result.status, run_id=run_id,
+                attempt_id=ExecutionStore(
+                    db, str(workdir)).live_attempt(session_id),
+                seconds=seconds, **result.spend)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a run
+            logging.getLogger(__name__).warning(
+                'delegation outcome not recorded for %s', result.delegation_id,
+                exc_info=True)
+
+    def _decided(verdict: 'ApplyVerdict') -> None:
+        """A return was validated: record its fate, and name a refusal."""
+        from .outcomes import refusal_reason
+
+        if db is not None:
+            try:
+                db.record_delegation_verdict(
+                    verdict.delegation_id, verdict.reason, verdict.accepted)
+            except Exception:  # noqa: BLE001 - as above
+                logging.getLogger(__name__).warning(
+                    'delegation verdict not recorded for %s',
+                    verdict.delegation_id, exc_info=True)
+        if not verdict.accepted:
+            _refused('APPLY_REFUSED', refusal_reason(verdict.reason),
+                     delegation_id=verdict.delegation_id,
+                     verdict=verdict.reason, detail=verdict.detail)
+
+    def _losing_streak(function: str | None, models: set[str]) -> str:
+        """A profile whose returns keep being refused, said out loud (REQ-11)."""
+        if db is None:
+            return ''
+        return ''.join(
+            f"\n\nWarning: the last {r['rejected_in_a_row']} returns in a row "
+            f"were refused from {function or 'the default subagent'} on "
+            f"{r['model']}. Consider another profile, or do this work yourself."
+            for r in db.delegation_track_record()
+            if r['function'] == function and r['model'] in models
+            and r['rejected_in_a_row'] >= _LOSING_STREAK)
+
     def _resolve_profile_model(name: str):
         if model_resolver is not None:
             return model_resolver(name)
@@ -1284,66 +1424,8 @@ def build_delegation_toolset(
         return _model_from_name(
             name, config.models.fallback_base_url, config.providers)
 
-    async def delegate(ctx: RunContext[Any], task: str, write: bool = False,
-                       function: str | None = None,
-                       files_in_scope: list[str] | None = None,
-                       acceptance: str = '',
-                       partition: str = '',
-                       forbidden: list[str] | None = None,
-                       evidence_required: list[str] | None = None) -> str:
-        '''Delegate a task to a subagent on the configured subagent model.
-
-        write=false: read-only research. write=true: a coding task in its own
-        git worktree whose diff comes back for review - it must name
-        files_in_scope (or state the partition its boundary derives from), and
-        acceptance is the command that proves the work.'''
-        # R111 DE-3 (REQ-12): one hop, as a control. A child that gets this
-        # toolset at depth >= MAX_DEPTH is refused by name instead of running
-        # - the rule no longer rests on nobody handing the child the tool.
-        if depth >= MAX_DEPTH:
-            _emit({'type': 'DELEGATION_REFUSED', 'reason': 'depth',
-                   'depth': depth, 'max_depth': MAX_DEPTH,
-                   'task': task[:200], 'function': function})
-            return (
-                f'Refused: delegation depth {depth} is at the one-hop limit '
-                f'(MAX_DEPTH={MAX_DEPTH}). A subagent may not delegate - do '
-                'the work with the tools you have, or return what you found '
-                'so the parent can split it.'
-            )
-
-        import uuid as _uuid
-
-        from pydantic_ai import Agent
-        from pydantic_ai.exceptions import (
-            ModelRetry,
-            UsageLimitExceeded,
-        )
-        from pydantic_ai.settings import ModelSettings
-
-        from .delegation import (
-            CodingBrief,
-            brief_prompt,
-            build_brief,
-            child_usage_limits,
-            coding_brief_is_scoped,
-            coding_brief_prompt,
-            delegate_span_name,
-            delegation_abort_message,
-        )
-        from .delegation_result import (
-            assemble_result,
-            render_envelope,
-            result_block_instruction,
-        )
-        from .prompts import load_prompt
-        from .sandbox import _make_venv, exec_in_sandbox_dir
-        from .worktrees import (
-            WORKTREE_DIRNAME,
-            WorktreeError,
-            create_worktree,
-            remove_worktree,
-        )
-
+    def _staff(function: str | None) -> tuple[Any, Any, str | None, list]:
+        """The (model, thinking, overlay, extra toolsets) a child runs with."""
         # DE-7a: resolve the function profile before any spend. An unknown
         # function is a ModelRetry so the agent can correct itself; a known
         # one replaces the model/thinking for this session only.
@@ -1374,33 +1456,136 @@ def build_delegation_toolset(
                 raise ModelRetry(f'function {function!r} has no model')
             model_name, thinking_str = resolved
             session_model = _resolve_profile_model(model_name)
-            if thinking_str is not None:
-                from .config import parse_thinking
-                from .run_pipeline import supports_thinking
+            from .capabilities import thinking_setting
 
-                profile_thinking = parse_thinking(thinking_str)
-                # Setting `thinking` on a model that cannot think errors at
-                # request time — gate it the same way the main run does.
-                if profile_thinking is not None and supports_thinking(
-                        session_model):
-                    session_thinking = profile_thinking
+            profile_thinking = thinking_setting(session_model, thinking_str)
+            if profile_thinking is not None:
+                session_thinking = profile_thinking
             if 'web' in spec.tool_policy:
                 extra_toolsets.append(build_web_toolset())
             overlay = spec.overlay
+        return session_model, session_thinking, overlay, extra_toolsets
 
-        delegation_id = 'dlg-' + _uuid.uuid4().hex[:8]
-        model_label = str(getattr(session_model, 'model_name', session_model))
+    def _depth_refusal(task: str, function: str | None) -> str:
+        """R111 DE-3 (REQ-12): one hop, as a control. A child that gets this
+        toolset at depth >= MAX_DEPTH is refused by name instead of running -
+        the rule does not rest on nobody handing the child the tool."""
+        _refused('DELEGATION_REFUSED', 'depth', depth=depth,
+                 max_depth=MAX_DEPTH, task=task[:200], function=function)
+        return (
+            f'Refused: delegation depth {depth} is at the one-hop limit '
+            f'(MAX_DEPTH={MAX_DEPTH}). A subagent may not delegate - do '
+            'the work with the tools you have, or return what you found '
+            'so the parent can split it.'
+        )
 
-        def _refusal(reason: str) -> str:
+    async def delegate(ctx: RunContext[Any], task: str, write: bool = False,
+                       function: str | None = None,
+                       files_in_scope: list[str] | None = None,
+                       acceptance: str = '',
+                       partition: str = '',
+                       forbidden: list[str] | None = None,
+                       evidence_required: list[str] | None = None) -> str:
+        '''Delegate a task to a subagent on the configured subagent model.
+
+        write=false: read-only research. write=true: a coding task in its own
+        git worktree whose diff comes back for review - it must name
+        files_in_scope (or state the partition its boundary derives from), and
+        acceptance is the command that proves the work.'''
+        if depth >= MAX_DEPTH:
+            return _depth_refusal(task, function)
+        delegation_id, before = _new_delegation_id(), _usage_totals(ctx.usage)
+        started = time.monotonic()
+        try:
+            # R93-A: a single delegation runs on the parent's own accumulator.
+            text, _ = await _run_child(
+                ctx.usage, ctx.usage_limits, delegation_id, task,
+                write=write, function=function, files_in_scope=files_in_scope,
+                acceptance=acceptance, partition=partition, forbidden=forbidden,
+                evidence_required=evidence_required)
+        except ModelRetry:
+            raise  # refused before it ran: the agent is asked to correct itself
+        except Exception as exc:
+            _record_outcome(
+                _dead_child(delegation_id, function, exc,
+                            _usage_delta(before, ctx.usage)), write,
+                time.monotonic() - started)
+            raise
+        return text
+
+    def _dead_child(delegation_id: str, function: str | None, exc: Exception,
+                    spent) -> DelegationResult:
+        from .delegation_result import assemble_result
+        from .errors import failure_text
+
+        return assemble_result(
+            delegation_id=delegation_id, function=function,
+            model=_model_label(_staff(function)[0]), status='aborted',
+            reason=failure_text(exc),
+            spend={'requests': spent.requests, 'input_tokens': spent.input_tokens,
+                   'output_tokens': spent.output_tokens, 'cost_usd': spent.cost})
+
+    async def _run_child(
+        usage, usage_limits, delegation_id: str, task: str, *,
+        write: bool = False,
+        function: str | None = None,
+        files_in_scope: list[str] | None = None,
+        acceptance: str = '',
+        partition: str = '',
+        forbidden: list[str] | None = None,
+        evidence_required: list[str] | None = None,
+        bill: bool = True,
+        fanned_out: bool = False,
+    ) -> tuple[str, DelegationResult]:
+        """One child, from brief to envelope: what the model reads, and the
+        same as data. `usage` is the accumulator it spends on - the parent's
+        for `delegate`, its own for each child of a fan-out, which then bills
+        them itself (`bill=False`). The acceptance of a fan-out is written for
+        the whole plan, so it briefs the child but does not judge its unit."""
+        from pydantic_ai import Agent
+        from pydantic_ai.exceptions import UsageLimitExceeded
+        from pydantic_ai.settings import ModelSettings
+
+        from .capabilities import will_think
+        from .child_run import child_guards, run_child
+        from .delegation import (
+            CodingBrief,
+            brief_prompt,
+            build_brief,
+            child_usage_limits,
+            coding_brief_is_scoped,
+            coding_brief_prompt,
+            delegate_span_name,
+            delegation_abort_message,
+        )
+        from .delegation_result import (
+            assemble_result,
+            has_result_block,
+            patch_files,
+            render_envelope,
+            result_block_instruction,
+        )
+        from .prompts import load_prompt
+        from .ruff_check import MAX_SHOWN, new_findings
+        from .sandbox import exec_in_sandbox_dir, prepare_child_env
+        from .worktrees import delegation_worktree
+
+        started = time.monotonic()
+        staff = _staff(function)
+        session_model, session_thinking, overlay, extra_toolsets = staff
+        model_label = _model_label(session_model)
+
+        def _refusal(reason: str) -> tuple[str, DelegationResult]:
             """A refusal is an envelope too (R111 DE-2): status `refused`, the
             reason in its own field, nothing spent. A prose refusal would be
             the one return the parent has to parse by eye."""
-            return render_envelope(assemble_result(
+            refused = assemble_result(
                 delegation_id=delegation_id, function=function,
                 model=model_label, status='refused', reason=reason,
                 files_in_scope=files_in_scope if write else None,
                 forbidden=forbidden or (),
-            ))
+            )
+            return render_envelope(refused), refused
 
         if write and approvals is None:
             return _refusal(
@@ -1411,6 +1596,9 @@ def build_delegation_toolset(
         # brief with no boundary is refused before any spend. Checked here,
         # ahead of the worktree and the run, so a refusal costs nothing.
         if write and not coding_brief_is_scoped(files_in_scope or [], partition):
+            _refused('DELEGATION_REFUSED', 'unscoped-brief',
+                     delegation_id=delegation_id, task=task[:200],
+                     function=function)
             return _refusal(
                 'unscoped-brief: a write delegation must name files_in_scope '
                 '(the files this specialist may touch) or state a partition '
@@ -1418,135 +1606,191 @@ def build_delegation_toolset(
                 'is how a fan-out produces a diff nobody asked for.'
             )
         sandbox_name = 'delegation-' + uuid.uuid4().hex[:8]
-        agent_workdir = workdir
-        isolated = False
-        try:
-            create_worktree(workdir, sandbox_name)
-            agent_workdir = workdir / WORKTREE_DIRNAME / sandbox_name
-            isolated = True
+        # No git history or a name clash leaves the child unisolated, said so.
+        with delegation_worktree(workdir, sandbox_name) as (
+                agent_workdir, isolated):
+            base_sha = await _head_sha(agent_workdir) if isolated else 'HEAD'
+            if write and isolated:
+                # best-effort: exec falls back to PATH. Off the loop, so the
+                # children of a fan-out do not queue behind each other's venv.
+                await asyncio.to_thread(prepare_child_env, agent_workdir)
+            brief = build_brief(task, agent_workdir, cfg.max_requests)
+            # R111 DE-2 (#479): the coding path gets its own brief and its own
+            # instructions; the research path is untouched. One branch, so the two
+            # prompts cannot silently drift into one another.
             if write:
-                _make_venv(agent_workdir)  # best-effort: exec falls back to PATH
-        except WorktreeError:
-            isolated = False  # no git history / name clash: unisolated, said so
-        brief = build_brief(task, agent_workdir, cfg.max_requests)
-        # R111 DE-2 (#479): the coding path gets its own brief and its own
-        # instructions; the research path is untouched. One branch, so the two
-        # prompts cannot silently drift into one another.
-        if write:
-            run_input = coding_brief_prompt(CodingBrief(
-                task=task,
-                files_in_scope=list(files_in_scope or []),
-                acceptance=acceptance,
-                partition=partition,
-                forbidden=list(forbidden or []),
-                evidence_required=list(evidence_required or []),
-                budget=cfg.max_requests,
-                symbols=brief.symbols,
-                contract=brief.contract,
-                contract_source=brief.contract_source,
-            ))
-            instruction_prompt = 'delegation-coding'
-        else:
-            run_input = brief_prompt(brief)
-            instruction_prompt = 'delegation'
-        # R93-A: the delegated run is handed the parent's `ctx.usage`, so its
-        # request budget is measured from what the session has already spent
-        # (see delegation.child_usage_limits for why a bare limit is wrong),
-        # and its bill is the difference against this snapshot.
-        usage_before = _usage_totals(ctx.usage)
-        used_requests = usage_before.requests
-        _emit({'type': 'DELEGATION_STARTED', 'task': task[:200],
-               'isolated': isolated, 'delegation_id': delegation_id,
-               'write': write, 'function': function,
-               'brief_symbols': len(brief.symbols),
-               'has_contract': brief.contract is not None})
-        settings: ModelSettings = ModelSettings(timeout=300)
-        if session_thinking is not None:
-            settings['thinking'] = session_thinking
+                run_input = coding_brief_prompt(CodingBrief(
+                    task=task,
+                    files_in_scope=list(files_in_scope or []),
+                    acceptance=acceptance,
+                    partition=partition,
+                    forbidden=list(forbidden or []),
+                    evidence_required=list(evidence_required or []),
+                    budget=cfg.max_requests,
+                    symbols=brief.symbols,
+                    contract=brief.contract,
+                    contract_source=brief.contract_source,
+                ))
+                instruction_prompt = 'delegation-coding'
+            else:
+                run_input = brief_prompt(brief)
+                instruction_prompt = 'delegation'
+            # R93-A: the delegated run is handed the parent's `ctx.usage`, so its
+            # request budget is measured from what the session has already spent
+            # (see delegation.child_usage_limits for why a bare limit is wrong),
+            # and its bill is the difference against this snapshot.
+            usage_before = _usage_totals(usage)
+            used_requests = usage_before.requests
+            _emit({'type': 'DELEGATION_STARTED', 'task': task[:200],
+                   'isolated': isolated, 'delegation_id': delegation_id,
+                   'write': write, 'function': function,
+                   'brief_symbols': len(brief.symbols),
+                   'has_contract': brief.contract is not None})
+            settings: ModelSettings = ModelSettings(timeout=300)
+            if session_thinking is not None:
+                settings['thinking'] = session_thinking
 
-        async def exec_in_sandbox(command: str) -> str:
-            '''Run one shell command inside this delegation's isolated
-            sandbox worktree (its own branch; the main tree is untouched).
-            Changes you make here come back to the parent as a diff.'''
-            return await exec_in_sandbox_dir(
-                workdir, sandbox_name, command, approvals)
+            async def exec_in_sandbox(command: str) -> str:
+                '''Run one shell command inside this delegation's isolated
+                sandbox worktree (its own branch; the main tree is untouched).
+                Changes you make here come back to the parent as a diff.'''
+                return await exec_in_sandbox_dir(
+                    workdir, sandbox_name, command, approvals)
 
-        toolsets: list = [build_toolset(agent_workdir, read_only=True)]
-        toolsets.extend(extra_toolsets)
-        # DE-3 (REQ-12): the child's own toolset assembly runs one hop deeper.
-        # With MAX_DEPTH = 1 nothing is appended here - the one-hop rule holds
-        # by the refusal guard at the top of `delegate`, not by the omission
-        # of the tool. Raising MAX_DEPTH makes the child's delegation toolset
-        # appear at `depth + 1`, so depth propagates instead of silently
-        # resetting to 0.
-        if depth + 1 < MAX_DEPTH:
-            toolsets.append(build_delegation_toolset(
-                workdir, subagent_model, thinking=thinking,
-                delegation_config=delegation_config,
-                emitter=emitter, db=db, session_id=session_id,
-                approvals=approvals, config=config,
-                model_resolver=model_resolver,
-                spend_ledger=spend_ledger, depth=depth + 1,
-            ))
-        if write:
-            from pydantic_ai.toolsets import FunctionToolset as _FTS
+            def outside_the_brief(path: str) -> str | None:
+                """Said at the edit, not after the run, when the whole patch
+                would be refused for it."""
+                from .delegation_result import scope_violations
 
-            toolsets.append(_FTS([exec_in_sandbox]))
-        # R25: sub-agents get the same error-feedback seam as the main agent.
-        from codingdude.tool_errors import error_feedback_toolset
+                if not scope_violations([path], files_in_scope or None,
+                                        forbidden or ()):
+                    return None
+                return (f'{path} is outside the brief: this work may change '
+                        + (', '.join(files_in_scope or ()) or partition)
+                        + '. Put what else is needed in could_not_do.')
 
-        toolsets = [error_feedback_toolset(toolsets)]
-        # R93-A: the operator kill-switch must be observed inside a delegation
-        # too — otherwise AGENT_STOP goes unseen for the whole delegated run.
-        # Applied OUTSIDE error feedback so `OperatorHalt` escapes unconverted
-        # to the engine's halted-outcome handler, matching the main agent's
-        # ordering in engine._assemble_agent.
-        from .operator_files import operator_files_toolset
+            # Its edits stay in its own copy, so no approval is routed around.
+            # Without one there is nothing it may write to.
+            toolsets: list = [build_toolset(
+                agent_workdir, read_only=not (write and isolated),
+                approvals=approvals, refuse_edit=outside_the_brief)]
+            from .ast_tools import navigation
 
-        toolsets = [operator_files_toolset(toolsets, workdir)]
-        instructions = load_prompt(instruction_prompt)
-        if overlay:
-            instructions += '\n\n' + overlay
-        # R91 #338: one-shot cache profile — every delegation re-sends the
-        # same long brief/instructions with a different task, so only the
-        # prefix is worth caching.
-        delegation_caps = cache_capabilities(
-            getattr(config, 'models', None), ONE_SHOT
-        )
-        # R94-A (#345): the span names the function that ran it, so a slow or
-        # expensive delegation is identified rather than guessed at. One helper
-        # feeds both the Agent name and the DELEGATION_COMPLETED event, so the
-        # trace and the event cannot drift into two vocabularies.
-        span_name = delegate_span_name(function)
-        sub_agent: Agent = Agent(
-            name=span_name,
-            model=session_model,
-            instructions=instructions,
-            toolsets=toolsets,
-            model_settings=settings,
-            capabilities=delegation_caps,
-        )
-        sandbox_diff: str | None = None
-        limits = child_usage_limits(
-            used_requests,
-            # A real `RunContext` field (pydantic-ai 2.68). Accessed directly,
-            # not via getattr: a silent None here would drop the run's own
-            # cost/token ceiling on every delegation (R94-B #346).
-            ctx.usage_limits,
-            cfg.max_requests,
-            used_cost=usage_before.cost,
-            max_cost_usd=cfg.max_cost_usd,
-        )
-        result = None
-        aborted = False
-        abort_reason: str | None = None
-        try:
-            try:
-                result = await sub_agent.run(
-                    run_input + '\n\n' + result_block_instruction(),
-                    usage=ctx.usage,
-                    usage_limits=limits,
+            toolsets.append(navigation(agent_workdir))
+            toolsets.extend(extra_toolsets)
+            # DE-3 (REQ-12): the child's own toolset assembly runs one hop deeper.
+            # With MAX_DEPTH = 1 nothing is appended here - the one-hop rule holds
+            # by the refusal guard at the top of `delegate`, not by the omission
+            # of the tool. Raising MAX_DEPTH makes the child's delegation toolset
+            # appear at `depth + 1`, so depth propagates instead of silently
+            # resetting to 0.
+            if depth + 1 < MAX_DEPTH:
+                toolsets.append(build_delegation_toolset(
+                    workdir, subagent_model, thinking=thinking,
+                    delegation_config=delegation_config,
+                    emitter=emitter, db=db, session_id=session_id,
+                    approvals=approvals, config=config,
+                    model_resolver=model_resolver,
+                    spend_ledger=spend_ledger, depth=depth + 1,
+                ))
+            if write:
+                from pydantic_ai.toolsets import FunctionToolset as _FTS
+
+                toolsets.append(_FTS([exec_in_sandbox]))
+            # R25: sub-agents get the same error-feedback seam as the main agent.
+            from codingdude.tool_errors import error_feedback_toolset
+
+            toolsets = [error_feedback_toolset(toolsets)]
+            # R93-A: the operator kill-switch must be observed inside a delegation
+            # too — otherwise AGENT_STOP goes unseen for the whole delegated run.
+            # Applied OUTSIDE error feedback so `OperatorHalt` escapes unconverted
+            # to the engine's halted-outcome handler, matching the main agent's
+            # ordering in engine._assemble_agent.
+            from .operator_files import OperatorHalt, operator_files_toolset
+
+            toolsets = [operator_files_toolset(toolsets, workdir)]
+            instructions = load_prompt(instruction_prompt)
+            if overlay:
+                instructions += '\n\n' + overlay
+            # R91 #338: one-shot cache profile — every delegation re-sends the
+            # same long brief/instructions with a different task, so only the
+            # prefix is worth caching.
+            models = getattr(config, 'models', None)
+            thinks = will_think(session_model, session_thinking)
+            run_input += '\n\n' + result_block_instruction()
+            delegation_caps = cache_capabilities(models, ONE_SHOT)
+            delegation_caps += await child_guards(
+                models, session_model, toolsets, instructions + run_input,
+                thinking=session_thinking)
+            # R94-A (#345): the span names the function that ran it, so a slow or
+            # expensive delegation is identified rather than guessed at. One helper
+            # feeds both the Agent name and the DELEGATION_COMPLETED event, so the
+            # trace and the event cannot drift into two vocabularies.
+            span_name = delegate_span_name(function)
+            sub_agent: Agent = Agent(
+                name=span_name,
+                model=session_model,
+                instructions=instructions,
+                toolsets=toolsets,
+                model_settings=settings,
+                capabilities=delegation_caps,
+            )
+            sandbox_diff: str | None = None
+            limits = child_usage_limits(
+                used_requests,
+                # A real `RunContext` field (pydantic-ai 2.68). Accessed directly,
+                # not via getattr: a silent None here would drop the run's own
+                # cost/token ceiling on every delegation (R94-B #346).
+                usage_limits,
+                cfg.max_requests,
+                used_cost=usage_before.cost,
+                max_cost_usd=cfg.max_cost_usd,
+            )
+            result = None
+            aborted = False
+            abort_reason: str | None = None
+            output, unrepaired = '', []
+
+            async def _ask(prompt: str, history: list | None = None):
+                return await run_child(
+                    sub_agent, prompt, usage=usage, usage_limits=limits,
+                    thinking=thinks, message_history=history,
+                    on_retry=lambda exc: _emit({
+                        'type': 'DELEGATION_RETRY',
+                        'delegation_id': delegation_id,
+                        'reason': f'{type(exc).__name__}: {exc}',
+                        'thinking': 'off' if thinks else 'unchanged'}),
                 )
+
+            async def _ruff(repaired: bool) -> list[str]:
+                files = patch_files(await _worktree_patch(agent_workdir, base_sha))
+                found = await asyncio.to_thread(
+                    new_findings, agent_workdir, base_sha, files)
+                if found is not None:
+                    _emit({'type': 'RUFF_CHECK', 'delegation_id': delegation_id,
+                           'after_repair': repaired, 'findings': found})
+                return found or []
+
+            try:
+                result = await _ask(run_input)
+                output = str(result.output)
+                if write and isolated and (unrepaired := await _ruff(False)):
+                    # Once: what it cannot repair is the parent's to know.
+                    try:
+                        fixed = str((await _ask(
+                            'ruff finds this in your change, and not before it:\n'
+                            + '\n'.join(unrepaired[:MAX_SHOWN])
+                            + '\nRepair it, then give your complete final answer '
+                            'again.', result.all_messages())).output)
+                        if has_result_block(fixed) or not has_result_block(output):
+                            output = fixed
+                    except OperatorHalt:
+                        raise
+                    except Exception:  # noqa: BLE001 - the work itself is done
+                        logging.getLogger(__name__).warning(
+                            'subagent %s did not finish the ruff repair',
+                            delegation_id, exc_info=True)
+                    unrepaired = await _ruff(True)
             except UsageLimitExceeded as exc:
                 # The spend of an aborted delegation is still real: fall
                 # through to the shared billing/trace path below instead of
@@ -1557,19 +1801,12 @@ def build_delegation_toolset(
                 aborted = True
                 abort_reason = str(exc)
             if not aborted and write and isolated:
-                # intent-to-add so newly created files appear in the diff
-                await run_captured(['git', 'add', '-N', '-A'],
-                                   cwd=agent_workdir, timeout=60)
-                cap = await run_captured(['git', 'diff'], cwd=agent_workdir,
-                                         timeout=60)
-                sandbox_diff = cap.combined.strip() if cap else ''
-        finally:
-            if isolated:
-                remove_worktree(workdir, sandbox_name)
+                sandbox_diff = await _worktree_patch(agent_workdir, base_sha)
         # The accumulator holds the spend either way; `result.usage` is the
-        # same object, so reading it from `ctx` covers the aborted path.
-        spent = _usage_delta(usage_before, ctx.usage if result is None else result.usage)
-        _bill(spent, function_name=function)
+        # same object, so reading it here covers the aborted path.
+        spent = _usage_delta(usage_before, usage)
+        if bill:
+            _bill(spent, function, model_label)
         _emit({
             'type': 'DELEGATION_COMPLETED',
             'isolated': isolated,
@@ -1583,15 +1820,15 @@ def build_delegation_toolset(
             'output_tokens': spent.output_tokens,
             'cost_usd': spent.cost,
         })
-        def _envelope(*, status, child_output: str = '', diff: str = '',
-                      reason: str | None = None) -> str:
+        def _result(*, status, child_output: str = '', diff: str = '',
+                    reason: str | None = None) -> DelegationResult:
             """The return envelope (R111 DE-1): wrapper facts + child report.
 
             Built here, after billing, so `spend` is the delegation's own
             slice and the envelope is present on every path - including an
             abort, which the main agent must be able to read as data.
             """
-            return render_envelope(assemble_result(
+            return assemble_result(
                 delegation_id=delegation_id,
                 function=function,
                 model=model_label,
@@ -1610,7 +1847,7 @@ def build_delegation_toolset(
                 # the coding path passes one.
                 files_in_scope=files_in_scope if write else None,
                 forbidden=forbidden or (),
-            ))
+            )
 
         if result is None:
             # Only the UsageLimitExceeded path leaves no result — and it is the
@@ -1619,9 +1856,14 @@ def build_delegation_toolset(
             message = delegation_abort_message(
                 abort_reason, limits, used_requests, cfg.max_requests
             )
-            return message + _envelope(status='budget', reason=message)
-        output = str(result.output)
+            stopped = _result(status='budget', reason=message)
+            _record_outcome(stopped, write, time.monotonic() - started)
+            return message + render_envelope(stopped), stopped
         diff = (sandbox_diff or '') if (write and isolated) else ''
+        returned = _result(status='returned', child_output=output, diff=diff)
+        returned.could_not_do.extend(
+            f'ruff: {finding}' for finding in unrepaired[:MAX_SHOWN])
+        _record_outcome(returned, write, time.monotonic() - started)
         if write:
             # R111 DE-5 (#482): the returned patch is what `apply_delegation`
             # can land. Recorded with the brief's boundary so the boundary can
@@ -1634,40 +1876,47 @@ def build_delegation_toolset(
                 diff=diff,
                 files_in_scope=files_in_scope if write else None,
                 forbidden=forbidden or (),
+                acceptance='' if fanned_out else acceptance,
+                commands=returned.commands,
             )
-        return output + _envelope(status='returned', child_output=output,
-                                  diff=diff)
+        return output + render_envelope(returned), returned
 
-    async def apply_delegation(delegation_id: str, plan_id: str = '') -> str:
-        '''Apply a returned delegation's diff to this workdir, gated.
+    async def _consent(card: str, commands: list[str]) -> None:
+        """Ask for what is about to land, then for the commands that prove it.
 
-        The patch is applied exactly as the delegation returned it - no fuzz,
-        no 3-way merge, no hand-merge - with the delegation recorded as its
-        author. A path outside the brief, or a unit another delegation already
-        landed, is refused with the reason naming it. `plan_id` is the fan-out
-        plan this change belongs to, when there is one.'''
+        DE-6 (#483): those are shell commands like any other, so the apply
+        approval does not cover them. Asked while the tree is untouched.
+        """
+        from .approvals import APPLY_PATTERN, APPROVED
+
+        for command in commands:
+            if _is_direct_git_push(command):
+                raise ModelRetry(
+                    f'the gate `{command}` pushes: a gate proves a change, it '
+                    'does not publish one')
+        decision = (approvals.decide_apply() if approvals is not None
+                    else NEEDS_GATE)
+        if decision != APPROVED:
+            await _resolve_gate(approvals, card, pattern=APPLY_PATTERN)
+        for command in commands:
+            tier = (approvals.decide(command) if approvals is not None
+                    else NEEDS_GATE)
+            if tier != APPROVED:
+                await _resolve_gate(approvals, command, always=tier == DENIED)
+
+    async def _land(delegation_id: str, plan_id: str, before_apply=None,
+                    gate=None) -> 'ApplyVerdict':
+        """Apply one delegation behind its gate, traced."""
         from .apply import apply_delegation as run_apply
-        from .apply import render_verdict
-        from .approvals import APPLY_PATTERN, APPROVED, NEEDS_GATE
+        from .approvals import APPROVED
 
         _emit({'type': 'APPLY_STARTED', 'delegation_id': delegation_id,
                'plan_id': plan_id})
-
-        async def _gate(change, units: list[str], files: list[str]) -> None:
-            """The one gate: asked only after every refusal a tier cannot
-            unlock has already been decided (R111 DE-5, ADR #211)."""
-            decision = (approvals.decide_apply() if approvals is not None
-                        else NEEDS_GATE)
-            if decision == APPROVED:
-                return
-            card = (f'apply_delegation {change.delegation_id} '
-                    f'({change.function or "delegate"}): '
-                    + (', '.join(files) or 'no files'))
-            await _resolve_gate(approvals, card, pattern=APPLY_PATTERN)
-
         verdict = await run_apply(
             ledger, workdir, delegation_id, plan_id=plan_id,
-            before_apply=_gate,
+            before_apply=before_apply, gate=gate,
+            may_run=lambda command: (approvals is not None
+                                     and approvals.decide(command) == APPROVED),
         )
         _emit({
             'type': 'APPLY_COMPLETED',
@@ -1679,7 +1928,150 @@ def build_delegation_toolset(
             'files': verdict.files_touched,
             'units': verdict.units,
         })
-        return render_verdict(verdict)
+        _decided(verdict)
+        return verdict
+
+    async def apply_delegation(delegation_id: str, plan_id: str = '') -> str:
+        '''Apply a returned delegation's diff to this workdir, gated.
+
+        The patch is applied exactly as the delegation returned it - no fuzz,
+        no 3-way merge, no hand-merge - with the delegation recorded as its
+        author, then the project's gate runs over it: a red gate or a claim
+        that does not hold takes it back out. A path outside the brief, or a
+        unit another delegation already landed, is refused with the reason
+        naming it. `plan_id` is the fan-out plan this change belongs to, when
+        there is one.'''
+        from .apply import render_verdict
+
+        async def _gate(change, units: list[str], files: list[str],
+                        commands: list[str]) -> None:
+            """The one gate: asked only after every refusal a tier cannot
+            unlock has already been decided (R111 DE-5, ADR #211)."""
+            await _consent(
+                f'apply_delegation {change.delegation_id} '
+                f'({change.function or "delegate"}): '
+                + (', '.join(files) or 'no files'), commands)
+
+        return render_verdict(
+            await _land(delegation_id, plan_id, before_apply=_gate))
+
+    async def delegate_many(ctx: RunContext[Any], plan_id: str,
+                            tasks: list[str], function: str | None = None,
+                            acceptance: str = '') -> str:
+        '''Run a plan_fanout plan: one subagent per unit, one change back.
+
+        `tasks[i]` is the work for unit i of the plan, whose files that
+        subagent alone may touch. They run in parallel, then each return lands
+        here one at a time behind the gate; one that turns it red is taken back
+        out and named. What landed is graded by a reviewer that built none of
+        it. The answer is a single summary with the grade, the evidence and
+        the price. `function` (architect, coder, debugger, designer or
+        researcher) staffs every subagent. A gate the project
+        declares is what every subagent proves its unit with. Without one that
+        is `acceptance`: a quick command, never the whole suite, that exits 0
+        after every single change.'''
+        if depth >= MAX_DEPTH:
+            return _depth_refusal('; '.join(tasks), function)
+        from pydantic_ai.usage import RunUsage
+
+        from .acceptance import resolve_gate_command
+        from .consolidation import Return, consolidate
+        from .delegation import fanout_share
+        from .operator_files import OperatorHalt, stop_requested
+
+        # Everything that can refuse for free does so before anyone spends.
+        plan, refusal = registry.take(plan_id, tasks)
+        if plan is None:
+            raise ModelRetry(
+                f'{refusal}: {plan_id!r} with {len(tasks)} task(s) is not the '
+                'current plan. Call plan_fanout, then pass its plan_id and one '
+                'task per unit (a plan with verdict `serial` has no plan_id: '
+                'do that work yourself)')
+        if approvals is None:
+            raise ModelRetry('no-approval-policy: write delegations require an '
+                             'approval policy (none configured for this session)')
+        model_label = _model_label(_staff(function)[0])
+        gate = resolve_gate_command(workdir, acceptance)
+        if gate is None:
+            _refused('DELEGATION_REFUSED', 'red-gate', plan_id=plan_id)
+            raise ModelRetry(
+                'red-gate: nothing can prove this work. Pass `acceptance`, or '
+                'declare [fleet].gate in .codingdude.toml')
+        try:
+            share = fanout_share(ctx.usage_limits, ctx.usage, len(tasks))
+        except ValueError as exc:
+            _refused('DELEGATION_REFUSED', 'budget-exhausted', plan_id=plan_id,
+                     detail=str(exc))
+            raise ModelRetry(f'budget-exhausted: {exc}') from exc
+        registry.retire(plan_id)
+        await _consent(
+            f'delegate_many {plan_id}: {len(tasks)} subagents write in '
+            'parallel, then their changes land here: '
+            + ', '.join(name for unit in plan.units for name in unit.files)
+            + f'. {plan.quote.children_price}',
+            [gate.command])
+
+        # Its own accumulator each: snapshots of a shared one would charge a
+        # child for whatever its siblings spent meanwhile.
+        ids = [_new_delegation_id() for _ in tasks]
+        usages = [RunUsage() for _ in tasks]
+        slots = asyncio.Semaphore(cfg.max_parallel)
+
+        async def _child(i: int) -> DelegationResult:
+            unit = plan.units[i]
+            contract = (f'\n\nFrozen interface contract:\n{unit.interface_contract}'
+                        if unit.interface_contract else '')
+            async with slots:
+                _, result = await _run_child(
+                    usages[i], share, ids[i], tasks[i] + contract,
+                    write=True, function=function,
+                    files_in_scope=list(unit.files),
+                    # What judges the change when it lands, so the project's own
+                    # check wins here too over a suite the main agent named.
+                    acceptance=gate.command,
+                    partition=(f'unit {i + 1} of {len(tasks)}: '
+                               + ', '.join(unit.files)
+                               + '. Other specialists own the rest.'),
+                    forbidden=[name for other in plan.units if other != unit
+                               for name in other.files],
+                    bill=False, fanned_out=True)
+                return result
+
+        try:
+            outcomes = await asyncio.gather(
+                *(_child(i) for i in range(len(tasks))), return_exceptions=True)
+        finally:
+            # In list order, whatever happened: spend is real even when the run
+            # is being stopped.
+            for usage in usages:
+                ctx.usage.incr(usage)
+                if usage.requests:
+                    _bill(usage, function, model_label)
+
+        returns = []
+        for i, outcome in enumerate(outcomes):
+            if isinstance(outcome, BaseException):
+                if (isinstance(outcome, OperatorHalt)
+                        or not isinstance(outcome, Exception)):
+                    raise outcome
+                # One child's dead endpoint is not the others' failure.
+                outcome = _dead_child(ids[i], function, outcome, usages[i])
+                _record_outcome(outcome, write=True)
+            returns.append(Return(tasks[i], outcome))
+
+        async def _next(delegation_id: str) -> 'ApplyVerdict':
+            if stop_requested(workdir):
+                raise OperatorHalt('AGENT_STOP: consolidation stopped')
+            return await _land(delegation_id, plan_id, gate=gate)
+
+        summary = await consolidate(plan, returns, workdir, gate, _next, _decided)
+        if grader is not None and summary.landed:
+            summary = await grader.evaluate_consolidation(summary)
+            _emit({'type': 'CONSOLIDATION_GRADED', 'plan_id': plan_id,
+                   'verdict': summary.grade['verdict'],
+                   'findings': len(summary.grade['findings'])})
+        return summary.render_markdown() + _losing_streak(
+            function, {r.result.model for r in returns if r.result is not None})
 
     async def plan_fanout(task: str, files: list[str] | None = None) -> str:
         '''Price a fan-out before taking it: derive a disjoint partition.
@@ -1687,7 +2079,9 @@ def build_delegation_toolset(
         Read-only and it spends nothing. Returns the plan as JSON carrying the
         `plan_id` to hand to `delegate_many` - or with no `plan_id` at all
         when the verdict is `serial` (coupled work, or a fan-out that is not
-        priced cheaper than staying serial). Every token number is an estimate:
+        priced cheaper than staying serial). The verdict weighs your own context;
+        `children_tokens` and `children_seconds` are what the subagents themselves
+        will take. Every token number is an estimate:
         `chars//4`, tokenizer-free, and labelled as one. `files` defaults to
         the paths the task text names that exist in the workdir.'''
         from .partition import (
@@ -1701,7 +2095,10 @@ def build_delegation_toolset(
         if not targets:
             return ('plan_fanout needs the files the fan-out would touch: pass '
                     '`files`, or name the paths in the task')
-        plan = registry.register(plan_partition(task, targets, workdir=workdir))
+        plan = registry.register(plan_partition(
+            task, targets, workdir=workdir, max_parallel=cfg.max_parallel,
+            earlier=(db.delegation_outcomes() if db is not None else ()),
+            model=_model_label(subagent_model)))
         _emit({
             'type': 'FANOUT_PLANNED',
             'plan_id': plan.plan_id,
@@ -1710,7 +2107,8 @@ def build_delegation_toolset(
         })
         return render_plan(plan)
 
-    return FunctionToolset([delegate, apply_delegation, plan_fanout])
+    return FunctionToolset(
+        [delegate, apply_delegation, plan_fanout, delegate_many])
 
 
 def build_web_toolset() -> 'AbstractToolset':
@@ -2055,41 +2453,82 @@ def build_audit_toolset(workdir: Path) -> FunctionToolset:
     npm audit (JS/TS). Read-only; auto tier. Reports what it finds; missing
     tools are surfaced so the agent can suggest installation."""
 
-    async def _run(cmd: list[str], timeout: int = 300) -> str:
-        cap = await run_captured(cmd, cwd=workdir, timeout=timeout)
+    async def _run(cmd: list[str], timeout: int = 300, env: dict | None = None) -> str:
+        cap = await run_captured(cmd, cwd=workdir, timeout=timeout, env=env)
         if cap is not None and cap.code == -1 and 'spawn failed' in cap.stderr:
-            return f'{cmd[0]} is not installed'
+            return f'{Path(cmd[0]).name} is not installed'
         if cap is None:
             return 'audit timed out'
         return cap.combined
 
+    def _resolve_pip_audit() -> tuple[str | None, str | None]:
+        """(pip-audit exe, project .venv python or None). The project's own
+        .venv first, then PATH, then the folder of sys.executable — where
+        CodingDude's own pip-audit lives on Windows."""
+        venv = workdir / '.venv'
+        venv_python: str | None = None
+        if venv.is_dir():
+            candidate = (venv / 'Scripts' / 'python.exe' if os.name == 'nt'
+                         else venv / 'bin' / 'python')
+            if candidate.exists():
+                venv_python = str(candidate)
+            exe = (venv / 'Scripts' / 'pip-audit.exe' if os.name == 'nt'
+                   else venv / 'bin' / 'pip-audit')
+            if exe.exists():
+                return str(exe), venv_python
+        found = shutil.which('pip-audit')
+        if found:
+            return found, venv_python
+        folder = str(Path(sys.executable).parent)
+        found = shutil.which('pip-audit', path=folder)
+        if found:
+            return found, venv_python
+        return None, venv_python
+
     async def dependency_audit() -> str:
         sections = []
+        env = scrubbed_env()
 
         if (workdir / 'requirements.txt').exists() or (workdir / 'pyproject.toml').exists():
-            pip_result = await _run(['pip-audit', '--progress-spinner', 'off'])
-            if 'No known vulnerabilities found' in pip_result or 'no known vulnerabilities' in pip_result.lower():
-                sections.append('pip-audit: no known vulnerabilities')
-            elif 'is not recognized' in pip_result or 'No module named pip_audit' in pip_result:
-                sections.append('pip-audit: not installed (pip install pip-audit)')
+            pip_exe, venv_python = _resolve_pip_audit()
+            if pip_exe is None:
+                sections.append('pip-audit is not installed')
             else:
-                sections.append(f'pip-audit:\n{pip_result[:3000]}')
+                if venv_python:
+                    env = {**env, 'PIPAPI_PYTHON_LOCATION': venv_python}
+                    what = []
+                elif (workdir / 'requirements.txt').exists():
+                    what = ['-r', 'requirements.txt']
+                else:
+                    what = ['.']  # never the packages of CodingDude itself
+                pip_result = await _run(
+                    [pip_exe, '--progress-spinner', 'off', *what], env=env)
+                if 'No known vulnerabilities found' in pip_result or 'no known vulnerabilities' in pip_result.lower():
+                    sections.append('pip-audit: no known vulnerabilities')
+                elif 'is not recognized' in pip_result or 'No module named pip_audit' in pip_result:
+                    sections.append('pip-audit: not installed (pip install pip-audit)')
+                else:
+                    sections.append(f'pip-audit:\n{pip_result[:3000]}')
 
         if (workdir / 'package.json').exists():
-            npm_result = await _run(['npm', 'audit', '--json'])
-            import json as _json
+            npm = shutil.which('npm')
+            if npm is None:
+                sections.append('npm is not installed')
+            else:
+                npm_result = await _run([npm, 'audit', '--json'])
+                import json as _json
 
-            try:
-                report = _json.loads(npm_result)
-                vulns = report.get('metadata', {}).get('vulnerabilities', {})
-                total = vulns.get('total', 0)
-                sections.append(
-                    f'npm audit: {total} vulnerabilit{"y" if total == 1 else "ies"} '
-                    f'(critical: {vulns.get("critical", 0)}, high: {vulns.get("high", 0)}, '
-                    f'moderate: {vulns.get("moderate", 0)}, low: {vulns.get("low", 0)})'
-                )
-            except _json.JSONDecodeError:
-                sections.append(f'npm audit: {npm_result[:500]}')
+                try:
+                    report = _json.loads(npm_result)
+                    vulns = report.get('metadata', {}).get('vulnerabilities', {})
+                    total = vulns.get('total', 0)
+                    sections.append(
+                        f'npm audit: {total} vulnerabilit{"y" if total == 1 else "ies"} '
+                        f'(critical: {vulns.get("critical", 0)}, high: {vulns.get("high", 0)}, '
+                        f'moderate: {vulns.get("moderate", 0)}, low: {vulns.get("low", 0)})'
+                    )
+                except _json.JSONDecodeError:
+                    sections.append(f'npm audit: {npm_result[:500]}')
 
         return '\n\n'.join(sections) or '(no supported project manifests found)'
 

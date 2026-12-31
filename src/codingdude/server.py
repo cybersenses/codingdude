@@ -84,12 +84,22 @@ _JANITOR_INTERVAL_S = 2.0
 _BOOT_TIMEOUT_S = 60.0
 
 
+_CHECKOUT = Path(__file__).resolve().parents[2]
+
+#: What feeds the bundle, relative to `frontend/`: the same list as
+#: `BUNDLE_INPUT_PATHS` in frontend/buildStamp.js, held together by a test.
+_BUNDLE_INPUT_PATHS = (
+    'src', 'public', 'index.html', 'vite.config.js', 'buildStamp.js',
+    'package.json', 'package-lock.json', 'tsconfig.json',
+)
+
+
 def _git_sha() -> str:
     """Short git SHA of the running checkout, or '' if unavailable."""
     try:
         out = subprocess.run(
             ['git', 'rev-parse', '--short', 'HEAD'],
-            cwd=Path(__file__).resolve().parents[2],
+            cwd=_CHECKOUT,
             capture_output=True, text=True, timeout=5,
         )
         return out.stdout.strip() if out.returncode == 0 else ''
@@ -97,16 +107,34 @@ def _git_sha() -> str:
         return ''
 
 
-def _bundle_predates(sha: str, head: str) -> bool | None:
-    """Whether the bundle names a commit other than the running one.
+def _bundle_inputs_changed(built: str) -> bool | None:
+    """Whether what feeds the bundle differs between `built` and HEAD.
 
-    None when either side is unknown: the build stamps the literal `unknown`
-    when git cannot be run, and that compares to nothing.
+    None when git cannot say, such as for a commit this checkout does not have.
+    """
+    try:
+        code = subprocess.run(
+            ['git', 'diff', '--quiet', built, 'HEAD', '--',
+             *(f'frontend/{path}' for path in _BUNDLE_INPUT_PATHS)],
+            cwd=_CHECKOUT, capture_output=True, timeout=5,
+        ).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: False, 1: True}.get(code)
+
+
+def _bundle_predates(sha: str, head: str) -> bool | None:
+    """Whether the UI has changed since the commit the bundle names.
+
+    A later commit that leaves the UI alone does not make the bundle stale: a
+    rebuild would produce the same one (issue 307). None when either side is
+    unknown: the build stamps the literal `unknown` when git cannot be run, and
+    that compares to nothing.
     """
     built = sha.removesuffix('-dirty')
     if not built or built == 'unknown' or not head:
         return None
-    return built != head
+    return built != head and _bundle_inputs_changed(built)
 
 
 def _ui_stamp(head: str) -> dict | None:
@@ -476,6 +504,7 @@ async def _run_memory_compactor(db: Database, home: Path) -> None:
     sweep, so the next turn's prompt gets smaller without ever waiting.
     """
     from .memory_compactor import MemoryCompactor
+    from .memory_summary import summarise_while_idle
 
     log = logging.getLogger('codingdude.server')
     while True:
@@ -486,6 +515,13 @@ async def _run_memory_compactor(db: Database, home: Path) -> None:
         except Exception:  # noqa: BLE001 -- housekeeping must never kill the loop
             log.warning('memory compaction sweep failed', exc_info=True)
             continue
+        try:
+            from .config import load_config
+
+            if written := await summarise_while_idle(db, load_config()):
+                log.info('MEMORY_SUMMARISED %s', written)
+        except Exception:  # noqa: BLE001 -- the plain digests stay
+            log.warning('memory summary pass failed', exc_info=True)
         if out.get('archived') or out.get('memory_archived'):
             log.info('MEMORY_COMPACTED %s', out)
 
@@ -1807,6 +1843,8 @@ def create_app(
     class TicketUpdate(BaseModel):
         status: str
         body: str | None = None
+        #: The user has read what the evaluator said and closes it anyway.
+        override: bool = False
 
     @app.put('/planning/tickets/{ticket_id}')
     def change_ticket(ticket_id: int, workdir: str, body: TicketUpdate,
@@ -1818,7 +1856,19 @@ def create_app(
         fields: dict = {'status': body.status}
         if body.body is not None:
             fields['body'] = body.body
-        changed = RoadmapStore(db).update_ticket(_workdir_or_404(workdir), ticket_id, **fields)
+        wd = _workdir_or_404(workdir)
+        if body.status == 'done':
+            from .execution import ExecutionStore
+
+            attempts = ExecutionStore(db, wd)
+            # A ticket nobody claimed is the user's own to tick off.
+            why = (attempts.close_objection(ticket_id)
+                   if attempts.resume_state(ticket_id) else None)
+            if why and not body.override:
+                raise HTTPException(status_code=409, detail=why)
+            if why:
+                attempts.record_override(ticket_id, 'the Planning panel')
+        changed = RoadmapStore(db).update_ticket(wd, ticket_id, **fields)
         if not changed:
             raise HTTPException(status_code=404, detail='no such ticket')
         return {'updated': ticket_id}
@@ -2279,12 +2329,24 @@ def create_app(
         return {'saved': saved, 'effective': models_payload(load_config(home))}
 
     @app.get('/config/verify')
-    def get_config_verify(_: None = Depends(authorize)) -> dict:
-        """Auth smoke for every configured provider (catches a clobbered
-        key here instead of at the next run). Never returns key values."""
+    def get_config_verify(
+        provider: str | None = None, _: None = Depends(authorize),
+    ) -> dict:
+        """Auth smoke for every configured provider, or the one named (catches
+        a clobbered key here instead of at the next run). Never returns key
+        values."""
         from .config import load_config, verify_provider_keys
 
-        return {'providers': verify_provider_keys(load_config(home))}
+        return {'providers': verify_provider_keys(
+            load_config(home), only=provider)}
+
+    @app.get('/config/local-servers')
+    def get_config_local_servers(_: None = Depends(authorize)) -> dict:
+        """Model servers running on this computer that are not connected yet."""
+        from .config import load_config
+        from .model_catalog import find_local_servers
+
+        return {'servers': find_local_servers(load_config(home))}
 
     @app.get('/config/provider-models')
     def get_config_provider_models(_: None = Depends(authorize)) -> dict:

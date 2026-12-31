@@ -170,6 +170,13 @@ async def _finish_run(engine, args, on_event, outcome=None, exc=None) -> int:
         # Only after persistence: the UI reading messages must see
         # the full exchange when RUN_FINISHED lands.
         terminal = {'type': 'RUN_FINISHED'}
+        # The summary is the model's word; this is git's.
+        changed = getattr(outcome, 'files_changed', None)
+        if changed is not None:
+            terminal['files_changed'] = changed
+        broken = getattr(outcome, 'load_problems', ())
+        if broken:
+            terminal['load_problems'] = list(broken)
         end_status, end_code = 'completed', 0
     # R31: durable run end-state — a bounce after this point still leaves a
     # terminal status in the DB, not a phantom 'running' row.
@@ -446,10 +453,13 @@ async def review(args) -> int:
     executes an agent run.
     """
     from codingdude.config import load_config
+    from codingdude.context import prime_context_lengths
     from codingdude.db import Database
     from codingdude.engine import Engine
 
     config = load_config()
+    await asyncio.to_thread(
+        prime_context_lengths, config.models, config.providers)
     engine = Engine(config=config, db=Database.connect(config_home()))
     try:
         # #266: same endpoint routing as run()'s slots — without
@@ -620,6 +630,8 @@ async def run(args) -> int:
 
     measured_windows = await asyncio.to_thread(
         prime_context_lengths, config.models, config.providers,
+        # A model picked for this run only is in no lineup slot.
+        extra=(args.model,),
     )
     if measured_windows:
         logging.getLogger('codingdude.worker').info(

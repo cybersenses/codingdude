@@ -21,6 +21,7 @@ Promotion into the real workdir is gated through the normal approval flow —
 never a bypass (see docs/specs/R5-tracer-sandbox.md).
 """
 
+import logging
 import os
 import shutil
 import socket
@@ -29,7 +30,7 @@ from pathlib import Path
 
 from pydantic_ai.toolsets import FunctionToolset
 
-from .tools import _resolve_gate, run_captured, scrubbed_env
+from .tools import _resolve_gate, run_captured, scrubbed_env, shell_argv
 from .worktrees import (
     BRANCH_PREFIX,
     WORKTREE_DIRNAME,
@@ -37,6 +38,8 @@ from .worktrees import (
     create_worktree,
     remove_worktree,
 )
+
+logger = logging.getLogger(__name__)
 
 EXEC_TIMEOUT = 300
 
@@ -159,6 +162,65 @@ def _make_venv(sandbox: Path) -> tuple[bool, str]:
     return False, detail
 
 
+def _drive(path: Path) -> int:
+    """The drive `path` is on, or would be: a store may not exist yet."""
+    path = path.absolute()
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path.stat().st_dev
+
+
+def _uv_store(uv: str) -> Path | None:
+    """Where uv keeps its packages, by its own account."""
+    proc = subprocess.run([uv, 'cache', 'dir'], capture_output=True, text=True,
+                          env=scrubbed_env(), timeout=30)
+    where = proc.stdout.strip()
+    return Path(where) if proc.returncode == 0 and where else None
+
+
+def package_store(sandbox: Path, uv: str) -> Path | None:
+    """A store on the project's drive when uv's own is on another, else None.
+
+    uv links files from a store on the same drive and has to copy them from any
+    other. It sits in the git directory: never committed, never read as project
+    source, gone with the project. Only subagents use it.
+    """
+    store = _uv_store(uv)
+    if store is None or _drive(store) == _drive(sandbox):
+        return None
+    common = _git(sandbox, 'rev-parse', '--git-common-dir')
+    if common.returncode:
+        return None
+    return (sandbox / common.stdout.strip()).resolve() / 'codingdude-uv'
+
+
+def prepare_child_env(sandbox: Path) -> None:
+    """A coding subagent's environment: `.venv` plus what the project locks.
+
+    The project's gate may be `uv run --no-sync ...`, which installs nothing,
+    so in an empty environment each child spent its requests on installing the
+    test tools by hand. Best effort: without it a child still runs commands.
+    """
+    _make_venv(sandbox)
+    uv = shutil.which('uv')
+    if uv is None or not (sandbox / 'uv.lock').exists():
+        return
+    env = scrubbed_env()
+    try:
+        store = package_store(sandbox, uv)
+        if store is not None:
+            env['UV_CACHE_DIR'] = str(store)
+        proc = subprocess.run([uv, 'sync', '--frozen'], cwd=sandbox,
+                              capture_output=True, text=True,
+                              env=env, timeout=EXEC_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning('subagent environment not installed: %s', exc)
+        return
+    if proc.returncode:
+        logger.warning('subagent environment not installed: %s',
+                       proc.stderr.strip()[-500:])
+
+
 def _venv_bin(sandbox: Path) -> Path:
     venv_bin = sandbox / '.venv' / (
         'Scripts' if (sandbox / '.venv' / 'Scripts').exists() else 'bin')
@@ -228,10 +290,14 @@ async def exec_in_sandbox_dir(
     env = scrubbed_env()
     path_key = next((k for k in env if k.lower() == 'path'), 'PATH')
     env[path_key] = f'{env_bin}{os.pathsep}{env.get(path_key, "")}'
-    cap = await run_captured([command], cwd=sandbox, timeout=EXEC_TIMEOUT,
-                             env=env, shell=True)
+    # The main agent's shell, not cmd.exe: that stops at the first newline and
+    # still exits 0, so a script of several lines did nothing and said it had.
+    cap = await run_captured(shell_argv(command), cwd=sandbox,
+                             timeout=EXEC_TIMEOUT, env=env)
     if cap is None:
-        return f'exit -1\n command timed out after {EXEC_TIMEOUT}s'
+        return (f'exit -1\n command timed out after {EXEC_TIMEOUT}s and was '
+                'stopped. It gets no longer when run again: run something '
+                'smaller, such as only the tests for the files you changed.')
     summary = f'exit {cap.code}\n{cap.combined}' if cap.combined else f'exit {cap.code}'
     return f'{summary} {_tier_line()}'
 

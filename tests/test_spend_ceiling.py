@@ -166,14 +166,16 @@ def test_no_agent_seam_builds_ceiling_less_limits(module):
 _SEAMS = [
     ('engine.py', 'agent', 'iter'),             # main loop
     ('engine.py', 'retry_agent', 'run'),        # fix loop
-    ('evaluator.py', 'agent', 'run'),           # evaluator pass
+    ('child_run.py', 'agent', 'run'),           # subagents and the evaluator pass
+    ('evaluator.py', 'last_call', 'run'),       # its last question
     ('planning.py', 'reviewer', 'run'),         # planning reviewer
     ('run_pipeline.py', 'summarizer', 'run'),
     ('run_pipeline.py', 'agent', 'run'),        # memory extraction
     ('run_pipeline.py', 'auditor', 'run'),      # claims audit
     ('run_pipeline.py', 'retry_agent', 'run'),  # claims retry
     ('vision.py', 'agent', 'run'),
-    ('tools.py', 'sub_agent', 'run'),           # delegation: a slice, not the run ceiling
+    ('child_run.py', 'agent', 'run'),           # delegation (a slice, not the run
+    # ceiling) and the fan-out reviewer; `run_child` takes no default for it
 ]
 
 

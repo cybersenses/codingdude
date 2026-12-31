@@ -176,6 +176,24 @@ def test_resume_state_renders_latest_needs_work_findings(home, workdir):
     assert 'NEEDS_WORK' in rendered
 
 
+async def test_a_finding_said_in_other_words_still_reaches_the_agent(home, workdir):
+    """Live models name the text `detail`; the resume only reads `note`."""
+    from codingdude.db import Database
+    from codingdude.evaluator import WorkEvaluator
+
+    store = _store(home, workdir)
+    attempt = store.claim(_ticket(home, workdir), 's1', plan_steps=['step'])
+    grader = WorkEvaluator(Database.connect(home), workdir, model=None)
+
+    async def session(*_):
+        return {'verdict': 'NEEDS_WORK', 'summary': 's',
+                'findings': [{'file': 'a.py', 'detail': 'returns the wrong sum'}]}
+
+    grader._grading_session = session
+    await grader.evaluate(attempt['ticket_id'], attempt['id'], 'release')
+    assert 'returns the wrong sum' in store.render_resume(attempt['ticket_id'])
+
+
 def store_tool_resume(store, ticket_id: int) -> str:
     """The get_resume_state render — the store-level body the tool prints."""
     return store.render_resume(ticket_id)
@@ -331,8 +349,8 @@ async def test_release_passes_verdict_through_result(home, workdir):
         store, _capturing_evaluator(calls, verdict='NEEDS_WORK'))
     await _call(ts, 'claim_ticket', ticket_id=tid, plan_steps=['step'])
     result = await _call(ts, 'release_ticket', status='done')
-    # non-blocking until the long-run flag lands — but the verdict is loud
-    assert 'NEEDS_WORK' in result
+    assert 'NEEDS_WORK' in result and 'stays open' in result
+    assert store.resume_state(tid)['status'] == 'claimed'
 
 
 # --- WorkEvaluator: read-only delegate with a structured verdict tool
@@ -376,10 +394,10 @@ async def test_work_evaluator_persists_verdict(home, workdir, monkeypatch):
     assert len(persisted) == 1 and persisted[0]['verdict'] == 'NEEDS_WORK'
 
 
-async def test_work_evaluator_without_verdict_is_needs_work(
+async def test_work_evaluator_without_verdict_says_so(
         home, workdir, monkeypatch):
     """Skeptical default: an evaluator session that never submits a verdict
-    is recorded as NEEDS_WORK, never as a silent PASS."""
+    is recorded under its own name, never as a silent PASS."""
     from codingdude.evaluator import WorkEvaluator
 
     store = _store(home, workdir)
@@ -394,7 +412,7 @@ async def test_work_evaluator_without_verdict_is_needs_work(
         model=scripted(silent), db_session='s1',
     )
     record = await evaluator.evaluate(tid, attempt['id'], trigger='release')
-    assert record['verdict'] == 'NEEDS_WORK'
+    assert record['verdict'] == 'NO_VERDICT'
     assert 'no verdict' in record['summary'].lower()
 
 
@@ -530,7 +548,7 @@ def test_evaluator_profile_resolves_from_config():
         _profiled_config(), model_resolver=resolver)
     assert model == 'SENTINEL-MODEL'
     assert resolved == ['stub:evaluator-model']
-    # 'low' parses through parse_thinking; the supports_thinking gate keeps
+    # 'low' parses through parse_thinking; the thinking_setting gate keeps
     # it only for thinking-capable models — a stub model is not, so None.
     assert thinking is None
 
@@ -540,23 +558,13 @@ def test_evaluator_profile_thinking_applies_to_capable_model():
 
     class ThinkingStub:
         model_name = 'stub:thinker'
-
-        @property
-        def models(self):  # FallbackModel-like: candidates carry glm names
-            return ()
+        profile = {'supports_thinking': True}
 
     def resolver(name: str):
         return ThinkingStub()
 
-    import codingdude.run_pipeline as rp
-
-    orig = rp.supports_thinking
-    rp.supports_thinking = lambda m: True
-    try:
-        model, thinking = resolve_evaluator_from_config(
-            _profiled_config(), model_resolver=resolver)
-    finally:
-        rp.supports_thinking = orig
+    model, thinking = resolve_evaluator_from_config(
+        _profiled_config(), model_resolver=resolver)
     assert model is not None
     assert thinking == 'low'
 

@@ -16,6 +16,8 @@
 // #77: run-output view. Trace events carry run_id (R31); group them so the
 // Output tab can show one run's activity stream and let the user pick a run.
 
+import { friendlyId } from './settingsModel'
+
 export interface TraceEvent {
   run_id?: string
   type: string
@@ -44,4 +46,24 @@ export function pickRunId(
   if (selected && groups[selected]) return selected
   const keys = Object.keys(groups)
   return keys.length ? keys[0] : null
+}
+
+/** True only when git says the finished run changed nothing; an event that
+ * does not know (no git, a long run on its own branch) is not a no. */
+export function changedNoFiles(ev: TraceEvent): boolean {
+  return ev.type === 'RUN_FINISHED' && ev.files_changed === false
+}
+
+/** The line the chat shows when a backup model answers instead of the one the
+ * job is set to: it may be a paid one, so it never happens silently. */
+export function takeover(ev: TraceEvent): string | null {
+  if (ev.type !== 'MODEL_FAILOVER' || !ev.model || !ev.backup) return null
+  return `${friendlyId(String(ev.model))} did not answer, so your backup ${friendlyId(String(ev.backup))} did.`
+}
+
+/** What a finished run left unable to load, after the agent tried to repair it. */
+export function loadProblems(ev: TraceEvent): string[] {
+  return ev.type === 'RUN_FINISHED' && Array.isArray(ev.load_problems)
+    ? ev.load_problems.map(String)
+    : []
 }

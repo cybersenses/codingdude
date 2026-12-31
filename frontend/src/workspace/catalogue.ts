@@ -84,7 +84,7 @@ export const PANELS: readonly PanelSpec[] = [
   { id: 'cost', title: 'Cost', component: 'cost' },
   { id: 'memory', title: 'Memory', component: 'memory' },
   { id: 'mcp', title: 'MCP', component: 'mcp' },
-  { id: 'config', title: 'Config', component: 'config', renderer: 'always' },
+  { id: 'config', title: 'Settings', component: 'config', renderer: 'always' },
   { id: 'standards', title: 'Standards', component: 'standards', renderer: 'always' },
   { id: 'processes', title: 'Processes', component: 'processes' },
   // R103 #377: the architecture map, on a surface of its own. The Artifacts
