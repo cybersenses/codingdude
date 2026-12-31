@@ -195,10 +195,19 @@ async def _delegate_then_apply(workdir, commands: list[str], scope: list[str]):
 
 
 def _seeded(workdir, content: bytes):
+    """A repo where the child's claimed `mypy` success really re-derives.
+
+    `files` names what bare `mypy` checks: with no target the re-run was red
+    for want of an argument, and whether mypy could be started at all came from
+    the harness's PATH (`uv run` puts its venv there) - so the same change was
+    accepted or refused by how the suite was started.
+    """
     (workdir / 'a.txt').write_bytes(content)
     (workdir / 'edit.py').write_bytes(
         b"p = open('a.txt', 'rb').read()\n"
         b"open('a.txt', 'wb').write(p.replace(b'one', b'ONE'))\n")
+    (workdir / 'a.py').write_bytes(b'x: int = 1\n')
+    (workdir / 'pyproject.toml').write_bytes(b'[tool.mypy]\nfiles = ["a.py"]\n')
     _git(workdir, 'init', '-q')
     _git(workdir, 'config', 'user.email', 't@t')
     _git(workdir, 'config', 'user.name', 't')
