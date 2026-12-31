@@ -3985,10 +3985,11 @@ report on the accepted `ApplyVerdict`, which `render_verdict` prints.
 
 **Decisions worth stating.**
 
-- *One graph, reused.* The map is the reverse closure of
-  `callgraph.build_module_graph` over the changed paths, filtered by
-  `is_test_file`. No second dependency graph, no `impact_graph` call: the
-  module graph already answers 'who imports this' transitively.
+- *One graph, reused.* The map is the reverse closure of the module graph
+  (`callgraph.import_targets_of`, the same per-file seam `build_module_graph`
+  is built from) over the changed paths, filtered by `is_test_file`. No second
+  dependency graph, no `impact_graph` call: the module graph already answers
+  'who imports this' transitively.
 - *A change reaches the tests of its dependents.* The closure is transitive,
   so editing one module also runs the tests of a module that imports it.
   Measured on this repo: `src/codingdude/engine.py` reaches 39 test files one
@@ -4001,9 +4002,9 @@ report on the accepted `ApplyVerdict`, which `render_verdict` prints.
   the covering test paths and the (size, mtime) of every changed and covering
   file, capped at 64 entries; a hit returns the earlier report with
   `reason == 'memo'`.
-- *argv, not a shell string*: `pytest_argv` answers `uv run pytest -q <files>`
-  when the workdir has a `pyproject.toml` AND `uv` is on PATH, else the
-  workdir's own `.venv` interpreter, else `sys.executable`, with
+- *argv, not a shell string*: `pytest_argv` answers the workdir's own `.venv`
+  interpreter when it has one, else `uv run pytest -q <files>` when the workdir
+  has a `pyproject.toml` AND `uv` is on PATH, else `sys.executable`, with
   `-m pytest -q <files>` named file by file.
 - *Two defects found only on the real repo.* `covering_tests` resolves its
   workdir (a relative root made the JS import scan raise while relativising
@@ -4033,12 +4034,43 @@ wrapper seam and `render_verdict`. A test that imports a module as
 `from codingdude import covering` is not an edge of the module graph, which
 names packages by their dotted module path.
 
-Still open, recorded not fixed: `covering_tests` rebuilds the module graph on
-every call (the memo skips the pytest run, not the graph walk); two concurrent
-edits of the same unchanged file can both start a run (the memo has no
-in-flight reservation); `COVER_TIMEOUT_SECONDS = 120` is a bound, not a
-measurement — an edit to a hub module reaches 130 test files and a run that
-hits the cap answers `timeout` with no failing test named.
+**Measured on this repo, and the two fixes the numbers asked for.** A throwaway
+worktree copy with its own `.venv` (`.scratch/probe496_phases3.py`): a harmless
+edit to `src/codingdude/cli.py` (2 covering tests) cost **19.1 s**, and an edit
+to `src/codingdude/tools.py` cost **128 s** (135 covering test files, timed out
+at the 120 s cap). Composition of the cli.py edit: 3.37 s building the module
+map, 15.74 s running two test files, 0.01 s everything else.
+
+- *The map is kept and only a changed file is parsed again.* `covering.module_map`
+  walks the tree (one stat per file), reuses the `(size, mtime, import targets)`
+  of every file that did not move, parses only what moved, and keeps the result
+  in memory and in `<cache>/codingdude/cover-map/<hash>.json` (`LOCALAPPDATA`,
+  else `XDG_CACHE_HOME`, else `~/.cache`). `callgraph.import_targets_of` and
+  `callgraph.module_names` became public so the per-file seam lives in callgraph
+  instead of being copied. Measured: **0.06 s** per edit with the kept map,
+  2.98 s for a cold one (a fresh checkout has no kept map).
+- *The nearest tests run first and the rest are named.* `covering_order` sorts
+  covering tests by hops from the changed file; `COVER_MAX_TEST_FILES = 10` of
+  them run now, and `CoverReport.left_for_full_run` names the remainder in the
+  tool result, headed `left for the full run (N covering test files, not run now)`.
+- *A helper under `tests/` is not a test.* `is_runnable_test` drops
+  `conftest.py`, `__init__.py` and any name without a test marker, so
+  `tests/conftest.py` and `tests/fleet.py` left the 135-file list.
+- *The workdir's own `.venv` interpreter now beats `uv run`* even when `uv` is
+  present: uv's start-up was 2.7 s of every edit.
+
+**Still over the limits after those fixes, and stopped there.** cli.py: 13.4 s
+with the kept map (inside 15 s), **16.4 s on a cold map** (outside it). tools.py:
+**120 s** — the 10 nearest covering tests alone outrun the 120 s cap (the nearest
+1 costs ~2 s, 4 cost ~25 s), 123 covering files left for the full run. So a
+file-count cap does not bound a hub module's run: the cost is per test file,
+which a count cannot see.
+
+Still open, recorded not fixed: two concurrent edits of the same unchanged file
+can both start a run (the memo has no in-flight reservation);
+`COVER_TIMEOUT_SECONDS = 120` is a bound, not a measurement — a run that hits
+the cap answers `timeout` with no failing test named; and a cold map still costs
+3 s, because building one parses every file in the tree.
 
 ## 338 - summaries a model writes
 
