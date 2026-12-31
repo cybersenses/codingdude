@@ -4076,12 +4076,13 @@ major and three minors, each verified in the code before fixing):
   load, and the file's workdir is compared with `os.path.normcase` so two case
   spellings of one path cannot overwrite each other's map.
 
-**Still over the limits after those fixes, and stopped there.** cli.py: 13.4 s
-with the kept map (inside 15 s), **16.4 s on a cold map** (outside it). tools.py:
-**120 s** — the 10 nearest covering tests alone outrun the 120 s cap (the nearest
-1 costs ~2 s, 4 cost ~25 s), 123 covering files left for the full run. So a
-file-count cap does not bound a hub module's run: the cost is per test file,
-which a count cannot see.
+**Still over the limits after those fixes, and stopped there.** Final measurement
+on the branch head, same throwaway copy: cli.py **16.0 s** cold (map 2.78 s) and
+**13.8 s** with the kept map (map 0.06 s) — inside 15 s only once the map is
+kept. tools.py **120.3 s** (map 0.12 s): the 10 nearest covering tests alone
+outrun the 120 s cap (the nearest 1 costs ~2 s, 4 cost ~25 s), 123 covering
+files left for the full run. So a file-count cap does not bound a hub module's
+run: the cost is per test file, which a count cannot see.
 
 Still open, recorded not fixed: two concurrent edits of the same unchanged file
 can both start a run (the memo has no in-flight reservation);
