@@ -265,6 +265,13 @@ async def rederive(
             red = evidence
             break
     claims = compare_claims(claimed, ran)
+    if not ran:
+        # Nothing could be run at all - a blank gate command. There is no
+        # evidence, so nothing is accepted, and no `ran[0]` to read either.
+        return AcceptanceReport(
+            False, 'red-gate',
+            f'gate `{gate.command}` named no command to run: nothing proved '
+            'this change', CommandEvidence(gate.command, -1, 'not run'), claims)
     false = [render_claim(c) for c in claims if c['verdict'] == 'contradicts']
     if red is not None:
         detail = (f'gate `{red.command}` exited {red.exit_code}: '

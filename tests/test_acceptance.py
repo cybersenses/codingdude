@@ -32,9 +32,11 @@ from codingdude import acceptance
 from codingdude.acceptance import (
     GATE_TIMEOUT_SECONDS,
     REDERIVATION_CAP,
+    GateChoice,
     compare_claims,
     is_verification_command,
     rederivation_set,
+    rederive,
     resolve_gate_command,
     run_gate,
 )
@@ -360,3 +362,15 @@ async def test_a_claimed_tool_the_workdir_lacks_is_unchecked_not_false(
                                      may_run=lambda command: True)
     assert verdict.accepted, verdict.detail
     assert [c['verdict'] for c in verdict.claims] == ['not-re-derived']
+
+
+async def test_a_gate_naming_no_command_runs_nothing_and_proves_nothing(tmp_path):
+    """Only a caller that built the gate itself gets here - config and the
+    brief both strip - and it crashed reading the evidence of a run that
+    never happened instead of saying nothing was proved."""
+    report = await rederive(tmp_path, GateChoice('   ', 'project'), '', [],
+                            lambda command: True)
+    assert not report.ok
+    assert report.reason == 'red-gate'
+    assert report.gate.exit_code == -1
+    assert 'named no command to run' in report.detail
