@@ -4028,7 +4028,7 @@ report on the accepted `ApplyVerdict`, which `render_verdict` prints.
 - *`pytest_argv` is a public function* so its argv is pinned by a test.
 
 **Limits.** No test covers the `Engine._assemble_agent` wiring or
-`apply._apply_one`'s call: `tests/test_covering.py` (13 tests) covers the map,
+`apply._apply_one`'s call: `tests/test_covering.py` (20 tests) covers the map,
 the run, the memo, the timeout handed to the runner, the argv choice, the
 wrapper seam and `render_verdict`. A test that imports a module as
 `from codingdude import covering` is not an edge of the module graph, which
@@ -4058,6 +4058,23 @@ map, 15.74 s running two test files, 0.01 s everything else.
   `tests/conftest.py` and `tests/fleet.py` left the 135-file list.
 - *The workdir's own `.venv` interpreter now beats `uv run`* even when `uv` is
   present: uv's start-up was 2.7 s of every edit.
+
+**What the review of that change found** (evaluator pass over the diff, one
+major and three minors, each verified in the code before fixing):
+
+- *A kept entry could outlive what it meant.* Targets were keyed on the file's own
+  `(size, mtime)`, but they are resolved against the module index — so a file
+  whose `import helpers` resolved to nothing kept that empty list after
+  `helpers.py` was created, and a deleted module left phantom reverse edges. The
+  cache now carries a digest of the file listing; a different listing re-parses
+  the whole map. Pinned by `test_adding_a_file_re_parses_the_kept_map`.
+- *The memo key covered only the tests that ran*, so a covering test added beyond
+  the cap hit the memo and re-rendered a stale `left_for_full_run` list. The key
+  now holds the whole ordered list.
+- *A junk entry in the kept-map file raised `IndexError`* inside the map build and
+  degraded the whole check to `reason == 'error'`. Entries are shape-checked on
+  load, and the file's workdir is compared with `os.path.normcase` so two case
+  spellings of one path cannot overwrite each other's map.
 
 **Still over the limits after those fixes, and stopped there.** cli.py: 13.4 s
 with the kept map (inside 15 s), **16.4 s on a cold map** (outside it). tools.py:

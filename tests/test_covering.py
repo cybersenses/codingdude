@@ -24,6 +24,7 @@ no subprocess, no network, deterministic.
 """
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -440,3 +441,63 @@ def test_helpers_under_a_tests_directory_are_not_run_as_tests(tmp_path):
         'import alpha\n', encoding='utf-8')
 
     assert covering_tests(workdir, ['alpha.py']) == ['tests/test_alpha.py']
+
+
+def test_adding_a_file_re_parses_the_kept_map(tmp_path, monkeypatch):
+    """An unchanged import can resolve differently once a file exists, so a
+    structural change throws the whole kept map away."""
+    workdir = _seed(tmp_path)
+    parsed: list[str] = []
+    real = covering.import_targets_of
+
+    def counting(f, root, files, by_module):
+        parsed.append(f.relative_to(root).as_posix())
+        return real(f, root, files, by_module)
+
+    monkeypatch.setattr(covering, 'import_targets_of', counting)
+    covering.module_map(workdir)
+    assert sorted(parsed) == ['alpha.py', 'tests/test_alpha.py']
+
+    (workdir / 'helpers.py').write_text('X = 1\n', encoding='utf-8')
+    parsed.clear()
+    covering.module_map(workdir)
+    assert sorted(parsed) == ['alpha.py', 'helpers.py', 'tests/test_alpha.py']
+
+
+def test_a_junk_kept_map_is_ignored_rather_than_fatal(tmp_path):
+    workdir = _seed(tmp_path)
+    cache = covering._map_cache_file(workdir)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps({'workdir': str(workdir), 'tree': 'stale', 'files': {
+            'alpha.py': ['not', 'an', 'entry'], 'gone.py': 7}}),
+        encoding='utf-8',
+    )
+    covering._MAP_CACHE.clear()
+
+    assert covering.module_map(workdir) == {
+        'alpha.py': [], 'tests/test_alpha.py': ['alpha.py']}
+
+
+def test_a_new_covering_test_refreshes_the_left_for_full_run_list(
+        tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+    for i in range(14):
+        (workdir / 'tests' / f'test_more{i}.py').write_text(
+            'from alpha import add\n'
+            '\n'
+            '\n'
+            'def test_add():\n'
+            '    assert add(1, 2) == 3\n',
+            encoding='utf-8',
+        )
+    calls = _fake_runner(monkeypatch, _Captured(code=0, stdout='1 passed'))
+
+    first = _run(cover_files(workdir, ['alpha.py']))
+    (workdir / 'tests' / 'test_more14.py').write_text(
+        'from alpha import add\n', encoding='utf-8')
+    second = _run(cover_files(workdir, ['alpha.py']))
+
+    assert len(first.left_for_full_run) == 5  # 15 covering tests - 10 run
+    assert len(second.left_for_full_run) == 6
+    assert len(calls) == 2, 'the memo answered a test list it had not seen'

@@ -101,36 +101,62 @@ def _map_cache_file(workdir: Path) -> Path:
     """Where the kept map for `workdir` lives between sessions."""
     base = (os.environ.get('LOCALAPPDATA') or os.environ.get('XDG_CACHE_HOME')
             or str(Path.home() / '.cache'))
-    key = hashlib.sha256(str(workdir).lower().encode('utf-8')).hexdigest()[:16]
+    key = hashlib.sha256(
+        os.path.normcase(str(workdir)).encode('utf-8')).hexdigest()[:16]
     return Path(base) / 'codingdude' / 'cover-map' / f'{key}.json'
 
 
-def _load_entries(workdir: Path) -> dict[str, list]:
+def _tree_digest(files: list[Path], root: Path) -> str:
+    """A digest of which files exist: an import target list is only valid
+    against the tree it was resolved in (#496)."""
+    listing = '\n'.join(f.relative_to(root).as_posix() for f in files)
+    return hashlib.sha256(listing.encode('utf-8')).hexdigest()[:16]
+
+
+def _valid_entry(entry: object) -> bool:
+    return (
+        isinstance(entry, list) and len(entry) == 3
+        and isinstance(entry[0], int) and isinstance(entry[1], int)
+        and isinstance(entry[2], list)
+        and all(isinstance(t, str) for t in entry[2])
+    )
+
+
+def _load_entries(workdir: Path, tree: str) -> dict[str, list]:
     """The kept map: repo-relative path -> [size, mtime_ns, import targets]."""
-    cached = _MAP_CACHE.get(str(workdir))
+    key = f'{workdir}|{tree}'
+    cached = _MAP_CACHE.get(key)
     if cached is not None:
         return cached
+    entries: dict[str, list] = {}
     path = _map_cache_file(workdir)
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
-        files = data.get('files')
-        if isinstance(files, dict) and data.get('workdir') == str(workdir):
-            _MAP_CACHE[str(workdir)] = files
-            return files
+        if (
+            isinstance(data, dict)
+            and data.get('tree') == tree
+            and os.path.normcase(str(data.get('workdir'))) == os.path.normcase(
+                str(workdir))
+            and isinstance(data.get('files'), dict)
+        ):
+            entries = {
+                rel: entry for rel, entry in data['files'].items()
+                if _valid_entry(entry)
+            }
     except (OSError, ValueError) as exc:
         log.debug('covering map: no usable kept map at %s (%s)', path, exc)
-    entries: dict[str, list] = {}
-    _MAP_CACHE[str(workdir)] = entries
+    _MAP_CACHE[key] = entries
     return entries
 
 
-def _save_entries(workdir: Path, entries: dict[str, list]) -> None:
-    _MAP_CACHE[str(workdir)] = entries
+def _save_entries(workdir: Path, tree: str, entries: dict[str, list]) -> None:
+    _MAP_CACHE[f'{workdir}|{tree}'] = entries
     path = _map_cache_file(workdir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({'workdir': str(workdir), 'files': entries}),
+            json.dumps(
+                {'workdir': str(workdir), 'tree': tree, 'files': entries}),
             encoding='utf-8',
         )
     except OSError as exc:
@@ -142,11 +168,14 @@ def module_map(workdir: Path) -> dict[str, list[str]]:
 
     The walk is cheap (a stat per file); only a file whose size or mtime moved
     is parsed again, so an edit re-reads one file instead of the whole tree.
+    The tree digest guards the entries' meaning: adding or deleting a file
+    changes what an unchanged import resolves to, so it re-parses everything.
     """
     workdir = Path(workdir).resolve()
     files = source_files(workdir, 1000)
     by_module = module_names(files, workdir)
-    entries = _load_entries(workdir)
+    tree = _tree_digest(files, workdir)
+    entries = _load_entries(workdir, tree)
     fresh: dict[str, list] = {}
     dirty = len(entries) != len(files)
     for f in files:
@@ -163,7 +192,7 @@ def module_map(workdir: Path) -> dict[str, list[str]]:
         fresh[rel] = [size, mtime, targets]
         dirty = True
     if dirty:
-        _save_entries(workdir, fresh)
+        _save_entries(workdir, tree, fresh)
     return {rel: entry[2] for rel, entry in fresh.items()}
 
 
@@ -385,7 +414,7 @@ async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
     tests = ordered[:COVER_MAX_TEST_FILES]
     left = tuple(ordered[COVER_MAX_TEST_FILES:])
 
-    key = _memo_key(workdir, changed, tests)
+    key = _memo_key(workdir, changed, ordered)
     hit = _memo_get(key)
     if hit is not None:
         return hit
