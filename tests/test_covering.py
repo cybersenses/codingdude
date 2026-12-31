@@ -433,6 +433,7 @@ def test_the_nearest_tests_run_first_and_the_rest_are_left_for_the_full_run(
             encoding='utf-8',
         )
     calls = _fake_runner(monkeypatch, _Captured(code=0, stdout='1 passed'))
+    monkeypatch.setattr(covering, '_now', lambda: 1000.0)  # map build costs 0
 
     report = _run(cover_files(workdir, ['alpha.py']))
 
@@ -509,6 +510,7 @@ def test_a_new_covering_test_refreshes_the_left_for_full_run_list(
             encoding='utf-8',
         )
     calls = _fake_runner(monkeypatch, _Captured(code=0, stdout='1 passed'))
+    monkeypatch.setattr(covering, '_now', lambda: 1000.0)  # map build costs 0
 
     first = _run(cover_files(workdir, ['alpha.py']))
     (workdir / 'tests' / 'test_more14.py').write_text(

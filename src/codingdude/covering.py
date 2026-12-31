@@ -530,6 +530,9 @@ async def _cover_files(
     budget_seconds: float = COVER_BUDGET_SECONDS,
 ) -> CoverReport:
     workdir = Path(workdir)
+    # The budget is charged from the first thing the check does: building the
+    # module map is part of what the check costs, not a free step before it.
+    deadline = _now() + budget_seconds
     ordered = covering_order(workdir, changed)
     if not ordered:
         return CoverReport(
@@ -542,8 +545,10 @@ async def _cover_files(
     if hit is not None:
         return hit
 
-    run_now, _left = choose_tests(ordered, load_seconds(workdir), budget_seconds)
-    deadline = _now() + budget_seconds
+    # What the map build took is already spent: the files chosen must fit the
+    # rest. The nearest one is taken whatever is left, so the check still runs.
+    run_now, _left = choose_tests(
+        ordered, load_seconds(workdir), max(0.0, deadline - _now()))
     ran: list[str] = []
     failing: tuple[str, ...] = ()
     summary = ''

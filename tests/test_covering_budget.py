@@ -260,6 +260,32 @@ def test_later_files_are_given_only_what_is_left_of_the_budget(
     assert covering.COVER_TIMEOUT_SECONDS >= 30
 
 
+def test_the_map_build_is_charged_to_the_same_budget(tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+    clock = _Clock()
+    monkeypatch.setattr(covering, '_now', clock)
+    seen: list[dict] = []
+    _fake_runner(monkeypatch, clock, {'test_a': 1.0}, kwargs_seen=seen)
+    real_order = covering.covering_order
+
+    def slow_map(wd, changed):
+        ordered = real_order(wd, changed)
+        clock.t += 25.0  # the cold map build
+        return ordered
+
+    monkeypatch.setattr(covering, 'covering_order', slow_map)
+
+    report = _run(covering.cover_files(workdir, ['alpha.py'],
+                                       budget_seconds=30))
+
+    # 25 s of the 30 s budget went to the map: the nearest file runs, with the
+    # 5 s that is left, never a fresh 30 s of its own.
+    assert len(seen) == 1, 'the nearest file always runs, no other fits'
+    assert seen[0]['timeout'] == 5
+    assert list(report.tests) == ['tests/test_a.py']
+    assert report.reason == 'passed-so-far'
+
+
 # --- rule 2: the report never claims more than it knows ---------------------
 
 

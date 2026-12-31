@@ -4157,6 +4157,19 @@ because building one parses every file in the tree.
   would silently record nothing. `validate_budget_seconds` repeats the guard
   shape of `validate_max_parallel` because the message and the bound differ.
 
+**The map build is charged to the same 30 s (2026-12-31, third pass on #496).**
+The measured check cost 20 s+ on a small file because the module map was built
+*before* the deadline started: `src/codingdude/cli.py` came in at **22.55 s**
+(map 3.35 s) and **36.64 s** (map 6.37 s) against a 20 s limit. `_cover_files`
+now sets `deadline = _now() + budget_seconds` before `covering_order` builds the
+map, and hands `choose_tests` only `max(0.0, deadline - _now())` - so a cold map
+is paid for out of the budget, the nearest covering file still always runs, and
+every file's own timeout stays whatever is left (`math.ceil`). Pinned by
+`test_the_map_build_is_charged_to_the_same_budget` (a 25 s map leaves the
+nearest file 5 s, not a fresh 30). Two count assertions in `test_covering.py`
+now freeze `_now` so the map costs 0 there and the 5-files-in-30 s arithmetic
+still holds.
+
 ## 338 - summaries a model writes
 
 `memory_summary.summarise_while_idle` runs after each compactor sweep and turns
