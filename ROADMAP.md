@@ -2364,7 +2364,7 @@ Design record: `code-design.md` (R114).
 **Ticket:** #493.
 
 ## R115 — Windows process-tree kill in run_captured is not deterministic
-**Status:** open
+**Status:** done
 
 ## Problem
 
