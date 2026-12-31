@@ -2413,3 +2413,10 @@ Each rule costs a session: a red main found after the merge, a subagent's wrong 
 
 Tickets only. Nothing is built yet.
 
+## R117 — Secrets never reach tool output
+**Status:** open
+
+**Scope:** A configured API key must never be printed by any tool output. Today redaction covers some surfaces; a config read can still echo a key from the project's config.toml providers section, and that is what this item closes.
+
+**Tickets only.** Nothing is built yet.
+
