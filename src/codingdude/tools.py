@@ -1909,12 +1909,15 @@ def build_delegation_toolset(
         """Apply one delegation behind its gate, traced."""
         from .apply import apply_delegation as run_apply
         from .approvals import APPROVED
+        from .covering import COVER_BUDGET_SECONDS
 
         _emit({'type': 'APPLY_STARTED', 'delegation_id': delegation_id,
                'plan_id': plan_id})
         verdict = await run_apply(
             ledger, workdir, delegation_id, plan_id=plan_id,
             before_apply=before_apply, gate=gate,
+            covering_budget=(config.covering.budget_seconds
+                             if config is not None else COVER_BUDGET_SECONDS),
             may_run=lambda command: (approvals is not None
                                      and approvals.decide(command) == APPROVED),
         )

@@ -35,6 +35,7 @@ from .capabilities import thinking_setting, will_think
 from .checkpoints import CheckpointStore
 from .config import Config, ThinkingSetting, parse_thinking
 from .context import ContextManager, _is_loopback
+from .covering import CoverReport, covering_toolset, flush_covering
 from .db import Database
 from .errors import failure_text
 from .failover_fit import FitsOwnWindow
@@ -238,6 +239,9 @@ class RunOutcome:
     files_changed: bool | None = None
     #: What the run left unable to load, after the agent was asked to repair it.
     load_problems: tuple[str, ...] = ()
+    #: #496: the covering report flushed before the run counted as done, when
+    #: edits were still pending. None when the last group was already checked.
+    covering: CoverReport | None = None
 
 
 @dataclass(frozen=True)
@@ -1379,6 +1383,13 @@ class Engine:
         from .operator_files import operator_files_toolset
 
         toolsets = [operator_files_toolset(toolsets, workdir)]
+        # #496: edits are collected into a group; the covering tests for the
+        # group run when the agent moves on from editing, or when the run
+        # ends (`flush_covering` in `_finalize_run`). Unchanged code is not
+        # tested again. The budget is a setting (#496).
+        toolsets = [covering_toolset(
+            toolsets, workdir,
+            budget_seconds=self._config.covering.budget_seconds)]
 
         from .memory import MemoryStore
         from .skills import SkillRegistry
@@ -1596,6 +1607,12 @@ class Engine:
                 traced)
             usages = [*usages, *repair_usages]
 
+        # #496: a run that ends on an edit is still checked - whatever the
+        # edits left pending run now, before the run counts as done. A lane
+        # routes its edits through the sandbox, so it usually has nothing
+        # pending; flushing anyway costs a dict lookup.
+        covering_report = await flush_covering(agent_spec.toolsets)
+
         from .telemetry import sum_usages
 
         # R93-A: the run's usage contains every delegation's spend (they share
@@ -1636,6 +1653,7 @@ class Engine:
             lane_note=lane.summary_note() if lane is not None else None,
             files_changed=files_changed,
             load_problems=tuple(load_problems),
+            covering=covering_report,
         )
 
     async def _post_run_tail(self, session_id: str, result, workdir, approvals,

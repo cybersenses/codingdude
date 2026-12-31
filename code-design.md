@@ -3973,6 +3973,203 @@ against it. Attempts from before this have none, and are graded on what is not
 committed. Turning subagents off does not turn the evaluator off: it is the check
 on the work, not a helper with it.
 
+## R116 - the tests that cover an edit run straight after it (#496)
+
+**What it does.** `codingdude.covering` maps the files a change touched to the
+test files that cover them, runs only those, and hands the result back with the
+tool result the agent is already reading. Two seams call it:
+`CoveringToolset` (a `WrapperToolset`, the shape `operator_files.py` uses)
+wraps the main agent's toolsets in `Engine._assemble_agent`, and appends the
+report to an `edited ` / `wrote ` tool result; `apply._apply_one` puts the same
+report on the accepted `ApplyVerdict`, which `render_verdict` prints.
+
+**Decisions worth stating.**
+
+- *One graph, reused.* The map is the reverse closure of the module graph
+  (`callgraph.import_targets_of`, the same per-file seam `build_module_graph`
+  is built from) over the changed paths, filtered by `is_test_file`. No second
+  dependency graph, no `impact_graph` call: the module graph already answers
+  'who imports this' transitively.
+- *A change reaches the tests of its dependents.* The closure is transitive,
+  so editing one module also runs the tests of a module that imports it.
+  Measured on this repo: `src/codingdude/engine.py` reaches 39 test files one
+  hop out and 130 three hops out, which is why the run is bounded by
+  `COVER_TIMEOUT_SECONDS = 120` rather than by counting files.
+- *No covering test is a result, not a reason to run everything.*
+  `cover_files` answers `no-covering-tests` naming the changed files and runs
+  no command; the whole suite is never started from here.
+- *The same tree is not run twice in a session.* The memo key is the workdir,
+  the covering test paths and the (size, mtime) of every changed and covering
+  file, capped at 64 entries; a hit returns the earlier report again with
+  `cached=True`, keeping its original reason and saying in its header that the
+  tree is unchanged since the last check.
+- *argv, not a shell string*: `pytest_argv` answers the workdir's own `.venv`
+  interpreter when it has one, else `uv run pytest -q <files>` when the workdir
+  has a `pyproject.toml` AND `uv` is on PATH, else `sys.executable`, with
+  `-m pytest -q <files>` named file by file.
+- *Two defects found only on the real repo.* `covering_tests` resolves its
+  workdir (a relative root made the JS import scan raise while relativising
+  its files), and `callgraph._module_names` now also registers the name
+  without a leading `src`/`lib`, so `from codingdude.apply import x` resolves
+  against `src/codingdude/apply.py`. Before that alias the map found no test
+  at all for any file of this repo.
+
+**After the evaluator pass (deepseek-flash, verdict PASS with findings).**
+
+- *`cover_files` never raises into a tool result.* A fault in the graph build
+  (or anywhere else) comes back as a `reason == 'error'` report carrying the
+  exception's type and text, logged at warning, instead of replacing the
+  edit's tool result or leaving a landed patch without a verdict.
+- *The non-pyproject path runs the workdir's own interpreter.* `.venv/Scripts/python.exe`
+  on Windows and `.venv/bin/python` elsewhere were on PATH but never
+  `sys.executable`;
+  a missing `uv` now also falls through to that interpreter instead of a
+  `spawn failed` capture rendered as an ordinary red report.
+- *`_mtime_size` logs its OSError* at debug instead of swallowing it.
+- *`pytest_argv` is a public function* so its argv is pinned by a test.
+
+**Limits.** No test covers the `Engine._assemble_agent` wiring or
+`apply._apply_one`'s call: `tests/test_covering.py` (20 tests) covers the map,
+the run, the memo, the timeout handed to the runner, the argv choice, the
+wrapper seam and `render_verdict`. A test that imports a module as
+`from codingdude import covering` is not an edge of the module graph, which
+names packages by their dotted module path.
+
+**Measured on this repo, and the two fixes the numbers asked for.** A throwaway
+worktree copy with its own `.venv` (`.scratch/probe496_phases3.py`): a harmless
+edit to `src/codingdude/cli.py` (2 covering tests) cost **19.1 s**, and an edit
+to `src/codingdude/tools.py` cost **128 s** (135 covering test files, timed out
+at the 120 s cap). Composition of the cli.py edit: 3.37 s building the module
+map, 15.74 s running two test files, 0.01 s everything else.
+
+- *The map is kept and only a changed file is parsed again.* `covering.module_map`
+  walks the tree (one stat per file), reuses the `(size, mtime, import targets)`
+  of every file that did not move, parses only what moved, and keeps the result
+  in memory and in `<cache>/codingdude/cover-map/<hash>.json` (`LOCALAPPDATA`,
+  else `XDG_CACHE_HOME`, else `~/.cache`). `callgraph.import_targets_of` and
+  `callgraph.module_names` became public so the per-file seam lives in callgraph
+  instead of being copied. Measured: **0.06 s** per edit with the kept map,
+  2.98 s for a cold one (a fresh checkout has no kept map).
+- *The nearest tests run first and the rest are named.* `covering_order` sorts
+  covering tests by hops from the changed file; `COVER_MAX_TEST_FILES = 10` of
+  them run now, and `CoverReport.left_for_full_run` names the remainder in the
+  tool result, headed `left for the full run (N covering test files, not run now)`.
+- *A helper under `tests/` is not a test.* `is_runnable_test` drops
+  `conftest.py`, `__init__.py` and any name without a test marker, so
+  `tests/conftest.py` and `tests/fleet.py` left the 135-file list.
+- *The workdir's own `.venv` interpreter now beats `uv run`* even when `uv` is
+  present: uv's start-up was 2.7 s of every edit.
+
+**What the review of that change found** (evaluator pass over the diff, one
+major and three minors, each verified in the code before fixing):
+
+- *A kept entry could outlive what it meant.* Targets were keyed on the file's own
+  `(size, mtime)`, but they are resolved against the module index — so a file
+  whose `import helpers` resolved to nothing kept that empty list after
+  `helpers.py` was created, and a deleted module left phantom reverse edges. The
+  cache now carries a digest of the file listing; a different listing re-parses
+  the whole map. Pinned by `test_adding_a_file_re_parses_the_kept_map`.
+- *The memo key covered only the tests that ran*, so a covering test added beyond
+  the cap hit the memo and re-rendered a stale `left_for_full_run` list. The key
+  now holds the whole ordered list.
+- *A junk entry in the kept-map file raised `IndexError`* inside the map build and
+  degraded the whole check to `reason == 'error'`. Entries are shape-checked on
+  load, and the file's workdir is compared with `os.path.normcase` so two case
+  spellings of one path cannot overwrite each other's map.
+
+**Still over the limits after those fixes, and stopped there.** Final measurement
+on the branch head, same throwaway copy: cli.py **16.0 s** cold (map 2.78 s) and
+**13.8 s** with the kept map (map 0.06 s) — inside 15 s only once the map is
+kept. tools.py **120.3 s** (map 0.12 s): the 10 nearest covering tests alone
+outrun the 120 s cap (the nearest 1 costs ~2 s, 4 cost ~25 s), 123 covering
+files left for the full run. So a file-count cap does not bound a hub module's
+run: the cost is per test file, which a count cannot see.
+
+**The budget replaces the count (second pass on #496).** A file count cannot see
+what a file costs, so the 10-file cap still ran out the clock on `tools.py`. The
+check is now priced in seconds and only runs when the agent has moved on.
+
+- *A 30 s budget, as a setting.* `COVER_BUDGET_SECONDS = 30` is the default of
+  `Config.covering.budget_seconds`, read from `config.toml [covering]
+  budget_seconds`; `covering_toolset(..., budget_seconds=...)` and
+  `cover_files(..., budget_seconds=...)` take it. `COVER_MAX_TEST_FILES` is gone.
+- *What each test file cost last time is remembered.* Every per-file run's wall
+  time is stored in `<cache>/codingdude/cover-times/<hash>.json` (same cache
+  directory as the kept map, keyed on the normcased workdir path).
+  `choose_tests(ordered, seconds, budget_seconds)` walks the covering tests
+  nearest first, estimates an unknown file as the median of the known ones (or
+  `ASSUMED_TEST_SECONDS = 6.0` when none is known), takes the files whose
+  estimate still fits, and always takes the nearest one.
+- *One pytest per test file, so a spent budget keeps what finished.* The files
+  run in order, each as its own `run_captured` call; a nonzero exit stops at
+  once and reports the failing node ids (`reason == 'failed'`). When the budget
+  is spent the finished files are kept and the report reads `passed so far, N
+  files left for the full run` (`reason == 'passed-so-far'`) — never "passed",
+  "failed" or "timed out" for the run as a whole. `reason == 'passed'` is used
+  only when every selected file ran and passed and nothing was left. There is no
+  `timeout` reason any more.
+- *Once per group of edits.* `CoveringToolset` only records the edited path in
+  `pending`; nothing runs on the edit itself. The next non-edit tool call flushes
+  the group and appends the report to that tool's result. `flush_covering`
+  (called from `_finalize_run`, next to `_repair_load`) flushes whatever is still
+  pending before the run returns, so a run that ends on an edit is still checked.
+  Unchanged code is not tested again: the memo and the per-file timings both key
+  on the (size, mtime) of every changed and covering file.
+
+Still open, recorded not fixed: two concurrent edits of the same unchanged file
+can both start a run (the memo has no in-flight reservation); a per-file run
+that overruns the budget alone is killed at the cap and its file is reported as
+left for the full run rather than as timed out; and a cold map still costs ~3 s,
+because building one parses every file in the tree.
+
+**After the review of b8fc3a9 (evaluator delegate, one blocker + five suggestions).**
+
+- *The setting reached one trigger and not the other.* `apply._apply_one` called
+  `cover_files(workdir, files)` with no budget, so an accepted delegation's
+  covering tests ran against the module default while the engine honoured
+  `[covering] budget_seconds`. `apply_delegation(..., covering_budget=...)` and
+  `_apply_one(..., covering_budget=...)` now take it, and
+  `build_delegation_toolset._land` passes `config.covering.budget_seconds`.
+  Pinned by `test_the_covering_check_after_an_apply_uses_the_runs_budget`.
+- *"When the time is up" had no teeth for the first file.* The nearest file was
+  given `COVER_TIMEOUT_SECONDS` (120) regardless of the budget, so a 30 s check
+  could run 120 s. Every file now gets only what is left of the budget, rounded
+  up (`math.ceil`) so a 30 s budget is 30 s and not 29; `choose_tests` still
+  always takes the nearest file.
+- *A lane run that ended on an edit was never flushed*: `_finalize_run` guarded
+  the flush with `if lane is None`. The flush is unconditional (a lane routes
+  its edits through the sandbox, so it has nothing pending and the flush costs a
+  dict lookup).
+- *`reason == 'memo'` replaced the report's own wording*: a memo hit now keeps
+  the earlier reason and sets `cached=True`, so the header still reads "passed
+  so far, N files left for the full run" followed by "unchanged since the last
+  check, not re-run".
+- *The reason vocabulary lived in three places*: `CoverReason` is a `Literal`
+  and `_reason_for(failing, left)` is the one place the reason is decided.
+- *`RunOutcome.covering` was typed `object | None`*: it is `CoverReport | None`
+  and `engine` imports `covering` at module level.
+- *`[covering]` was missing from the generated `config.toml`*: the default file
+  now carries the section with a commented `budget_seconds = 30`. The `.venv`
+  script directory is computed once (`_venv_bin`), and a filler assertion in
+  `test_covering_budget.py` was replaced by a real one.
+- Not changed, recorded: `CoveringToolset.call_tool` recognises a successful
+  edit by the tool names and the `edited `/`wrote ` prefixes; a rename of either
+  would silently record nothing. `validate_budget_seconds` repeats the guard
+  shape of `validate_max_parallel` because the message and the bound differ.
+
+**The map build is charged to the same 30 s (2026-12-31, third pass on #496).**
+The measured check cost 20 s+ on a small file because the module map was built
+*before* the deadline started: `src/codingdude/cli.py` came in at **22.55 s**
+(map 3.35 s) and **36.64 s** (map 6.37 s) against a 20 s limit. `_cover_files`
+now sets `deadline = _now() + budget_seconds` before `covering_order` builds the
+map, and hands `choose_tests` only `max(0.0, deadline - _now())` - so a cold map
+is paid for out of the budget, the nearest covering file still always runs, and
+every file's own timeout stays whatever is left (`math.ceil`). Pinned by
+`test_the_map_build_is_charged_to_the_same_budget` (a 25 s map leaves the
+nearest file 5 s, not a fresh 30). Two count assertions in `test_covering.py`
+now freeze `_now` so the map costs 0 there and the 5-files-in-30 s arithmetic
+still holds.
+
 ## 338 - summaries a model writes
 
 `memory_summary.summarise_while_idle` runs after each compactor sweep and turns

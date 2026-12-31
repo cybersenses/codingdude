@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Literal
 
 from .acceptance import GateChoice, rederive, render_claim, resolve_gate_command
+from .covering import COVER_BUDGET_SECONDS, CoverReport, cover_files
 from .delegation_result import CommandEvidence, patch_files, scope_violations
 
 ApplyReason = Literal[
@@ -125,6 +126,7 @@ class ApplyVerdict:
     claims: list[dict] = field(default_factory=list)
     author: str = ''
     rolled_back: bool = False
+    covering: CoverReport | None = None
 
     def __post_init__(self) -> None:
         if self.status == 'accepted' and self.reason != 'applied':
@@ -177,6 +179,8 @@ def render_verdict(verdict: ApplyVerdict) -> str:
             'note: these units are now claimed by this delegation - a second '
             'return touching one of them is refused as a collision, not merged'
         )
+    if verdict.covering is not None:
+        lines.append(verdict.covering.render())
     return '\n'.join(lines)
 
 
@@ -620,6 +624,7 @@ async def apply_delegation(
     before_apply: BeforeApply | None = None,
     may_run: Callable[[str], bool] = lambda command: False,
     gate: GateChoice | None = None,
+    covering_budget: float = COVER_BUDGET_SECONDS,
 ) -> ApplyVerdict:
     """Land one delegation's returned patch in the tree, gated (REQ-3, 4, 6).
 
@@ -637,7 +642,9 @@ async def apply_delegation(
     resolved here, before the patch lands.
 
     An unknown `delegation_id` is refused rather than guessed at: the id in the
-    envelope must be the id passed here.
+    envelope must be the id passed here. `covering_budget` is what the covering
+    tests of an accepted change may spend (#496): the run's
+    `[covering] budget_seconds` setting, never a fixed number of files.
     """
     change = ledger.get(delegation_id)
     if change is None:
@@ -657,13 +664,15 @@ async def apply_delegation(
     async with ledger.applying:
         return await _apply_one(
             ledger, workdir, change, plan_id, before_apply, may_run,
-            gate or resolve_gate_command(workdir, change.acceptance))
+            gate or resolve_gate_command(workdir, change.acceptance),
+            covering_budget)
 
 
 async def _apply_one(
     ledger: DelegationLedger, workdir: Path, change: DelegatedChange,
     plan_id: str, before_apply: BeforeApply | None,
     may_run: Callable[[str], bool], gate: GateChoice | None,
+    covering_budget: float = COVER_BUDGET_SECONDS,
 ) -> ApplyVerdict:
     files = patch_files(change.diff)
     units = touched_units(change.diff, workdir)
@@ -734,6 +743,8 @@ async def _apply_one(
             _refused(change, report.reason, detail, units, files),
             gate=report.gate, claims=report.claims, rolled_back=undo.ok)
     ledger.record_applied(change.delegation_id, units)
+    covering = await cover_files(
+        workdir, files, budget_seconds=covering_budget)
     detail = f'{attempt.detail}; {report.detail}'
     if plan_id:
         detail += f' (plan {plan_id})'
@@ -748,4 +759,5 @@ async def _apply_one(
         gate=report.gate,
         claims=report.claims,
         author=author_for(change.function),
+        covering=covering,
     )
