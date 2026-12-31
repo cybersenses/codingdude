@@ -6,34 +6,43 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Start here, 2026-12-31. Your job now is the final review of this branch,
-`codingdude/subagent-recovery`.** The user has checked it out in the development
-tree and started you from it. In this order:
+**Start here, 2026-12-31.** Branch `codingdude/subagent-recovery` is **merged and
+pushed**: squash-merged as `1ea9004` (PR #407, 52 commits). The review the
+sections below were written for is done; its verdict and repairs are in that commit.
 
-1. **Final review.** Follow "Suggested order" below, from step 2 on. DeepSeek
-   reviews; a small, clear repair may go to the local coder.
-2. **Your verdict to the user:** what passed, what you repaired, what is still
-   weak. Then ask whether to merge and push. Do neither without their yes.
-3. **Close** a ticket or issue only when its own check and the push gate have
-   passed. This is yours to do; nobody else has closed anything.
-4. **Then the next work**, below.
+**Closed on the board:** #483, #484, #485, #486 and #494 — each checked on main
+and closed through the evaluator. #485 was graded a second time on main after the
+merge and passed. Roadmap items R114 and R115 are done; R111 stays in-progress
+until #487 and #495 are closed.
 
-**You are running from the tree you are reviewing.** A half-finished edit can
-stop you. Make repairs in a separate worktree, check that every module loads,
-and bring them in as one finished commit. Ask the user to restart you afterwards.
+**Still open:**
+- **#487 (359) the fan-out probe.** Merged, with one finished fan-out behind it:
+  3 of 4 units right in the tree, two of three runs unfinished in 15 minutes. The
+  user decides whether that is enough.
+- **#495 (408) a re-run claim uses the harness environment.** Whether a claimed
+  `mypy` run is re-derived depends on what the shell running the harness has on
+  PATH, so the same change can be accepted or refused on two machines.
 
-### Next work, after the review and merge
+**The commit numbers in the tables below are pre-squash branch commits.** None is
+on main as itself; everything they name landed in `1ea9004`. Measurements and
+known limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
 
-Two things the user has agreed to do not exist yet. Build these first:
+### Next work
 
-1. **Related tests after every change** (GitHub issue 384). Today it is only an
-   instruction to the main agent (`checks_block` in `guidance.py`). Code runs a
-   gate only when a subagent's work is applied, and this project declares no quick
-   gate, so there it falls back to `gates.bat`, the whole suite.
-2. **The stronger model takes over after two failures** (issue 388). Today
-   DeepSeek steps in only when a model gives an error or cannot be reached. Wrong
-   code or a red gate does not change the model. Until this exists, do it by hand:
-   after two failed tries by the local coder, finish the piece yourself.
+Three tickets under R116, none of them built. Each names the test that proves it:
+
+1. **#496 — the tests that cover a change run automatically after it** (GitHub
+   issue 384). Today it is only a sentence to the main agent (`checks_block` in
+   `src/codingdude/guidance.py`), and a subagent's gate is `gates.bat`, the whole
+   suite.
+2. **#497 — the stronger model takes over after two failed tries** (issue 388).
+   Today `WithBackup` fails over on an error only; a red gate or wrong code leaves
+   the same model in charge. Until it exists, do it by hand: after two failed
+   tries by the local coder, finish the piece yourself.
+3. **#498 — a merge close-out**: rewrite this handover and repoint commit numbers
+   to the merged commit, so main does not turn red. It comes from the failure of
+   2026-12-31: `ROADMAP.md` cited a commit the squash threw away, and `gates.bat`
+   on main was red.
 
 Then the approved list, GitHub issues 384 to 406, in the suggested order:
 404 (safe self-changes) before the larger ones; 391 and 390; 385 and 400; 406;
@@ -56,12 +65,17 @@ board ticket to the existing issue, or the mirror creates a second one.
 - Ticket 374 is not a fair coding test: its text itself orders the edit that
   breaks `delegation.py`. Use it only to test whether a reviewer notices.
 
+### The handover as written on 2026-12-29, before the merge
+
+Kept as the record of what that session was asked to check. Its "nothing is
+merged or closed" is no longer true: everything it lists was merged as `1ea9004`
+or is one of the two tickets still open above.
+
 **Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The
 commits after `81aa8e6` (`main` and `origin/main`) were written by
 another agent, not by CodingDude. The user wants you to verify the work, close
 the tickets and take it through the push gate. Check it; do not take this
-document's word. It says where to look and what is weak. Measurements and known
-limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
+document's word. It says where to look and what is weak.
 
 - **Nothing is pushed, merged or closed.** No independent review has been done.
 - About 130 files changed. Review it per section below, not in one read.
@@ -73,7 +87,7 @@ limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
 - Three numbers here are **GitHub issues**: 256, 307 and 338. The board tickets
   with those numbers are other, finished work. Do not touch them.
 
-### Tickets on the board (all still `todo`)
+### The tickets as they stood before the merge (all now done)
 
 Run each check as `uv run pytest -q <files>`.
 
@@ -189,7 +203,7 @@ Before questions 4 and 6 were answered in it, a second copy was made:
 `codingdude.db.backup-20261229-163924-before-prd4-q4-q6`.
 Other backups with that date in the same folder are not from this work.
 
-### Suggested order
+### Suggested order (carried out; the review is in `1ea9004`)
 
 1. Done: the branch is checked out, with its packages and frontend build.
 2. Check that every module loads (`load_check.py`, or import each one), then `ruff` and `mypy`, then the test files

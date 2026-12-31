@@ -2205,8 +2205,10 @@ uv run python tools/fanout_probe.py --repo COPY --files src/codingdude/ast_tools
 ### The runs after the repairs (2026-12-29)
 
 Same ticket, files and thinking setting, with the targeted 43-test gate. "Before"
-is `6553fbd`; "after" has children running the gate, their packages installed and
-answers that only repeat themselves cut off. One run each unless noted.
+is `6553fbd` (gone), a pre-squash branch commit whose tree no commit on main has;
+the repairs landed on main as `1ea9004`. "After" has children running the gate,
+their packages installed and answers that only repeat themselves cut off. One run
+each unless noted.
 
 | Run | Units landed | Code loads | Wall time | Model answering |
 | --- | --- | --- | --- | --- |
@@ -2389,4 +2391,25 @@ The kill was complete in 128 of 128 measured runs; the test's liveness probe
 misread exited processes whose handle was still open. Two real defects found on
 the way (an unrecorded cancellation, an endless wait when `taskkill` fails) are
 repaired. Design record: `code-design.md` (R115 #494).
+
+## R116 — Three rules the fleet should keep itself: the tests a change touches, a stronger model after two failures, and a merge close-out
+**Status:** open
+
+**Tickets:** #496 (the tests that cover a change run after it), #497 (the stronger model after two failed tries), #498 (a merge close-out).
+
+## Problem
+
+Three rules are kept by hand today. Each has a ticket below, and each ticket names the test that proves it works.
+
+- **The tests that cover a change are not run after the change.** `checks_block` in `src/codingdude/guidance.py` only tells the main agent to run them; a gate runs when a subagent's work is applied, and for this project that is `gates.bat`, the whole suite.
+- **A model that answers wrongly keeps being asked.** `WithBackup` (a `FallbackModel`, `src/codingdude/engine.py`) fails over on an error or an unreachable endpoint, not on a red gate or wrong code. GitHub issue 388.
+- **A merge leaves main red.** The squash rewrites the branch commits, so every citation of them in a living doc or on a closed ticket points at a commit that is not on main. Measured 2026-12-31: `ROADMAP.md` cited `6553fbd` (gone), a pre-squash branch commit whose tree no commit on main has, and `gates.bat` on main reported 1 failed, 2397 passed, 1 skipped.
+
+## Consequence
+
+Each rule costs a session: a red main found after the merge, a subagent's wrong change retried by the same model, and a suite that takes 21 minutes to stand in for the tests that cover the files actually edited.
+
+## Scope
+
+Tickets only. Nothing is built yet.
 
