@@ -28,6 +28,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -38,7 +39,7 @@ from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, WrapperToolset
 
@@ -322,28 +323,48 @@ def covering_order(workdir: Path, changed: Sequence[str]) -> list[str]:
     ]
 
 
+CoverReason = Literal[
+    'passed', 'passed-so-far', 'failed', 'no-covering-tests', 'error']
+
+
+def _reason_for(failing: Sequence[str], left: Sequence[str]) -> CoverReason:
+    """The one place the reason of a finished check is decided."""
+    if failing:
+        return 'failed'
+    if left:
+        return 'passed-so-far'
+    return 'passed'
+
+
 @dataclass(frozen=True)
 class CoverReport:
     """What covering tests ran (or didn't) for a set of changed files."""
 
     ran: bool
-    reason: str
+    reason: CoverReason
     tests: tuple[str, ...] = ()
     command: str = ''
     exit_code: int = 0
     failing: tuple[str, ...] = ()
     summary: str = ''
     left_for_full_run: tuple[str, ...] = ()
+    #: The same tree was already checked: the report is that answer repeated,
+    #: not a new run (`covering tests: ... - unchanged since the last check`).
+    cached: bool = False
 
     def _header(self) -> str:
         if self.reason == 'passed-so-far':
-            return (f'covering tests: passed so far, '
+            head = (f'covering tests: passed so far, '
                     f'{len(self.left_for_full_run)} files left for the full run')
-        if self.reason == 'passed':
-            return f'covering tests: passed ({len(self.tests)} files)'
-        if self.reason == 'failed':
-            return 'covering tests: failed'
-        return f'covering tests ({self.reason}):'
+        elif self.reason == 'passed':
+            head = f'covering tests: passed ({len(self.tests)} files)'
+        elif self.reason == 'failed':
+            head = 'covering tests: failed'
+        else:
+            head = f'covering tests ({self.reason}):'
+        if self.cached:
+            return f'{head} - unchanged since the last check, not re-run'
+        return head
 
     def render(self) -> str:
         if self.reason == 'no-covering-tests':
@@ -414,18 +435,21 @@ def _memo_get(key: tuple) -> CoverReport | None:
     report = _MEMO.get(key)
     if report is None:
         return None
-    return dataclasses.replace(report, ran=False, reason='memo')
+    return dataclasses.replace(report, ran=False, cached=True)
+
+
+def _venv_bin(workdir: Path) -> Path:
+    """The workdir's `.venv` script directory (`Scripts` on Windows)."""
+    return Path(workdir) / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')
 
 
 def covering_env(workdir: Path) -> dict:
     """Scrubbed env with the workdir's .venv prepended to PATH."""
     env = scrubbed_env()
-    venv = Path(workdir) / '.venv'
-    if venv.is_dir():
-        sub = venv / ('Scripts' if os.name == 'nt' else 'bin')
-        if sub.is_dir():
-            key = next((k for k in env if k.lower() == 'path'), 'PATH')
-            env[key] = f'{sub}{os.pathsep}{env.get(key, "")}'
+    sub = _venv_bin(workdir)
+    if sub.is_dir():
+        key = next((k for k in env if k.lower() == 'path'), 'PATH')
+        env[key] = f'{sub}{os.pathsep}{env.get(key, "")}'
     return env
 
 
@@ -458,7 +482,7 @@ def _summary(stdout: str, stderr: str) -> str:
 
 def _venv_python(workdir: Path) -> str:
     """The workdir's own interpreter, or '' when it has no .venv."""
-    sub = Path(workdir) / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')
+    sub = _venv_bin(workdir)
     for name in ('python.exe', 'python'):
         candidate = sub / name
         if candidate.is_file():
@@ -531,11 +555,12 @@ async def _cover_files(
         argv = pytest_argv(workdir, [rel])
         command = ' '.join(argv)
         started = _now()
-        # The nearest file always gets its run; later files get what is left.
-        allowed = (COVER_TIMEOUT_SECONDS if not ran
-                   else min(float(COVER_TIMEOUT_SECONDS), deadline - started))
+        # The budget is the clock, not a file count: every file gets only what
+        # is left of it, the nearest one included, so "the time is up" stops
+        # the check instead of one file running to the hard cap.
+        allowed = min(float(COVER_TIMEOUT_SECONDS), deadline - started)
         captured = await run_captured(
-            argv, cwd=workdir, timeout=int(max(1.0, allowed)),
+            argv, cwd=workdir, timeout=int(max(1.0, math.ceil(allowed))),
             env=covering_env(workdir),
         )
         remember_seconds(workdir, rel, _now() - started)
@@ -549,14 +574,8 @@ async def _cover_files(
             break
     done = set(ran)
     left = tuple(rel for rel in ordered if rel not in done)
-    if failing:
-        reason = 'failed'
-    elif left:
-        reason = 'passed-so-far'
-    else:
-        reason = 'passed'
     report = CoverReport(
-        True, reason,
+        True, _reason_for(failing, left),
         tests=tuple(ran),
         command=command,
         exit_code=exit_code,
@@ -655,14 +674,8 @@ def _merge_reports(reports: Sequence[CoverReport]) -> CoverReport | None:
     tests = tuple(t for r in reports for t in r.tests)
     failing = tuple(n for r in reports for n in r.failing)
     left = tuple(t for r in reports for t in r.left_for_full_run)
-    if failing:
-        reason = 'failed'
-    elif left:
-        reason = 'passed-so-far'
-    else:
-        reason = 'passed'
     return CoverReport(
-        True, reason,
+        True, _reason_for(failing, left),
         tests=tests,
         command=reports[-1].command,
         exit_code=next((r.exit_code for r in reports if r.exit_code), 0),
@@ -685,4 +698,3 @@ def covering_toolset(
         wrapped=CombinedToolset(list(toolsets)), workdir=workdir,
         budget_seconds=budget_seconds,
     )
-

@@ -536,6 +536,38 @@ def test_a_gate_that_pushes_is_refused_before_anything_lands(
     assert _git(workdir, 'status', '--porcelain') == ''
 
 
+def test_the_covering_check_after_an_apply_uses_the_runs_budget(
+        tmp_path, monkeypatch):
+    """#496 rule 1: the accepted-return trigger honours the setting too.
+
+    Without it the applied-return path ran the covering tests against the
+    module default while the engine used `[covering] budget_seconds`.
+    """
+    from codingdude import apply as apply_mod
+    from codingdude.covering import CoverReport
+
+    workdir = _repo(tmp_path)
+    ledger = DelegationLedger()
+    ledger.record('dlg-1', function='coder', diff=_greet_patch(workdir),
+                  files_in_scope=['src/app.py'])
+    seen: dict = {}
+
+    async def spy(wd, files, budget_seconds):
+        seen['budget'] = budget_seconds
+        seen['files'] = list(files)
+        return CoverReport(True, 'passed', tests=('tests/test_app.py',))
+
+    monkeypatch.setattr(apply_mod, 'cover_files', spy)
+
+    verdict = _run(apply_delegation(ledger, workdir, 'dlg-1',
+                                    covering_budget=7))
+
+    assert verdict.accepted and verdict.reason == 'applied'
+    assert seen['budget'] == 7
+    assert seen['files'] == ['src/app.py']
+    assert 'covering tests: passed (1 files)' in render_verdict(verdict)
+
+
 def _run(coro):
     """Drive one coroutine to completion (no pytest-asyncio marks needed)."""
     import asyncio

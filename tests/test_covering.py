@@ -35,6 +35,7 @@ from codingdude.apply import ApplyVerdict, render_verdict
 
 # Bound off the package, not `from codingdude.covering import`: the module is
 # first-party once it exists and unknown (third-party to isort) before.
+COVER_BUDGET_SECONDS = covering.COVER_BUDGET_SECONDS
 COVER_TIMEOUT_SECONDS = covering.COVER_TIMEOUT_SECONDS
 CoveringToolset = covering.CoveringToolset
 cover_files = covering.cover_files
@@ -210,7 +211,8 @@ def test_the_session_memo_skips_the_same_tree_and_reruns_after_an_edit(
     first = _run(cover_files(workdir, ['alpha.py']))
     second = _run(cover_files(workdir, ['alpha.py']))
     assert first.reason == 'passed'
-    assert second.reason == 'memo'
+    assert second.reason == 'passed' and second.cached
+    assert 'unchanged since the last check, not re-run' in second.render()
     assert len(calls) == 1
 
     (workdir / 'alpha.py').write_text(
@@ -318,8 +320,10 @@ def test_the_covering_run_is_given_the_time_limit(tmp_path, monkeypatch):
     _run(cover_files(workdir, ['alpha.py']))
 
     assert seen, 'run_captured was never called'
-    assert seen[0]['timeout'] == COVER_TIMEOUT_SECONDS
-    assert 0 < COVER_TIMEOUT_SECONDS < 900
+    # The budget is the clock (#496): the nearest file gets the budget, not
+    # the hard cap, so "the time is up" really stops the check.
+    assert seen[0]['timeout'] == COVER_BUDGET_SECONDS
+    assert 0 < COVER_BUDGET_SECONDS <= COVER_TIMEOUT_SECONDS < 900
 
 
 def test_the_targeted_command_uses_the_workdir_interpreter(

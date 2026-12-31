@@ -35,6 +35,7 @@ from .capabilities import thinking_setting, will_think
 from .checkpoints import CheckpointStore
 from .config import Config, ThinkingSetting, parse_thinking
 from .context import ContextManager, _is_loopback
+from .covering import CoverReport, covering_toolset, flush_covering
 from .db import Database
 from .errors import failure_text
 from .failover_fit import FitsOwnWindow
@@ -240,7 +241,7 @@ class RunOutcome:
     load_problems: tuple[str, ...] = ()
     #: #496: the covering report flushed before the run counted as done, when
     #: edits were still pending. None when the last group was already checked.
-    covering: object | None = None
+    covering: CoverReport | None = None
 
 
 @dataclass(frozen=True)
@@ -1386,8 +1387,6 @@ class Engine:
         # group run when the agent moves on from editing, or when the run
         # ends (`flush_covering` in `_finalize_run`). Unchanged code is not
         # tested again. The budget is a setting (#496).
-        from .covering import covering_toolset
-
         toolsets = [covering_toolset(
             toolsets, workdir,
             budget_seconds=self._config.covering.budget_seconds)]
@@ -1609,12 +1608,10 @@ class Engine:
             usages = [*usages, *repair_usages]
 
         # #496: a run that ends on an edit is still checked - whatever the
-        # edits left pending run now, before the run counts as done.
-        covering_report = None
-        if lane is None:
-            from .covering import flush_covering
-
-            covering_report = await flush_covering(agent_spec.toolsets)
+        # edits left pending run now, before the run counts as done. A lane
+        # routes its edits through the sandbox, so it usually has nothing
+        # pending; flushing anyway costs a dict lookup.
+        covering_report = await flush_covering(agent_spec.toolsets)
 
         from .telemetry import sum_usages
 

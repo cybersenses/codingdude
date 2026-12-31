@@ -181,7 +181,7 @@ def test_the_covering_run_is_one_pytest_per_file_and_its_time_is_remembered(
     for argv in calls:
         named = [arg for arg in argv if arg.startswith('tests/')]
         assert len(named) == 1
-        assert not any('tests/test_' not in ' '.join(argv) for _ in [0])
+        assert named[0].endswith('.py') and 'test_' in Path(named[0]).name
     assert report.reason == 'passed'
     assert len(report.tests) == 3
     assert report.left_for_full_run == ()
@@ -253,7 +253,9 @@ def test_later_files_are_given_only_what_is_left_of_the_budget(
 
     _run(covering.cover_files(workdir, ['alpha.py'], budget_seconds=40))
 
-    assert seen[0]['timeout'] >= 30.0  # the nearest file gets its run
+    # The nearest file always runs, but never past the budget: the clock is
+    # the limit, so one slow file cannot hold the check open to the hard cap.
+    assert 30.0 <= seen[0]['timeout'] <= 40.0
     assert seen[1]['timeout'] <= 35.0  # the rest only what the budget left
     assert covering.COVER_TIMEOUT_SECONDS >= 30
 

@@ -1,4 +1,4 @@
-﻿# Code Design Notes
+# Code Design Notes
 
 ## #212 — user-defined providers (any OpenAI-compatible endpoint)
 
@@ -4000,8 +4000,9 @@ report on the accepted `ApplyVerdict`, which `render_verdict` prints.
   no command; the whole suite is never started from here.
 - *The same tree is not run twice in a session.* The memo key is the workdir,
   the covering test paths and the (size, mtime) of every changed and covering
-  file, capped at 64 entries; a hit returns the earlier report with
-  `reason == 'memo'`.
+  file, capped at 64 entries; a hit returns the earlier report again with
+  `cached=True`, keeping its original reason and saying in its header that the
+  tree is unchanged since the last check.
 - *argv, not a shell string*: `pytest_argv` answers the workdir's own `.venv`
   interpreter when it has one, else `uv run pytest -q <files>` when the workdir
   has a `pyproject.toml` AND `uv` is on PATH, else `sys.executable`, with
@@ -4120,6 +4121,41 @@ can both start a run (the memo has no in-flight reservation); a per-file run
 that overruns the budget alone is killed at the cap and its file is reported as
 left for the full run rather than as timed out; and a cold map still costs ~3 s,
 because building one parses every file in the tree.
+
+**After the review of b8fc3a9 (evaluator delegate, one blocker + five suggestions).**
+
+- *The setting reached one trigger and not the other.* `apply._apply_one` called
+  `cover_files(workdir, files)` with no budget, so an accepted delegation's
+  covering tests ran against the module default while the engine honoured
+  `[covering] budget_seconds`. `apply_delegation(..., covering_budget=...)` and
+  `_apply_one(..., covering_budget=...)` now take it, and
+  `build_delegation_toolset._land` passes `config.covering.budget_seconds`.
+  Pinned by `test_the_covering_check_after_an_apply_uses_the_runs_budget`.
+- *"When the time is up" had no teeth for the first file.* The nearest file was
+  given `COVER_TIMEOUT_SECONDS` (120) regardless of the budget, so a 30 s check
+  could run 120 s. Every file now gets only what is left of the budget, rounded
+  up (`math.ceil`) so a 30 s budget is 30 s and not 29; `choose_tests` still
+  always takes the nearest file.
+- *A lane run that ended on an edit was never flushed*: `_finalize_run` guarded
+  the flush with `if lane is None`. The flush is unconditional (a lane routes
+  its edits through the sandbox, so it has nothing pending and the flush costs a
+  dict lookup).
+- *`reason == 'memo'` replaced the report's own wording*: a memo hit now keeps
+  the earlier reason and sets `cached=True`, so the header still reads "passed
+  so far, N files left for the full run" followed by "unchanged since the last
+  check, not re-run".
+- *The reason vocabulary lived in three places*: `CoverReason` is a `Literal`
+  and `_reason_for(failing, left)` is the one place the reason is decided.
+- *`RunOutcome.covering` was typed `object | None`*: it is `CoverReport | None`
+  and `engine` imports `covering` at module level.
+- *`[covering]` was missing from the generated `config.toml`*: the default file
+  now carries the section with a commented `budget_seconds = 30`. The `.venv`
+  script directory is computed once (`_venv_bin`), and a filler assertion in
+  `test_covering_budget.py` was replaced by a real one.
+- Not changed, recorded: `CoveringToolset.call_tool` recognises a successful
+  edit by the tool names and the `edited `/`wrote ` prefixes; a rename of either
+  would silently record nothing. `validate_budget_seconds` repeats the guard
+  shape of `validate_max_parallel` because the message and the bound differ.
 
 ## 338 - summaries a model writes
 
