@@ -76,6 +76,15 @@ async def test_a_child_starts_from_the_work_that_is_not_committed(tmp_path):
     assert (repo / 'src/alpha.py').read_text() == 'ALPHA = 6\n'
 
 
+async def test_a_child_survives_the_tool_retries_the_main_agent_gets(tmp_path):
+    """#502: a child ran with pydantic-ai's default of one retry, so the first
+    deterministic edit failure ended it - the main agent gets 5."""
+    fleet = Fleet(make_repo(tmp_path), model=editor(
+        ('no_such_tool', {}), ('no_such_tool', {}), ('no_such_tool', {})))
+    text, _ = await delegate(fleet)
+    assert 'SAID' in text, 'the child must survive three retries, not stop at one'
+
+
 async def test_a_second_fan_out_builds_on_the_first(tmp_path):
     fleet = Fleet(make_repo(tmp_path))
     await fleet.run(await fleet.plan('alpha', 'beta'), [set_to('alpha', 2), set_to('beta', 2)])

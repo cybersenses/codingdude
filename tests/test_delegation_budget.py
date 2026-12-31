@@ -285,3 +285,27 @@ async def test_the_abort_message_names_the_delegation_budget_when_it_binds(workd
     assert 'delegation budget of 3' in out
     assert 'session request limit' not in out
 
+
+def _chatty_with_findings():
+    """A subagent that has said something and then keeps going until its
+    request budget runs out."""
+    return scripted(lambda messages, info: ModelResponse(parts=[
+        TextPart(content='FINDING: alpha.py reads unvalidated input'),
+        ToolCallPart(tool_name='list_dir', args={'path': '.'}),
+    ]))
+
+
+async def test_an_aborted_delegation_returns_what_it_had_found(workdir):
+    """#502: 12 of 49 aborts returned nothing at all, though the transcript
+    held every finding the child had reached."""
+    toolset = build_delegation_toolset(
+        workdir, _chatty_with_findings(), session_id='s2',
+        delegation_config=DelegationConfig(max_requests=3),
+    )
+
+    out = await _tool(toolset).function(_ctx(requests=0), task='loop')
+
+    assert 'delegation aborted' in out
+    assert 'FINDING: alpha.py reads unvalidated input' in out
+    assert 'before the budget ran out' in out
+

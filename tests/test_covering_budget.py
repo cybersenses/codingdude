@@ -345,7 +345,9 @@ def test_a_file_killed_at_the_cap_is_left_for_the_full_run_not_timed_out(
     assert report.tests == ()
     assert 'tests/test_a.py' in report.left_for_full_run
     text = report.render()
-    assert 'passed so far, 3 files left for the full run' in text
+    # #502: nothing finished, so nothing is called passed - not "passed so far".
+    assert report.reason == 'no-test-finished'
+    assert 'passed' not in text
     assert 'no test file finished inside the budget' in text
     assert 'timed out' not in text
 
@@ -442,3 +444,65 @@ def test_flush_covering_runs_a_pending_group_once(tmp_path, monkeypatch):
     assert report is not None
     assert report.reason == 'passed'
     assert _run(covering.flush_covering([wrapped])) is None
+
+
+# --- #502: what the check may claim, and who runs a JS/TS test --------------
+
+
+def test_a_check_where_no_test_finished_is_never_called_passed(
+        tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+    clock = _Clock()
+    monkeypatch.setattr(covering, '_now', clock)
+    # the nearest file alone outruns the whole budget: it is killed, nothing ran
+    _fake_runner(monkeypatch, clock, {'test_a': 40.0}, code='none')
+
+    report = _run(covering.cover_files(workdir, ['alpha.py'],
+                                       budget_seconds=30))
+
+    assert report.tests == ()
+    assert report.reason == 'no-test-finished'
+    rendered = report.render()
+    assert 'passed' not in rendered
+    assert 'no test file finished' in rendered
+
+
+def test_a_ts_test_is_given_the_repo_runner_not_pytest(tmp_path):
+    workdir = tmp_path / 'js'
+    workdir.mkdir()
+    (workdir / 'package.json').write_text(
+        json.dumps({'devDependencies': {'vitest': '^2.0.0'}}), encoding='utf-8')
+
+    vitest = covering.test_argv(workdir, 'src/a.test.ts')
+    assert vitest[0].lower().endswith(('npx', 'npx.cmd', 'npx.exe'))
+    assert vitest[1:] == ['--no-install', 'vitest', 'run', 'src/a.test.ts']
+    py_argv = covering.test_argv(workdir, 'tests/test_a.py')
+    assert 'pytest' in py_argv and py_argv[-1] == 'tests/test_a.py'
+
+    (workdir / 'package.json').write_text(
+        json.dumps({'devDependencies': {'jest': '^29.0.0'}}), encoding='utf-8')
+    jest = covering.test_argv(workdir, 'src/a.test.ts')
+    assert jest[1:] == ['--no-install', 'jest', 'src/a.test.ts']
+
+
+def test_a_ts_covering_run_never_hands_pytest_a_ts_file(tmp_path, monkeypatch):
+    workdir = tmp_path / 'js'
+    (workdir / 'src').mkdir(parents=True)
+    (workdir / 'src' / 'util.ts').write_text(
+        'export const add = (a: number, b: number) => a + b;\n',
+        encoding='utf-8')
+    (workdir / 'src' / 'util.test.ts').write_text(
+        "import { add } from './util';\n", encoding='utf-8')
+    (workdir / 'package.json').write_text(
+        json.dumps({'devDependencies': {'vitest': '^2.0.0'}}), encoding='utf-8')
+    clock = _Clock()
+    monkeypatch.setattr(covering, '_now', clock)
+    calls = _fake_runner(monkeypatch, clock, {'util.test': 1.0})
+
+    report = _run(covering.cover_files(workdir, ['src/util.ts'],
+                                       budget_seconds=30))
+
+    assert calls, 'the covering test must actually run'
+    assert calls[0][1:] == ['--no-install', 'vitest', 'run', 'src/util.test.ts']
+    assert 'pytest' not in ' '.join(calls[0])
+    assert report.reason == 'passed'

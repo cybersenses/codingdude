@@ -4189,3 +4189,22 @@ entries were summarised in 1.3 to 5.1 s each.
 
 Each entry is summarised by itself. Several tool calls are not folded into one
 entry, because the stub in the conversation points at one original.
+
+## R116 - what a month of traces cost (#502)
+
+Nine thousand seven hundred seventy-four tool calls over 2026-12-01..31 were
+clustered by cause (a script in the gitignored `.scratch`, not kept). Eight
+fixes, one seam each:
+
+**The covering check reaches the agent.** `RunOutcome.covering` had no consumer:
+`_finalize_run` flushed the report after the model had already answered. `Engine._covering_feedback` (called from `run`, before finalize) flushes the pending group there, feeds a `failed` report back as the agent's next turn for up to `MAX_COVERING_ROUNDS`, and keeps the last report. A round that ends with no further edit keeps the failing report instead of losing it to a `None` flush. `_finalize_run` flushes only when nothing was handed to it. A JS/TS covering test gets the repo's own runner (`covering.test_argv` -> `js_test_argv`: `npx --no-install vitest run` or `jest`, chosen from `package.json`), never pytest; vitest/jest fail lines are parsed by `_JS_FAIL_RE`. `_reason_for` takes what actually `ran`: no file finished inside the budget is `no-test-finished`, not `passed-so-far`.
+
+**The shell says what it is.** `shell` had no docstring, so the model never saw it was PowerShell: 53 bash-isms in the window. The docstring names PowerShell, `Select-String`/`-Tail`/`-replace` for grep/head/tail/sed, `.scratch` for longer Python, and the timeout. `MAX_SHELL_TIMEOUT_SECONDS` (1800) caps the argument; a sleep over `MAX_SHELL_SLEEP_SECONDS` (30) is refused by `sleep_seconds` with a `ModelRetry` pointing at `wait_for`. `run_captured(keep_partial=True)` returns a killed command's output as `Captured(code=-1)` (the old `None` contract stays for every caller that did not ask), and the shell tool returns it.
+
+**Waiting has a tool.** `wait_for(pid=|ci=)` in the shell toolset polls the process registry or `gh run view` every 5 s and returns the moment it ends; a timeout says what is still running and kills nothing. 140 polling calls cost 584 minutes.
+
+**Subagents.** A child `Agent` gets `TOOL_RETRIES` (5, `run_pipeline`), the main agent's budget, not pydantic-ai's default of 1. `run_child(seen=...)` keeps the transcript; on `UsageLimitExceeded` the delegation returns `said_so_far(seen)` - the last text the child produced - instead of an empty abort.
+
+**Reads.** `ReadDedupToolset` (`src/codingdude/read_dedup.py`) memoises `read_file`/`list_dir`/`grep`/`glob`/`find_definition` by name and args for 120 s, forgets everything on any other call. One turn emitted 1485 identical `read_file` calls in 3 s.
+
+**Two smaller ones.** `security.scan_source` skips B101 for `.scratch/` the way it already did for tests (30 of 59 refusals were `.scratch` probes); every other bandit and semgrep rule still applies there. `write_file`, `edit_file` and `edit_symbol` docstrings say to keep one call under 30 KB (199k-char truncated edits arrive as invalid JSON).

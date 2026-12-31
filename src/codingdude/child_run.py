@@ -137,6 +137,28 @@ def _kept(seen: list):
                 seen[:] = messages
 
 
+def said_so_far(messages) -> str:
+    """The last thing a run is known to have said - its findings, when the run
+    was cut off before a final answer (#502).
+
+    A delegation aborted at its request budget has returned nothing at all,
+    though its transcript holds every finding it had reached. The last text
+    block the model produced is that answer's best available form.
+    """
+    from pydantic_ai.messages import ModelResponse, TextPart
+
+    for message in reversed(list(messages or [])):
+        if not isinstance(message, ModelResponse):
+            continue
+        texts = [
+            part.content for part in getattr(message, 'parts', ())
+            if isinstance(part, TextPart) and part.content
+        ]
+        if texts:
+            return '\n'.join(texts).strip()
+    return ''
+
+
 async def run_child(agent, prompt: str, *, usage, usage_limits, thinking: bool,
                     on_retry: Callable[[Exception], None] | None = None,
                     message_history: list | None = None,

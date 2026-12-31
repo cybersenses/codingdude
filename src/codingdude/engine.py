@@ -56,6 +56,10 @@ from .tools import (
 )
 from .vision import build_run_prompt
 
+#: How many times a failing end-of-run covering check is fed back to the agent
+#: before its answer stands (#502).
+MAX_COVERING_ROUNDS = 2
+
 # Generous cap for waiting out background post-run passes before the next
 # turn: each pass is already bounded by _POST_RUN_LLM_TIMEOUT_S (run_pipeline).
 _POST_RUN_DRAIN_TIMEOUT_S = 300.0
@@ -1012,6 +1016,14 @@ class Engine:
                         session_id, prepared, exc, traced,
                     ),
                 )
+                # #496/#502: the covering report reaches the agent before its
+                # answer stands, not after the run is over and nobody reads it.
+                result, covering_usages, covering_report = (
+                    await self._covering_feedback(
+                        result, agent_spec, session_id, prepared,
+                        traced, emit=emit, cp_holder=cp_holder,
+                    )
+                )
             except GateRequired as gate:
                 # ADR-0003: unattended runs abort on gates. The Session keeps
                 # its prior turns; after approval the next run re-issues.
@@ -1055,6 +1067,8 @@ class Engine:
                 started=started, lane=lane, diff_before=diff_before,
                 tree_before=tree_before, load_before=load_before,
                 run_touched=run_touched, spend_ledger=spend_ledger,
+                covering_report=covering_report,
+                covering_usages=covering_usages,
             )
         finally:
             self._failover_sink = None
@@ -1390,6 +1404,11 @@ class Engine:
         toolsets = [covering_toolset(
             toolsets, workdir,
             budget_seconds=self._config.covering.budget_seconds)]
+        # #502: an identical read-only call in the same response runs once -
+        # one turn emitted 1485 identical read_file calls in three seconds.
+        from .read_dedup import read_dedup_toolset
+
+        toolsets = [read_dedup_toolset(toolsets)]
 
         from .memory import MemoryStore
         from .skills import SkillRegistry
@@ -1571,6 +1590,8 @@ class Engine:
         load_before: frozenset[str] | None = None,
         run_touched: list | None = None,
         spend_ledger=None,
+        covering_report: CoverReport | None = None,
+        covering_usages: tuple = (),
     ) -> RunOutcome:
         """Persist, run the fix loop if asked, record usage, spawn the tail.
 
@@ -1585,7 +1606,7 @@ class Engine:
         self._history.persist_actual_context(session_id, result, prepared.cm)
 
         # Fix-until-green loop: run the tests, feed failures back, repeat.
-        usages = [result.usage]
+        usages = [result.usage, *covering_usages]
         if fix_loop and approvals is not None:
             shell_bin = shell_bin_for(self._config, workdir)
             result, retry_usages = await self._run_fix_loop(
@@ -1610,8 +1631,10 @@ class Engine:
         # #496: a run that ends on an edit is still checked - whatever the
         # edits left pending run now, before the run counts as done. A lane
         # routes its edits through the sandbox, so it usually has nothing
-        # pending; flushing anyway costs a dict lookup.
-        covering_report = await flush_covering(agent_spec.toolsets)
+        # pending; flushing anyway costs a dict lookup. The report `run`
+        # already fed back to the agent (#502) is the one this run reports.
+        if covering_report is None:
+            covering_report = await flush_covering(agent_spec.toolsets)
 
         from .telemetry import sum_usages
 
@@ -1946,6 +1969,49 @@ class Engine:
                 usage=usage,
                 model_settings={'thinking': False} if runaway else None,
             )
+
+    async def _covering_feedback(
+        self, result, agent_spec: AgentSpec, session_id: str,
+        prepared: PreparedRun, traced, *, emit=None, cp_holder=None,
+    ):
+        """The covering check's report, given to the agent before its answer
+        stands (#496, #502).
+
+        The check used to be flushed only in `_finalize_run`, after the model
+        had already said it was done and nobody read the report - a red
+        covering test was a surprise at the push gate instead of a finding in
+        the agent's own next turn. Any pending group is flushed here; a failing
+        report is fed back for up to MAX_COVERING_ROUNDS, and the last report
+        is the one the outcome carries.
+        """
+        report = await flush_covering(agent_spec.toolsets)
+        usages: list = []
+        for _ in range(MAX_COVERING_ROUNDS):
+            if report is None or report.reason != 'failed':
+                break
+            feedback = (
+                'The covering tests for the files you changed failed. Fix them '
+                'before you report the work as done - this is the end-of-run '
+                'check:\n\n' + report.render()
+            )
+            result = await self._run_agent(
+                agent_spec.agent, feedback, result.all_messages(),
+                prepared.model_name, traced,
+                cp_holder=cp_holder,
+                persist=lambda msgs: self._history.persist(session_id, msgs),
+                stream=emit is not None,
+                usage_limits=self._services.usage_limits(),
+                cm=prepared.cm,
+                on_overflow=lambda exc: self._trim_after_overflow(
+                    session_id, prepared, exc, traced,
+                ),
+            )
+            usages.append(result.usage)
+            again = await flush_covering(agent_spec.toolsets)
+            if again is None:
+                break  # nothing further was edited: the failing report stands
+            report = again
+        return result, usages, report
 
     async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
                            persist=None, stream: bool = True, usage_limits=None,

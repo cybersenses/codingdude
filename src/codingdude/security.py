@@ -178,13 +178,20 @@ def _is_test_file(rel: str) -> bool:
     )
 
 
+def _is_scratch_file(rel: str) -> bool:
+    """A probe the agent dropped in `.scratch` is a throwaway script, not a
+    ship: its `assert`s are checks the probe runs, the same sense B101 has in
+    a test file (#502). Every other rule still applies there."""
+    return '.scratch' in Path(rel).parts
+
+
 def scan_source(
     rel: str, source: str, suffix: str, tmp_dir: Path
 ) -> list[dict]:
     """Scan file content; returns findings (empty = clean)."""
     findings = _secret_findings(source)
     if suffix == '.py':
-        if _is_test_file(rel):
+        if _is_test_file(rel) or _is_scratch_file(rel):
             findings.extend(_bandit_findings(source, tmp_dir, skip='B101'))
         else:
             findings.extend(_bandit_findings(source, tmp_dir))
