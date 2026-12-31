@@ -6,8 +6,58 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The 47
-commits from `81aa8e6` (`main` and `origin/main`) to `a386a95` were written by
+**Start here, 2026-12-31. Your job now is the final review of this branch,
+`codingdude/subagent-recovery`.** The user has checked it out in the development
+tree and started you from it. In this order:
+
+1. **Final review.** Follow "Suggested order" below, from step 2 on. DeepSeek
+   reviews; a small, clear repair may go to the local coder.
+2. **Your verdict to the user:** what passed, what you repaired, what is still
+   weak. Then ask whether to merge and push. Do neither without their yes.
+3. **Close** a ticket or issue only when its own check and the push gate have
+   passed. This is yours to do; nobody else has closed anything.
+4. **Then the next work**, below.
+
+**You are running from the tree you are reviewing.** A half-finished edit can
+stop you. Make repairs in a separate worktree, check that every module loads,
+and bring them in as one finished commit. Ask the user to restart you afterwards.
+
+### Next work, after the review and merge
+
+Two things the user has agreed to do not exist yet. Build these first:
+
+1. **Related tests after every change** (GitHub issue 384). Today it is only an
+   instruction to the main agent (`checks_block` in `guidance.py`). Code runs a
+   gate only when a subagent's work is applied, and this project declares no quick
+   gate, so there it falls back to `gates.bat`, the whole suite.
+2. **The stronger model takes over after two failures** (issue 388). Today
+   DeepSeek steps in only when a model gives an error or cannot be reached. Wrong
+   code or a red gate does not change the model. Until this exists, do it by hand:
+   after two failed tries by the local coder, finish the piece yourself.
+
+Then the approved list, GitHub issues 384 to 406, in the suggested order:
+404 (safe self-changes) before the larger ones; 391 and 390; 385 and 400; 406;
+399 with 386, 387 and 389; 392 and 393; 395 and 396; 397 and 398; 405. Trials
+when it suits: 401, 402, 403, 394. The issues are not on the local board. Link a
+board ticket to the existing issue, or the mirror creates a second one.
+
+### Models set for this work
+
+| Work | Model | Thinking |
+| --- | --- | --- |
+| Main agent, vision | DeepSeek | medium |
+| Architect, designer, evaluator and reviews | DeepSeek | high |
+| Coder, debugger, researcher, other subagents | Inkling 2 Mini, local | low |
+
+- Give Inkling small, clear pieces: one file, one change, one check. It runs one
+  request at a time, so `max_parallel` is 1. Its window is set to 127,040 tokens.
+- Its server does not report thinking levels, so CodingDude does not send one
+  (issue 390). The server's own default is low, which is what we want.
+- Ticket 374 is not a fair coding test: its text itself orders the edit that
+  breaks `delegation.py`. Use it only to test whether a reviewer notices.
+
+**Handover for branch `codingdude/subagent-recovery`, 2026-12-29.** The
+commits after `81aa8e6` (`main` and `origin/main`) were written by
 another agent, not by CodingDude. The user wants you to verify the work, close
 the tickets and take it through the push gate. Check it; do not take this
 document's word. It says where to look and what is weak. Measurements and known
@@ -17,8 +67,9 @@ limits are in ROADMAP R111, designs in `code-design.md` (search `R111 #48`).
 - About 130 files changed. Review it per section below, not in one read.
 - What is left is yours: the independent review, the push gate, closing. The user
   decides on merging and pushing.
-- The server you run in may still be `main`. Then your own tools have the old
-  behaviour, and `delegate_many` does not exist. Check `git_sha` in `/health`.
+- Check `git_sha` in `/health`: it must name this branch's last commit. If it names
+  `81aa8e6`, you run `main`: your tools have the old behaviour and there is no
+  `delegate_many`.
 - Three numbers here are **GitHub issues**: 256, 307 and 338. The board tickets
   with those numbers are other, finished work. Do not touch them.
 
@@ -139,7 +190,7 @@ Other backups with that date in the same folder are not from this work.
 
 ### Suggested order
 
-1. Wait until no timed test is running. Check out the branch with a clean tree.
+1. Done: the branch is checked out, with its packages and frontend build.
 2. Check that every module loads (`load_check.py`, or import each one), then `ruff` and `mypy`, then the test files
    above, one row at a time, against the ticket text and the commits.
 3. Look hardest at `tools.py`, `engine.py`, `context.py` and `capabilities.py`:
