@@ -1,4 +1,4 @@
-# CodingDude ? a personal coding agent.
+# CodingDude — a personal coding agent.
 # Copyright (C) 2025 Cyberflex (https://www.cyberflex.io)
 #
 # This program is free software: you can redistribute it and/or modify
@@ -24,8 +24,10 @@ falls back to the whole suite: a change with no covering test reports
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import re
+import shutil
 import sys
 from collections import deque
 from collections.abc import Sequence
@@ -40,6 +42,8 @@ from codingdude.callgraph import build_module_graph
 from .tools import run_captured, scrubbed_env
 
 COVER_TIMEOUT_SECONDS: int = 120
+
+log = logging.getLogger(__name__)
 
 _TEST_PARTS = {'tests', 'test', '__tests__'}
 _JS_TS_EXTS = {'.js', '.jsx', '.mjs', '.ts', '.tsx'}
@@ -136,7 +140,8 @@ def _mtime_size(path: Path) -> tuple[int, int]:
     try:
         st = path.stat()
         return st.st_size, st.st_mtime_ns
-    except OSError:
+    except OSError as exc:
+        log.debug('covering memo: cannot stat %s (%s)', path, exc)
         return 0, 0
 
 
@@ -217,8 +222,45 @@ def _summary(stdout: str, stderr: str) -> str:
     return ''
 
 
+def _venv_python(workdir: Path) -> str:
+    """The workdir's own interpreter, or '' when it has no .venv."""
+    sub = Path(workdir) / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')
+    for name in ('python.exe', 'python'):
+        candidate = sub / name
+        if candidate.is_file():
+            return str(candidate)
+    return ''
+
+
+def pytest_argv(workdir: Path, tests: Sequence[str]) -> list[str]:
+    """The targeted pytest command for `tests` in `workdir`.
+
+    `uv run pytest` only when the workdir declares a pyproject AND uv exists;
+    otherwise the workdir's own .venv interpreter, then this interpreter.
+    Never a bare whole-suite run: `tests` is named file by file.
+    """
+    if (Path(workdir) / 'pyproject.toml').is_file() and shutil.which('uv'):
+        return ['uv', 'run', 'pytest', '-q', *tests]
+    return [_venv_python(workdir) or sys.executable, '-m', 'pytest', '-q', *tests]
+
+
 async def cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
-    """Find and run the tests covering `changed` files."""
+    """Find and run the tests covering `changed` files.
+
+    Never raises: the result rides on a tool call the agent is waiting for, so
+    a failure here must come back as a report, not as an exception.
+    """
+    try:
+        return await _cover_files(workdir, changed)
+    except Exception as exc:  # noqa: BLE001 - the seam is a tool result
+        log.warning('covering check for %s failed: %s', list(changed), exc)
+        return CoverReport(
+            False, 'error',
+            summary=f'covering check failed: {type(exc).__name__}: {exc}',
+        )
+
+
+async def _cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
     workdir = Path(workdir)
     tests = covering_tests(workdir, changed)
     if not tests:
@@ -232,11 +274,7 @@ async def cover_files(workdir: Path, changed: Sequence[str]) -> CoverReport:
     if hit is not None:
         return hit
 
-    argv = (
-        ['uv', 'run', 'pytest', '-q', *tests]
-        if (workdir / 'pyproject.toml').is_file()
-        else [sys.executable, '-m', 'pytest', '-q', *tests]
-    )
+    argv = pytest_argv(workdir, tests)
     captured = await run_captured(
         argv, cwd=workdir, timeout=COVER_TIMEOUT_SECONDS,
         env=covering_env(workdir),

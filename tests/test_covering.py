@@ -1,4 +1,4 @@
-# CodingDude ? a personal coding agent.
+# CodingDude — a personal coding agent.
 # Copyright (C) 2025 Cyberflex (https://www.cyberflex.io)
 #
 # This program is free software: you can redistribute it and/or modify
@@ -83,12 +83,14 @@ def _seed(tmp_path: Path) -> Path:
     return workdir
 
 
-def _fake_runner(monkeypatch, result=None, calls=None):
+def _fake_runner(monkeypatch, result=None, calls=None, kwargs_seen=None):
     """Replace `codingdude.covering.run_captured`; records every argv."""
     calls = calls if calls is not None else []
 
-    async def fake_run_captured(argv, **_kwargs):
+    async def fake_run_captured(argv, **kwargs):
         calls.append([str(arg) for arg in argv])
+        if kwargs_seen is not None:
+            kwargs_seen.append(kwargs)
         return result
 
     monkeypatch.setattr(covering, 'run_captured', fake_run_captured)
@@ -287,6 +289,49 @@ def test_the_covering_block_renders_in_the_apply_verdict(
     assert 'tests/test_alpha.py::test_add' in text
 
 
-def test_the_cover_timeout_stays_inside_a_session_budget():
-    assert isinstance(COVER_TIMEOUT_SECONDS, int)
+def test_the_covering_run_is_given_the_time_limit(tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+    seen: list[dict] = []
+    _fake_runner(
+        monkeypatch, _Captured(code=0, stdout='1 passed'), kwargs_seen=seen)
+
+    _run(cover_files(workdir, ['alpha.py']))
+
+    assert seen, 'run_captured was never called'
+    assert seen[0]['timeout'] == COVER_TIMEOUT_SECONDS
     assert 0 < COVER_TIMEOUT_SECONDS < 900
+
+
+def test_the_targeted_command_uses_the_workdir_interpreter(
+        tmp_path, monkeypatch):
+    import os
+    import sys
+
+    workdir = tmp_path / 'repo'
+    sub = workdir / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')
+    sub.mkdir(parents=True)
+    interpreter = sub / ('python.exe' if os.name == 'nt' else 'python')
+    interpreter.write_text('', encoding='utf-8')
+    monkeypatch.setattr(covering.shutil, 'which', lambda _name: None)
+
+    argv = covering.pytest_argv(workdir, ['tests/test_alpha.py'])
+
+    assert argv[0] == str(interpreter)
+    assert argv[0] != sys.executable
+    assert argv[1:] == ['-m', 'pytest', '-q', 'tests/test_alpha.py']
+
+
+def test_a_failing_covering_check_is_a_report_not_an_exception(
+        tmp_path, monkeypatch):
+    workdir = _seed(tmp_path)
+
+    def boom(_workdir):
+        raise RuntimeError('graph exploded')
+
+    monkeypatch.setattr(covering, 'build_module_graph', boom)
+
+    report = _run(cover_files(workdir, ['alpha.py']))
+
+    assert report.ran is False
+    assert report.reason == 'error'
+    assert 'graph exploded' in report.render()

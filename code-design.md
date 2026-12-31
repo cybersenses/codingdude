@@ -4001,9 +4001,10 @@ report on the accepted `ApplyVerdict`, which `render_verdict` prints.
   the covering test paths and the (size, mtime) of every changed and covering
   file, capped at 64 entries; a hit returns the earlier report with
   `reason == 'memo'`.
-- *argv, not a shell string*: `uv run pytest -q <files>` when the workdir has
-  `pyproject.toml`, else `sys.executable -m pytest -q <files>`, with the
-  workdir's own `.venv` leading PATH.
+- *argv, not a shell string*: `pytest_argv` answers `uv run pytest -q <files>`
+  when the workdir has a `pyproject.toml` AND `uv` is on PATH, else the
+  workdir's own `.venv` interpreter, else `sys.executable`, with
+  `-m pytest -q <files>` named file by file.
 - *Two defects found only on the real repo.* `covering_tests` resolves its
   workdir (a relative root made the JS import scan raise while relativising
   its files), and `callgraph._module_names` now also registers the name
@@ -4011,11 +4012,33 @@ report on the accepted `ApplyVerdict`, which `render_verdict` prints.
   against `src/codingdude/apply.py`. Before that alias the map found no test
   at all for any file of this repo.
 
+**After the evaluator pass (deepseek-flash, verdict PASS with findings).**
+
+- *`cover_files` never raises into a tool result.* A fault in the graph build
+  (or anywhere else) comes back as a `reason == 'error'` report carrying the
+  exception's type and text, logged at warning, instead of replacing the
+  edit's tool result or leaving a landed patch without a verdict.
+- *The non-pyproject path runs the workdir's own interpreter.* `.venv/Scripts/python.exe`
+  on Windows and `.venv/bin/python` elsewhere were on PATH but never
+  `sys.executable`;
+  a missing `uv` now also falls through to that interpreter instead of a
+  `spawn failed` capture rendered as an ordinary red report.
+- *`_mtime_size` logs its OSError* at debug instead of swallowing it.
+- *`pytest_argv` is a public function* so its argv is pinned by a test.
+
 **Limits.** No test covers the `Engine._assemble_agent` wiring or
-`apply._apply_one`'s call: `tests/test_covering.py` (11 tests) covers the map,
-the run, the memo, the wrapper seam and `render_verdict`. A test that imports a
-module as `from codingdude import covering` is not an edge of the module graph,
-which names packages by their dotted module path.
+`apply._apply_one`'s call: `tests/test_covering.py` (13 tests) covers the map,
+the run, the memo, the timeout handed to the runner, the argv choice, the
+wrapper seam and `render_verdict`. A test that imports a module as
+`from codingdude import covering` is not an edge of the module graph, which
+names packages by their dotted module path.
+
+Still open, recorded not fixed: `covering_tests` rebuilds the module graph on
+every call (the memo skips the pytest run, not the graph walk); two concurrent
+edits of the same unchanged file can both start a run (the memo has no
+in-flight reservation); `COVER_TIMEOUT_SECONDS = 120` is a bound, not a
+measurement — an edit to a hub module reaches 130 test files and a run that
+hits the cap answers `timeout` with no failing test named.
 
 ## 338 - summaries a model writes
 
