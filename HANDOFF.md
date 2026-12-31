@@ -175,7 +175,8 @@ judge, low and high both caught a planted fault twice in two.
   and the targeted gate does not load that module. `load_check.py` (`1ed5c8b`)
   now finds it.
 - **Known vulnerabilities:** `dependency_audit` found 37 in Python packages and 6 in
-  npm packages. `a386a95` upgrades them, in the lock files only; it finds none now.
+  npm packages. `a386a95` upgrades them, in the lock files only. **New on 2026-12-31:** 
+  `npm audit` reports one high-severity advisory in `js-yaml` (GHSA-2xrw-5p2q-h55j). Fix it in this review.
   After merging run `uv sync --inexact`, and `npm ci` plus a build in `frontend`.
 - A longer test of `37de080` in a container was run by another agent. Ask the user
   for its result.
