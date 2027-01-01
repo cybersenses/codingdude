@@ -343,3 +343,19 @@ async def test_the_sandbox_diff_lands_in_the_envelope(engine, workdir):
     assert 'Sandbox diff' in out
     assert '```diff' in out and 'probe.txt' in out
     assert 'files_touched: probe.txt' in out
+
+
+def test_an_assembled_result_carrying_a_tree_renders_the_tree_line():
+    result = assemble_result(
+        delegation_id='dlg-1', function=None, model='m',
+        child_output=_block({'claim': 'c'}),
+        tree='worktree .codingdude-worktrees/delegation-1a2b3c4d',
+    )
+    rendered = render_envelope(result)
+    assert 'tree: worktree .codingdude-worktrees/delegation-1a2b3c4d' in rendered
+
+
+def test_a_result_with_no_tree_renders_no_tree_line():
+    result = _result(tree='')
+    rendered = render_envelope(result)
+    assert 'tree:' not in rendered
