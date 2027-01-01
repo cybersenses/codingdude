@@ -444,3 +444,84 @@ async def test_a_fan_out_that_breaks_a_file_nobody_was_given_is_not_accepted(rep
     assert 'NOT ACCEPTED' in summary and broken in summary
     assert 'The grader said PASS: looks right' in summary
     assert broken in grader.read
+
+
+# --- the assembled diff reaches the grader (R111 DE-8) ----------------------
+
+
+def _make_summary(diff: str):
+    from codingdude.acceptance import GateChoice
+    from codingdude.apply import ApplyVerdict, diff_key
+    from codingdude.consolidation import ConsolidationSummary, Return
+    from codingdude.delegation_result import CommandEvidence, DelegationResult
+    from codingdude.partition import FanoutQuote, PartitionPlan
+
+    plan = PartitionPlan(
+        plan_id='plan-1', basis='impact-derivation', units=(),
+        quote=FanoutQuote(
+            briefs_tokens=1, returns_tokens=1, reentry_tokens=1,
+            collision_risk='none', serial_tokens=1, verdict='take',
+            reason='disjoint and cheaper (estimate)',
+            max_parallel=1, waves=1, children_tokens=1,
+            children_seconds=None, children_basis='no earlier subagent',
+        ),
+    )
+    gate = GateChoice('uv run pytest -q', 'default')
+    result = DelegationResult(
+        delegation_id='dlg-1', function=None, model='scripted',
+        status='returned', claim='set alpha to 2', claim_source='block',
+        diff=diff, files_touched=['src/alpha.py'], commands=[],
+        tests=None, could_not_do=[], scope_violations=[], spend={},
+    )
+    return ConsolidationSummary(
+        plan=plan, gate=gate,
+        returns=(Return(task='set alpha to 2', result=result),),
+        verdicts={'dlg-1': ApplyVerdict(
+            delegation_id='dlg-1', status='accepted', reason='applied',
+            detail='applied', diff_key=diff_key(diff),
+            files_touched=['src/alpha.py'],
+            gate=CommandEvidence('uv run pytest -q', 0, '12 passed'),
+            claims=[], author='delegated:',
+        )},
+    )
+
+
+async def test_the_assembled_diff_reaches_the_grader_within_the_cap(repo, db):
+    from codingdude.evaluator import _DIFF_CAP
+
+    seen: dict = {}
+    grader = _grader(db, repo, PASS, seen)
+    diff = ('diff --git a/src/alpha.py b/src/alpha.py\n'
+            '@@ -1 +1 @@\n-ALPHA = 1\n+ALPHA = 2\n')
+    summary = _make_summary(diff)
+    result = await grader.evaluate_consolidation(summary)
+    assert 'ALPHA = 2' in seen['prompt']
+    assert result.grade['verdict'] == 'PASS'
+
+    capped = diff + 'x' * (_DIFF_CAP + 500) + '\nTAIL_MARKER_UNIQUE_WORD'
+    seen2: dict = {}
+    grader2 = _grader(db, repo, PASS, seen2)
+    await grader2.evaluate_consolidation(_make_summary(capped))
+    assert 'cut at' in seen2['prompt']
+    assert 'TAIL_MARKER_' not in seen2['prompt']
+
+
+async def test_an_empty_assembled_diff_is_refused_unspent(repo, db):
+    from helpers import scripted
+    from pydantic_ai.messages import ModelResponse, TextPart
+
+    from codingdude.evaluator import WorkEvaluator
+
+    calls: list = []
+
+    def fn(messages, info):
+        calls.append(1)
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    grader = WorkEvaluator(db=db, workdir=repo, model=scripted(fn))
+    summary = _make_summary('')
+    result = await grader.evaluate_consolidation(summary)
+    assert result.grade['verdict'] == 'NO_VERDICT'
+    assert 'not gradeable: no assembled diff' in result.grade['summary']
+    assert result.grade['findings'] == []
+    assert calls == []

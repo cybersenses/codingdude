@@ -219,12 +219,14 @@ class WorkEvaluator:
         """The tree a `copy` points at: an existing worktree path (absolute or
         under `.codingdude-worktrees/`), or a branch name resolved through
         `worktrees.branch_worktree`. An unknown copy raises a readable error."""
-        try:
+        if Path(copy).is_absolute():
             return existing_worktree(self.workdir, copy)
+        try:
+            return branch_worktree(self.workdir, copy)
         except WorktreeError:
             pass
         try:
-            return branch_worktree(self.workdir, copy)
+            return existing_worktree(self.workdir, copy)
         except WorktreeError as exc:
             raise WorktreeError(
                 f'unknown copy: {copy!r} — not an existing worktree path or branch'
