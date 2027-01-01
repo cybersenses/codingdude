@@ -48,11 +48,15 @@ def test_an_empty_override_keeps_the_default():
     assert gate.gate_argv([], {"PYTEST_WORKERS": ""}) == ["-q", "-n", "4"]
 
 
+def test_zero_workers_is_the_serial_escape_hatch():
+    assert gate.gate_argv([], {"PYTEST_WORKERS": "0"}) == ["-q", "-n", "0"]
+
+
 def test_a_bad_worker_count_is_refused_by_name():
     with pytest.raises(ValueError, match="PYTEST_WORKERS"):
         gate.gate_argv([], {"PYTEST_WORKERS": "4x"})
     with pytest.raises(ValueError, match="PYTEST_WORKERS"):
-        gate.gate_argv([], {"PYTEST_WORKERS": "0"})
+        gate.gate_argv([], {"PYTEST_WORKERS": "-1"})
 
 
 def test_named_test_files_run_without_workers():
@@ -71,7 +75,7 @@ def test_the_same_node_ids_under_four_workers_as_serial(tmp_path):
     def collect(*extra: str) -> set[str]:
         out = subprocess.run(  # nosec B603 - fixed argv, tmp_path fixture only
             [sys.executable, "-m", "pytest", "--collect-only", "-q", *extra],
-            cwd=tmp_path, capture_output=True, text=True, timeout=120,
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
             check=False)
         assert out.returncode == 0, out.stdout + out.stderr
         return {ln.strip() for ln in out.stdout.splitlines() if "::" in ln}

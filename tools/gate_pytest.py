@@ -35,16 +35,17 @@ WORKERS_ENV = 'PYTEST_WORKERS'
 def workers(env: dict[str, str] | None = None) -> str:
     """The worker count: `PYTEST_WORKERS` when set, else `DEFAULT_WORKERS`.
 
-    Validated here, at the boundary: pytest-xdist accepts `-n auto`/`-n logical`
-    too, but a typo like `-n 4x` would reach xdist as a crash instead of a
-    readable message.
+    `0` is kept: pytest-xdist's own serial mode, the escape hatch for
+    reproducing a failure the workers hide. Validated here, at the boundary:
+    pytest-xdist also accepts `-n auto`/`-n logical`, but a typo like `-n 4x`
+    would reach xdist as a crash instead of a readable message.
     """
     raw = ((env if env is not None else os.environ).get(WORKERS_ENV) or '').strip()
     value = raw or DEFAULT_WORKERS
-    if not value.isdigit() or int(value) < 1:
+    if not value.isdigit():
         raise ValueError(
-            f'{WORKERS_ENV}={raw!r} is not a worker count: use a positive'
-            f' integer (default {DEFAULT_WORKERS})')
+            f'{WORKERS_ENV}={raw!r} is not a worker count: use a non-negative'
+            f' integer (default {DEFAULT_WORKERS}, 0 for serial)')
     return value
 
 
