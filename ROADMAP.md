@@ -2435,7 +2435,7 @@ Tickets only. Nothing is built yet.
 
 - **#506** clean-up compares a copy with the commit it was created from (`metadata['copied_from']`), not with `main`, so a copy cut from a `codingdude/...` branch is removed when it has no work of its own; `out_of_project_copy` tokenises quote-aware (a quoted path with spaces is one path, backslashes kept). Tests: `tests/test_sandbox.py`, `tests/test_shell_waste.py`.
 - **#514** the workers run of `gate_changed` arms the same watchdog as the full suite, and the test reads `gate_pytest.workers()` instead of pinning `4`. Tests: `tests/test_gate_changed.py`.
-- **#519** each delegation gets its own `RunUsage` and its own request budget of `max_requests`, also beside a sibling job; the spend is added to the run's accumulator, so the session's cost/token ceilings still bind. Tests: `tests/test_delegation_budget.py`.
+- **#519** each delegation gets its own `RunUsage` and its own request budget of `max_requests`, also beside a sibling job; what it may still reach of each session ceiling is the remainder (`fanout_share(..., 1)`), and its spend is added to the run's accumulator, so the session's cost/token ceilings still bind. Tests: `tests/test_delegation_budget.py`.
 - **#520** a child's Windows text-mode shell write converted a LF file to CRLF and the diff came back whole-file; `_restore_base_endings` restores the base endings before the diff and the coding brief forbids shell writes. Tests: `tests/test_delegation_endings.py`.
 - **Project rule (user):** if the user's text already approves a push or merge, do not ask again (project note 34).
 

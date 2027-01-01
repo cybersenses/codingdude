@@ -23,9 +23,10 @@ Two halves, both about the parent-to-subagent boundary:
   task text, existence-verified by a bounded scan of the workdir, plus the
   governing `## Contract` section from docs/specs/*.md when one references a
   verified symbol. No codegraph dependency — it's an MCP server, not a library.
-- **Budget (R93-A)**: the delegated run shares the parent's usage accumulator,
-  so its request allowance is a *slice* of the session total rather than a
-  fresh grant (`child_usage_limits`).
+- **Budget (R93-A, #519)**: the delegated run spends on its OWN accumulator
+  and gets its own request allowance (`child_usage_limits`); the spend is
+  added to the parent's accumulator when the child ends, so the session's
+  cost and token ceilings still bind the whole run.
 """
 
 import re
@@ -369,11 +370,11 @@ def delegation_abort_message(
     session_cap = limits.request_limit
     slice_cap = delegation_slice(used_requests, max_requests)
     if session_cap is not None and session_cap < slice_cap:
-        # The session's own limit bound the delegation, not its slice
-        # (child_usage_limits takes the min) — say which one fired.
+        # What was left of the session's own limit bound the delegation, not
+        # its budget (child_usage_limits takes the min) — say which one fired.
         return (
-            'delegation aborted: the session request limit of '
-            f'{session_cap} was reached before the delegation slice of '
+            'delegation aborted: the session had only '
+            f'{session_cap} request(s) left before the delegation budget of '
             f'{max_requests} could be spent. Raise '
             '[models].request_limit or split the task.'
         )

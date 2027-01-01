@@ -415,8 +415,10 @@ def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
     the run's work product, not an agent copy.
 
     A copy is kept (and named in the report) when it cannot be inspected,
-    when its worktree has uncommitted changes, or when it carries commits
-    not reachable from the project's main branch.
+    when its worktree has uncommitted changes, or when it has commits since
+    the commit it was created from (`copied_from` in the toolset metadata) —
+    never compared with `main`, so a copy cut from a feature branch is still
+    removed when it holds no work of its own (#506).
     """
     removed: list[str] = []
     seen: set[str] = set()

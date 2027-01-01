@@ -424,9 +424,9 @@ def test_the_request_abort_messages_are_unchanged():
         max_requests=40,
     )
     assert session_bound == (
-        'delegation aborted: the session request limit of 2 was reached before '
-        'the delegation slice of 40 could be spent. Raise [models].request_limit '
-        'or split the task.'
+        'delegation aborted: the session had only 2 request(s) left before the '
+        'delegation budget of 40 could be spent. Raise '
+        '[models].request_limit or split the task.'
     )
     slice_bound = delegation_abort_message(
         'The next request would exceed the request_limit of 42',

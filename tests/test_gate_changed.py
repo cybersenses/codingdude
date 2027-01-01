@@ -183,22 +183,23 @@ def _repo_six_tests(tmp_path):
     return repo
 
 
-def test_run_with_six_covering_files_adds_n_workers(tmp_path):
+def test_run_with_six_covering_files_adds_n_workers(tmp_path, monkeypatch):
+    """#514: the worker count is read from the env, so pin the env, not the
+    ambient one: a machine with PYTEST_WORKERS set must not fail this test."""
+    monkeypatch.setenv("PYTEST_WORKERS", "2")
     repo = _repo_six_tests(tmp_path)
     (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
     seen: list[list[str]] = []
-    plugins_seen: list[list] = []
 
     def fake_pytest(argv, plugins=None):
         seen.append(list(argv))
-        plugins_seen.append(plugins)
         return 0
 
     assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
-    assert seen == [["-q", "-n", gate_pytest.workers(), "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py", "tests/test_alpha_5.py"]]
+    assert seen == [["-q", "-n", "2", "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py", "tests/test_alpha_5.py"]]
 
 
-def test_run_with_six_covering_files_arms_watchdog(tmp_path):
+def test_run_with_six_covering_files_arms_the_whole_suite_watchdog(tmp_path):
     repo = _repo_six_tests(tmp_path)
     (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
     plugins_seen: list[list] = []
@@ -211,7 +212,9 @@ def test_run_with_six_covering_files_arms_watchdog(tmp_path):
     assert len(plugins_seen) == 1
     watchdog = plugins_seen[0][0]
     assert isinstance(watchdog, gate_pytest.Watchdog)
-    assert watchdog.seconds == gate_pytest.linger_seconds()
+    # the documented default delay, as a literal: comparing against
+    # gate_pytest.linger_seconds() would agree even if the default drifted
+    assert watchdog.seconds == 30.0
 
 
 def test_run_with_five_covering_files_has_no_n(tmp_path):

@@ -25,6 +25,7 @@ A whole-suite run also arms a watchdog plugin (`Watchdog`): if leftover
 threads keep the process alive past the session, it prints every live
 thread's real stack to stderr and exits with the recorded exitstatus — a
 failed run never exits 0. `GATE_LINGER_SECONDS` (default 30) sets the delay.
+`tools/gate_changed.py` arms the same watchdog for its workers run (#514).
 
 Usage: python tools/gate_pytest.py [pytest args...]
 """
@@ -160,7 +161,11 @@ class Watchdog:
 
 
 def arm_watchdog(args: list[str], env: dict[str, str] | None = None):
-    """The watchdog for the whole-suite run; None for named test files."""
+    """The watchdog for a whole-suite or `--full` run; None for named files.
+
+    A named-file run here is serial (`-n` takes a watchdog on its own, see
+    `tools/gate_changed.py`).
+    """
     full, _rest = parse_gate_args(args)
     if not full:
         return None
