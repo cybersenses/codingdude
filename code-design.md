@@ -4221,3 +4221,39 @@ was running across an edit is neither remembered nor joined. Two tests in
 `tests/test_read_dedup.py`: twenty concurrent identical reads cost one real read,
 and a read straddling an edit is not remembered. `_end_tree` in
 `src/codingdude/tools.py` lost a second copy of its body that sat after the return.
+
+## R116 - the full suite in parallel (#503)
+
+The gate ran pytest serially: the last recorded full run on main took 1,123 s
+(18:43, 2,465 passed). One runner now owns the invocation:
+`tools/gate_pytest.py`, run by both `gates.bat` and CI's Tests step, so the
+worker count has one definition (`DEFAULT_WORKERS = '4'`) and one override
+(`PYTEST_WORKERS`; CI passes the GitHub repository variable of the same name
+straight through, so an unset one arrives as `''` and keeps the default).
+`PYTEST_WORKERS=0` keeps pytest-xdist's own serial mode, and a value that is not
+a non-negative integer is refused by name before pytest starts. The whole suite
+gets `-n <workers>`; named test paths get none, so the iteration loop
+(`gates.bat tests/test_x.py`) still runs in one process, where xdist's start-up
+would cost more than a few tests save. `pytest-xdist` is a dev dependency and
+`uv.lock` was re-locked with it; `tests/test_gates_parity.py` pins that both
+gates run this runner and restate no worker count, and that no live doc states a
+different one.
+
+Measured on the final tree with 4 workers, three runs of the same code:
+2476 passed, 1 skipped in 556.8 s, 577.2 s and 729.3 s (test time 553 s, 574 s,
+726 s); peak working set across the whole pytest process tree was 3,107, 2,905
+and 2,543 MB. Serial collect on that tree is 2,477 tests - 2,468 on main plus
+the nine new tests - and the collected node id set under `-n 4` equals the
+serial set on a seeded project.
+
+One test clashed with the workers, and the race was in the test, not in the code
+under test: `test_consolidation.test_spend_is_charged_once_and_to_the_child_that_spent_it`
+compared the per-child spend in `DELEGATION_STARTED` order, but the two fan-out
+children start concurrently (`max_parallel` 2), so that order is a race. It now
+matches each charge to the task that spent it, which is the claim the test
+exists for.
+
+Observed, not resolved: in 3 of 8 measured full runs the pytest process printed
+its summary and then stayed alive rather than exiting (the harness killed the
+tree 45-90 s later; the suite result was green each time). A linger would burn
+CI's 30-minute job cap instead of failing it. It is recorded here as open.
