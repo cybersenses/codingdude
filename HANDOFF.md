@@ -71,7 +71,7 @@ Follow-ups on the same branch (2026-01-01, all delegated to `coder`):
 Then, after the evaluator passes on #503 and #499, branch
 `codingdude/r118-followups` (2026-01-01):
 
-- #503: a serial run (`PYTEST_WORKERS=0`) of 2,511 tests on `3821da8` gave the
+- #503: a serial run (`PYTEST_WORKERS=0`) of 2,511 tests on branch codingdude/r118-followups gave the
   same counts as the 4-worker run (2,510 passed, 1 skipped; 1,197 s vs 519 s).
   It also exposed two gate tests that read the ambient `PYTEST_WORKERS` while
   pinning the default; they now pass an explicit empty env.
