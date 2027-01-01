@@ -730,7 +730,7 @@ def build_execution_toolset(
         return active[-1]
 
     async def _evaluate(trigger: str, step_index: int | None = None,
-                        ticket_id: int | None = None) -> dict:
+                        ticket_id: int | None = None, copy: str = '') -> dict:
         """One evaluator pass on the active attempt: capped, and never fails
         the calling tool."""
         attempt_id = _attempt()
@@ -750,6 +750,10 @@ def build_execution_toolset(
             return store.ticket_evaluations(attempt_id)[-1]
         ticket_id = ticket_id if ticket_id is not None else _ticket_id_of(attempt_id)
         try:
+            if copy:
+                return await evaluator.evaluate(
+                    ticket_id, attempt_id, trigger=trigger, step_index=step_index,
+                    copy=copy)
             return await evaluator.evaluate(
                 ticket_id, attempt_id, trigger=trigger, step_index=step_index)
         except Exception as exc:  # noqa: BLE001 - evaluation never kills the tool
@@ -760,11 +764,11 @@ def build_execution_toolset(
             return record
 
     async def _run_evaluation(trigger: str, step_index: int | None = None,
-                              ticket_id: int | None = None) -> str:
+                              ticket_id: int | None = None, copy: str = '') -> str:
         """`_evaluate`, as the agent reads it."""
         if evaluator is None:
             return '(evaluation skipped: no evaluator configured)'
-        record = await _evaluate(trigger, step_index, ticket_id)
+        record = await _evaluate(trigger, step_index, ticket_id, copy=copy)
         if record.get('verdict') == 'NEEDS_OPERATOR':
             return (f'NEEDS_OPERATOR: {record.get("summary")}.'
                     ' Stop looping and tell the user.')
