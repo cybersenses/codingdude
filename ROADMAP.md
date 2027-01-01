@@ -2431,6 +2431,14 @@ Tickets only. Nothing is built yet.
 - **#506** a worktree or branch copy outside the project folder is refused naming the project folder; agent-created sandbox copies are removed on the run exit path (success, abort, error); a crash leftover is listed on the next start and removed with `worktree_remove(name)` in one call. Tests: `tests/test_worktrees.py`, `tests/test_delegate_branch.py`, `tests/test_sandbox.py`.
 - **Project rule (user):** never run the full test suite on this PC — GitHub CI runs it once. Local gate is `gates.bat` with no arguments; `gates.bat --full` is not run here.
 
+**Fix round 2 (2026-01-02, same branch):**
+
+- **#506** clean-up compares a copy with the commit it was created from (`metadata['copied_from']`), not with `main`, so a copy cut from a `codingdude/...` branch is removed when it has no work of its own; `out_of_project_copy` tokenises quote-aware (a quoted path with spaces is one path, backslashes kept). Tests: `tests/test_sandbox.py`, `tests/test_shell_waste.py`.
+- **#514** the workers run of `gate_changed` arms the same watchdog as the full suite, and the test reads `gate_pytest.workers()` instead of pinning `4`. Tests: `tests/test_gate_changed.py`.
+- **#519** each delegation gets its own `RunUsage` and its own request budget of `max_requests`, also beside a sibling job; the spend is added to the run's accumulator, so the session's cost/token ceilings still bind. Tests: `tests/test_delegation_budget.py`.
+- **#520** a child's Windows text-mode shell write converted a LF file to CRLF and the diff came back whole-file; `_restore_base_endings` restores the base endings before the diff and the coding brief forbids shell writes. Tests: `tests/test_delegation_endings.py`.
+- **Project rule (user):** if the user's text already approves a push or merge, do not ask again (project note 34).
+
 **Built (2026-01-01, branch `codingdude/r116-503-499`):**
 
 - **a #503** — `tools/gate_pytest.py` runs a whole-suite run on 4 pytest-xdist workers (`PYTEST_WORKERS` overrides it, `0` = serial) and arms a `Watchdog` plugin: 30 s after the session finished (`GATE_LINGER_SECONDS`) it prints every live thread's stack to stderr, ends the leftover workers and exits with the recorded exit status. Collect-only node ids are identical under `-n 0` and `-n 4` (2532 collected now; 2482 when #503 was measured, same under both, no difference). Tests: `tests/test_gate_pytest.py`.

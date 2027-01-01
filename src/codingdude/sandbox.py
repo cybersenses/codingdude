@@ -383,7 +383,7 @@ def _iter_toolsets(toolsets):
         yield from _iter_toolsets(inner)
 
 
-def _copy_inspection(sandbox: Path) -> tuple[bool, str]:
+def _copy_inspection(sandbox: Path, base: str) -> tuple[bool, str]:
     """(safe, reason) — safe=True means the copy may be removed.
 
     Uninspectable copies are kept too."""
@@ -394,14 +394,15 @@ def _copy_inspection(sandbox: Path) -> tuple[bool, str]:
         return False, 'uninspectable'
     if status.stdout.strip():
         return False, 'uncommitted work'
-    for ref in ('main', 'origin/main'):
-        log = _git(sandbox, 'log', f'{ref}..HEAD', '--oneline')
-        if log.returncode == 0:
-            lines = log.stdout.strip().splitlines()
-            if lines:
-                return False, f'{len(lines)} unmerged commit(s)'
-            return True, ''
-    return False, 'uninspectable'
+    if not base:
+        return False, 'uninspectable'
+    log = _git(sandbox, 'log', f'{base}..HEAD', '--oneline')
+    if log.returncode != 0:
+        return False, 'uninspectable'
+    lines = log.stdout.strip().splitlines()
+    if lines:
+        return False, f'{len(lines)} commit(s)'
+    return True, ''
 
 
 def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
@@ -426,12 +427,15 @@ def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
         created = meta.get('created_copies')
         if not isinstance(created, list):
             continue
+        copied_from = meta.get('copied_from')
+        if not isinstance(copied_from, dict):
+            copied_from = {}
         for name in list(created):
             if name in seen:
                 continue
             seen.add(name)
             sandbox = workdir / WORKTREE_DIRNAME / name
-            safe, reason = _copy_inspection(sandbox)
+            safe, reason = _copy_inspection(sandbox, copied_from.get(name, ''))
             if safe:
                 remove_container(name)
                 remove_worktree(workdir, name)
@@ -447,6 +451,7 @@ def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
     the tier-1 prototype lifecycle on top of git worktrees."""
 
     created: list[str] = []
+    copied_from: dict[str, str] = {}
 
     def sandbox_path(name: str) -> Path:
         return workdir / WORKTREE_DIRNAME / name
@@ -458,6 +463,8 @@ def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
         result = await create_sandbox(workdir, name, tier)
         if result.startswith('sandbox ready') and name not in created:
             created.append(name)
+            base = _git(sandbox_path(name), 'rev-parse', 'HEAD')
+            copied_from[name] = base.stdout.strip() if base.returncode == 0 else ''
         return result
 
     async def sandbox_exec(name: str, command: str) -> str:
@@ -502,6 +509,6 @@ def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
 
     return FunctionToolset(
         [sandbox_create, sandbox_exec, sandbox_teardown, sandbox_promote],
-        metadata={'created_copies': created},
+        metadata={'created_copies': created, 'copied_from': copied_from},
     )
 

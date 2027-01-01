@@ -263,17 +263,53 @@ async def test_an_aborted_delegation_is_still_billed_and_traced(workdir, tmp_pat
 
 
 async def test_the_abort_message_names_the_limit_that_actually_fired(workdir):
-    """`child_usage_limits` takes the min of the delegation slice and the
-    session cap; blaming the delegation's 40 when the session's own limit bound
-    it sends the operator to the wrong setting."""
-    ctx = _ctx(requests=100, limits=UsageLimits(request_limit=101))
+    """`child_usage_limits` takes the min of the delegation's own budget and
+    the session cap; blaming the delegation's 40 when a tighter session limit
+    bound it sends the operator to the wrong setting."""
+    ctx = _ctx(requests=100, limits=UsageLimits(request_limit=10))
     toolset = build_delegation_toolset(
         workdir, _chatty(), session_id='s1',
         delegation_config=DelegationConfig(max_requests=40),
     )
     out = await _tool(toolset).function(ctx, task='loop')
-    assert 'session request limit of 101' in out
+    assert 'session request limit of 10' in out
     assert 'budget of 40' not in out
+
+
+async def test_a_session_limit_looser_than_the_budget_does_not_shrink_it(workdir):
+    """#519: the child has its own counter, so the session's leftover requests
+    no longer decide how many requests this delegation may make."""
+    ctx = _ctx(requests=100, limits=UsageLimits(request_limit=101))
+    toolset = build_delegation_toolset(
+        workdir, _chatty(), session_id='s1',
+        delegation_config=DelegationConfig(max_requests=3),
+    )
+    out = await _tool(toolset).function(ctx, task='loop')
+    assert 'delegation budget of 3' in out
+    assert 'session request limit' not in out
+    # and the run still pays for what the child spent
+    assert ctx.usage.requests == 103
+
+
+async def test_two_concurrent_delegations_each_get_their_own_requests(workdir):
+    """#519: two jobs in one turn share neither the counter nor the budget.
+
+    With one shared accumulator the first child to reach the limit aborted the
+    other as well, and the pair spent one budget between them."""
+    import asyncio
+
+    ctx = _ctx()
+    toolset = build_delegation_toolset(
+        workdir, _chatty(), session_id='s1',
+        delegation_config=DelegationConfig(max_requests=3),
+    )
+    tool = _tool(toolset).function
+    first, second = await asyncio.gather(
+        tool(ctx, task='one'), tool(ctx, task='two'))
+    assert 'delegation budget of 3' in first
+    assert 'delegation budget of 3' in second
+    # each child spent its own 3, and the run's accumulator holds both
+    assert ctx.usage.requests == 6
 
 
 async def test_the_abort_message_names_the_delegation_budget_when_it_binds(workdir):

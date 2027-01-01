@@ -110,6 +110,11 @@ def run(workdir: Path | None = None, pytest_main=None) -> int:
     argv = ['-q']
     if len(tests) > 5:
         argv += ['-n', gate_pytest.workers()]
+        argv += tests
+        if pytest_main is None:
+            import pytest
+            pytest_main = pytest.main
+        return int(pytest_main(argv, plugins=[gate_pytest.Watchdog(gate_pytest.linger_seconds())]))
     argv += tests
     if pytest_main is None:
         import pytest

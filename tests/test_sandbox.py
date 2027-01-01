@@ -174,7 +174,7 @@ async def test_cleanup_keeps_a_copy_with_unmerged_commits(repo):
     git(box, 'add', '-A')
     git(box, 'commit', '-m', 'feature')
     removed = cleanup_created_sandboxes([toolset], repo)
-    assert removed == ['feat, kept: 1 unmerged commit(s)']
+    assert removed == ['feat, kept: 1 commit(s)']
     assert (repo / '.codingdude-worktrees' / 'feat').exists()
 
 
@@ -188,6 +188,22 @@ async def test_cleanup_keeps_a_copy_with_uncommitted_work(repo):
     removed = cleanup_created_sandboxes([toolset], repo)
     assert removed == ['dirty, kept: uncommitted work']
     assert (repo / '.codingdude-worktrees' / 'dirty').exists()
+
+
+async def test_cleanup_removes_a_copy_cut_from_a_feature_branch(repo):
+    """A copy cut from a non-main branch (e.g. codingdude/feature) must be
+    removed: it has no commits of its own, so it is not kept as 'unmerged'."""
+    from codingdude.sandbox import cleanup_created_sandboxes
+
+    git(repo, 'checkout', '-b', 'codingdude/feature')
+    (repo / 'feature.txt').write_text('f')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-m', 'feature')
+    toolset = build_sandbox_toolset(repo, policy())
+    await toolset.tools['sandbox_create'].function(name='copy')
+    removed = cleanup_created_sandboxes([toolset], repo)
+    assert removed == ['copy, removed']
+    assert not (repo / '.codingdude-worktrees' / 'copy').exists()
 
 
 async def test_promote_is_gated(repo):

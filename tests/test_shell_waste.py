@@ -199,6 +199,48 @@ def test_a_clone_with_a_cd_outside_the_project_is_refused(tmp_path):
     assert str(tmp_path.resolve()) in str(caught.value)
 
 
+# --- rule: quoted paths with spaces are one token (R118) --------------------
+
+
+def test_a_quoted_worktree_add_outside_the_project_is_refused(tmp_path):
+    toolset = _shell_toolset(tmp_path)
+
+    with pytest.raises(ModelRetry) as caught:
+        _call(toolset, 'shell', command='git worktree add "G:/elsewhere/wt dir" -b b')
+
+    assert str(tmp_path.resolve()) in str(caught.value)
+
+
+def test_a_quoted_clone_outside_the_project_is_refused(tmp_path):
+    toolset = _shell_toolset(tmp_path)
+
+    with pytest.raises(ModelRetry) as caught:
+        _call(toolset, 'shell', command='git clone https://x/y "G:/elsewhere/repo dir"')
+
+    assert str(tmp_path.resolve()) in str(caught.value)
+
+
+def test_a_quoted_path_inside_the_project_is_allowed(tmp_path, monkeypatch):
+    async def fake_run_captured(argv, **kwargs):
+        return Captured(code=0, stdout='ok', stderr='')
+
+    monkeypatch.setattr(tools_mod, 'run_captured', fake_run_captured)
+    toolset = _shell_toolset(tmp_path)
+
+    answer = _call(toolset, 'shell', command=f'git clone https://x/y "{tmp_path}/y dir"')
+
+    assert 'exit code: 0' in answer
+
+
+def test_a_quoted_windows_path_keeps_its_backslashes(tmp_path):
+    toolset = _shell_toolset(tmp_path)
+
+    with pytest.raises(ModelRetry) as caught:
+        _call(toolset, 'shell', command='git worktree add "C:\\somewhere else\\repo" -b b')
+
+    assert "'C:\\\\somewhere else\\\\repo'" in str(caught.value)
+
+
 def test_the_shell_timeout_is_capped(tmp_path, monkeypatch):
     seen: list[int] = []
 
