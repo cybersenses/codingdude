@@ -36,7 +36,8 @@ import gate_pytest as gate  # noqa: E402 - after the sys.path insert by design
 
 
 def test_the_full_suite_runs_on_four_workers_by_default():
-    assert gate.gate_argv([]) == ["-q", "-n", "4"]
+    # The default pin must not read the ambient PYTEST_WORKERS override.
+    assert gate.gate_argv([], {}) == ["-q", "-n", "4"]
 
 
 def test_the_worker_count_honours_the_override():

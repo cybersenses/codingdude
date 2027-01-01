@@ -2435,6 +2435,8 @@ Tickets only. Nothing is built yet.
 - a `write=true` delegate refuses a branch or worktree that resolves to the session's own workdir, before any spend (`tests/test_delegate_branch.py`).
 - the memory-compactor loop test waits for the stubbed payload instead of the first archive row (the second CI flake, cause in code-design.md).
 
+- 2026-01-01 follow-up (branch `codingdude/r118-followups`): a serial run on the same tree (`3821da8`) reports the same counts as the 4-worker run (2,510 passed, 1 skipped; 1,197 s vs 519 s), and the two gate tests that pinned the default worker count now ignore the ambient `PYTEST_WORKERS`; `_resolve_copy` prefers a branch over a same-named worktree directory, and the copy/delegate-branch/consolidation-diff tests the evaluator asked for are added.
+
 **Tickets, in the order the user gave them (2026-12-31).** Logged, not built; each ticket carries its own "Done when" test. Checked first against the board and the open GitHub issues: no board ticket existed for any of them, so new ones were made and each names the GitHub issue it relates to.
 
 | | item | ticket |

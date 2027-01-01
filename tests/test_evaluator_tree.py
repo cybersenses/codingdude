@@ -126,7 +126,7 @@ async def test_empty_diff_refuses_before_model_spend(home, workdir):
 
 
 async def test_copy_grades_the_copy_and_names_it(home, workdir):
-    """evaluate(..., copy=<a second worktree path that holds the change>)
+    """evaluate(..., copy=<a branch whose worktree is not the session workdir>)
     grades that copy: the prompt carries the copy's diff line, and
     graded_workdir is the copy's path."""
     from codingdude.evaluator import WorkEvaluator
@@ -135,7 +135,8 @@ async def test_copy_grades_the_copy_and_names_it(home, workdir):
     tid = _ticket(home, workdir)
     attempt = store.claim(tid, 's1', plan_steps=['step'])
     _init_repo(workdir)
-    _git(workdir, 'checkout', '-b', 'feature')
+    # A branch, not checked out here: branch_worktree gives it its own tree.
+    _git(workdir, 'branch', 'feature')
     worktree_path = branch_worktree(workdir, 'feature')
     (worktree_path / 'README.md').write_text(
         '# demo\nhello world\nCOPY-MARKER\n')
@@ -158,9 +159,10 @@ async def test_copy_grades_the_copy_and_names_it(home, workdir):
         model=scripted(fn), db_session='s1',
     )
     record = await evaluator.evaluate(
-        tid, attempt['id'], trigger='release', copy=str(worktree_path))
+        tid, attempt['id'], trigger='release', copy='feature')
     assert record['verdict'] == 'PASS'
     assert record['graded_workdir'] == str(worktree_path)
+    assert record['graded_workdir'] != str(workdir)
     assert record['graded_commit'] == _git(worktree_path, 'rev-parse', 'HEAD')
     assert 'COPY-MARKER' in seen['prompt']
 

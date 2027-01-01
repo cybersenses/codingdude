@@ -38,6 +38,18 @@ Follow-ups on the same branch (2026-01-01, all delegated to `coder`):
   written last: the poll now waits for the stubbed payload (both assertions
   unchanged). That was the second CI flake.
 
+Then, after the evaluator passes on #503 and #499, branch
+`codingdude/r118-followups` (2026-01-01):
+
+- #503: a serial run (`PYTEST_WORKERS=0`) of 2,511 tests on `3821da8` gave the
+  same counts as the 4-worker run (2,510 passed, 1 skipped; 1,197 s vs 519 s).
+  It also exposed two gate tests that read the ambient `PYTEST_WORKERS` while
+  pinning the default; they now pass an explicit empty env.
+- #499: `_resolve_copy` prefers the branch over a same-named worktree
+  directory; the copy-grading test grades a genuinely separate worktree; the
+  delegate-on-branch end-to-end test and the consolidation assembled-diff
+  tests are added (`tests/test_delegate_branch_edit.py`,
+  `tests/test_evaluator_copy_resolution.py`, `tests/test_consolidation.py`).
 Models for this work: main, architect, designer, evaluator = DeepSeek
 (`deepseek-flash`); coder, debugger, researcher = `fermion:neutrino-2`. The
 development work of this branch was done by delegated coders: `delegate` with

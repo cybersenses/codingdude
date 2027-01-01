@@ -4222,7 +4222,7 @@ was running across an edit is neither remembered nor joined. Two tests in
 and a read straddling an edit is not remembered. `_end_tree` in
 `src/codingdude/tools.py` lost a second copy of its body that sat after the return.
 
-## R116 - the full suite in parallel (#503)
+## R118 - the full suite in parallel (#503)
 
 The gate ran pytest serially: the last recorded full run on main took 1,123 s
 (18:43, 2,465 passed). One runner now owns the invocation:
@@ -4293,3 +4293,30 @@ in one transaction per message, and the assertion reads the oldest message
 between. The poll now waits for the stubbed payload itself; both assertions are
 unchanged. Proven with a slow `compact_message` monkeypatch: the old poll fails
 on the payload assertion, the new poll passes.
+
+Recorded baseline, same tree (`3821da8`, 2,511 tests): 4 workers - 2,510 passed,
+1 skipped in 518.6 s; serial (`PYTEST_WORKERS=0`) - 2,510 passed, 1 skipped in
+1197.2 s. Same counts both ways. The earlier 2,482-node collect figure predates
+tests added on this branch; on `7c26cfe` the collected set is 2,507 and the
+reported total is 2,507 (CI: 2,504 passed + 3 skipped, where docker and node are
+absent; locally 1 skipped).
+
+Two gate tests asserted the DEFAULT worker count by calling `gate_argv([])`,
+which reads the ambient environment: with `PYTEST_WORKERS=0` exported (the
+serial run above) both failed. They now pass an explicit empty env; production
+code was already right (`DEFAULT_WORKERS = '4'`).
+
+## R118 - the evaluator's copy and the consolidation diff (#499 follow-ups)
+
+`WorkEvaluator._resolve_copy` tried an existing worktree directory before a
+branch, so a branch name equal to `.codingdude-worktrees/<name>` graded the
+directory's branch instead. An absolute path still names a worktree; otherwise
+the branch wins when the ref exists. `test_copy_grades_the_copy_and_names_it` was
+tautological (it checked out the branch in the session workdir, so the copy WAS
+the session workdir); it now grades a branch whose worktree is a separate tree,
+and `tests/test_evaluator_copy_resolution.py` pins the collision.
+`tests/test_delegate_branch_edit.py` is the end-to-end case the ticket asked
+for: a child on branch `feature` edits a file that exists only on that branch
+and the envelope names the branch. `tests/test_consolidation.py` pins that the
+assembled diff reaches the consolidation grader inside `_DIFF_CAP` and that an
+empty assembled diff is refused without spend.

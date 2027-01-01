@@ -111,7 +111,8 @@ def test_local_gate_and_ci_run_the_same_pytest_runner() -> None:
             f"{name} restates the worker count instead of PYTEST_WORKERS")
 
     assert gate_pytest.DEFAULT_WORKERS == "4"
-    assert gate_pytest.gate_argv([]) == ["-q", "-n", "4"]
+    # The default pin must not read the ambient PYTEST_WORKERS override.
+    assert gate_pytest.gate_argv([], {}) == ["-q", "-n", "4"]
 
 
 def test_no_live_doc_states_a_different_worker_count() -> None:
