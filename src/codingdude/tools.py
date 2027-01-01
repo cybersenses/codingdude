@@ -1733,13 +1733,20 @@ def build_delegation_toolset(
                        acceptance: str = '',
                        partition: str = '',
                        forbidden: list[str] | None = None,
-                       evidence_required: list[str] | None = None) -> str:
+                       evidence_required: list[str] | None = None,
+                       branch: str = '',
+                       worktree: str = '') -> str:
         '''Delegate a task to a subagent on the configured subagent model.
 
         write=false: read-only research. write=true: a coding task in its own
         git worktree whose diff comes back for review - it must name
         files_in_scope (or state the partition its boundary derives from), and
-        acceptance is the command that proves the work.'''
+        acceptance is the command that proves the work.
+
+        `branch` runs the child in a worktree holding that existing branch and
+        leaves it there; `worktree` runs it in that existing worktree (a name
+        under .codingdude-worktrees/ or an absolute path) and leaves it there;
+        neither makes a fresh worktree and tears it down as before.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal(task, function)
         delegation_id, before = _new_delegation_id(), _usage_totals(ctx.usage)
@@ -1750,7 +1757,7 @@ def build_delegation_toolset(
                 ctx.usage, ctx.usage_limits, delegation_id, task,
                 write=write, function=function, files_in_scope=files_in_scope,
                 acceptance=acceptance, partition=partition, forbidden=forbidden,
-                evidence_required=evidence_required)
+                evidence_required=evidence_required, branch=branch, worktree=worktree)
         except ModelRetry:
             raise  # refused before it ran: the agent is asked to correct itself
         except Exception as exc:
@@ -1782,6 +1789,8 @@ def build_delegation_toolset(
         partition: str = '',
         forbidden: list[str] | None = None,
         evidence_required: list[str] | None = None,
+        branch: str = '',
+        worktree: str = '',
         bill: bool = True,
         fanned_out: bool = False,
     ) -> tuple[str, DelegationResult]:
@@ -1853,10 +1862,33 @@ def build_delegation_toolset(
                 '(the derivation of the boundary). An unbounded coding brief '
                 'is how a fan-out produces a diff nobody asked for.'
             )
+        from contextlib import contextmanager
+
+        from .worktrees import WorktreeError, branch_worktree, existing_worktree
+
+        @contextmanager
+        def _kept(path: Path):
+            yield path, True
+
         sandbox_name = 'delegation-' + uuid.uuid4().hex[:8]
-        # No git history or a name clash leaves the child unisolated, said so.
-        with delegation_worktree(workdir, sandbox_name) as (
-                agent_workdir, isolated):
+        named_branch = ''
+        if worktree:
+            try:
+                copy_cm = _kept(existing_worktree(workdir, worktree))
+            except WorktreeError as exc:
+                return _refusal(str(exc))
+        elif branch:
+            try:
+                copy_cm = _kept(branch_worktree(workdir, branch))
+                named_branch = branch
+            except WorktreeError as exc:
+                return _refusal(str(exc))
+        else:
+            # No git history or a name clash leaves the child unisolated, said so.
+            copy_cm = delegation_worktree(workdir, sandbox_name)
+        with copy_cm as (agent_workdir, isolated):
+            copy_label = (f'branch {named_branch} at {agent_workdir}'
+                          if named_branch else f'worktree {agent_workdir}')
             base_sha = await _head_sha(agent_workdir) if isolated else 'HEAD'
             if write and isolated:
                 # best-effort: exec falls back to PATH. Off the loop, so the
@@ -2107,6 +2139,7 @@ def build_delegation_toolset(
                     'cost_usd': spent.cost,
                 },
                 reason=reason,
+                tree=copy_label,
                 # DE-2: the brief's boundary is what makes a scope violation
                 # checkable; a research delegation declares no scope, so only
                 # the coding path passes one.
