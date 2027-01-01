@@ -58,8 +58,12 @@ jobs:
         with:
           path: ~\AppData\Local\tree-sitter-language-pack
           key: tree-sitter-lang-pack-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+      # #503: the same runner the local gate uses; PYTEST_WORKERS (a repo
+      # variable) overrides the 4-worker default declared in that file.
       - name: Tests
-        run: uv run pytest -q
+        env:
+          PYTEST_WORKERS: ${{ vars.PYTEST_WORKERS }}
+        run: uv run python tools/gate_pytest.py
 
   # Required check: frontend gates (CI previously did not cover frontend/.
   # Job name is a required status check — do not rename casually.

@@ -80,3 +80,23 @@ def test_pytest_is_bounded_so_one_hang_cannot_burn_the_job_cap() -> None:
 
     dev = " ".join(pyproject["dependency-groups"]["dev"])
     assert "pytest-timeout" in dev, "pytest-timeout is not declared, so the setting is inert"
+    assert "pytest-xdist" in dev, "pytest-xdist is not declared, so -n has nothing to run on"
+
+
+def test_local_gate_and_ci_run_the_same_pytest_runner() -> None:
+    """#503: one runner, one worker count, both gates.
+
+    The count is `DEFAULT_WORKERS` in the runner and `PYTEST_WORKERS` is the
+    override; restating either number in gates.bat or ci.yml is the drift this
+    pins out.
+    """
+    local = (ROOT / "gates.bat").read_text(encoding="utf-8")
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    for name, text in (("gates.bat", local), ("ci.yml", ci)):
+        assert "gate_pytest.py" in text, f"{name} does not run the gate pytest runner"
+        assert "PYTEST_WORKERS" in text, f"{name} ignores the PYTEST_WORKERS setting"
+        assert not re.search(r"-n\s+\d", text), (
+            f"{name} restates the worker count instead of PYTEST_WORKERS")
+
+    runner = (ROOT / "tools" / "gate_pytest.py").read_text(encoding="utf-8")
+    assert "DEFAULT_WORKERS = '4'" in runner, "the 4-worker default is not in the runner"

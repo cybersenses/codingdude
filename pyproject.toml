@@ -55,6 +55,8 @@ codingdude = "codingdude.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    # #503: the gate runs the full suite on 4 workers (tools/gate_pytest.py).
+    "pytest-xdist>=3.8",
     "pytest-asyncio>=0.24",
     "mypy>=1.13",
     "httpx>=0.28.1",

@@ -31,6 +31,11 @@ said `src tests tools`, and CI said `src tests bench.py`, so a `bench.py` edit
 passed every local gate and failed CI. `tests/test_gates_parity.py` now pins
 the target set and fails if any of these files restates it differently.
 
+The full suite runs on 4 worker processes (pytest-xdist); `PYTEST_WORKERS` — or
+the GitHub repository variable of the same name — changes that number. Named
+paths run serially in one process: `gates.bat tests/test_x.py` spawns no
+workers.
+
 Iterate with `gates.bat <changed tests>`; keep the full suite for the pre-push
 check or leave it to CI, which runs the identical commands. Every test carries
 a 180s bound, so a wedged test names itself in three minutes instead of
