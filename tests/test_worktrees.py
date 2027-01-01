@@ -248,3 +248,54 @@ def test_branch_worktree_unknown_branch_raises(repo):
 
     with pytest.raises(WorktreeError, match='unknown-branch'):
         branch_worktree(repo, 'unknown-branch')
+
+
+def _worktree_list(repo):
+    return subprocess.run(  # nosec B603 B607 - fixed argv, test repo only
+        ['git', 'worktree', 'list'], cwd=repo,
+        capture_output=True, text=True).stdout
+
+
+def test_a_worktree_outside_the_project_folder_is_refused(repo, tmp_path):
+    from codingdude.worktrees import WorktreeError, existing_worktree
+
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    before = _worktree_list(repo)
+    with pytest.raises(WorktreeError, match='project folder'):
+        existing_worktree(repo, str(outside))
+    assert _worktree_list(repo) == before
+
+
+def test_a_branch_checked_out_outside_the_project_folder_is_refused(repo, tmp_path):
+    from codingdude.worktrees import WorktreeError, branch_worktree
+
+    outside = tmp_path / 'outside-branch'
+    git(repo, 'worktree', 'add', str(outside), '-b', 'outside')
+    with pytest.raises(WorktreeError, match='project folder'):
+        branch_worktree(repo, 'outside')
+
+
+async def test_leftover_copy_is_listed_and_removed_in_one_call(repo):
+    from codingdude.worktrees import leftover_worktrees
+
+    toolset = build_worktree_toolset(repo)
+    await toolset.tools['worktree_create'].function(name='crashed')
+    assert 'crashed' in leftover_worktrees(repo)
+    result = await toolset.tools['worktree_remove'].function(name='crashed')
+    assert 'removed' in result
+    assert 'crashed' not in leftover_worktrees(repo)
+    assert 'crashed' not in _worktree_list(repo)
+    assert not (repo / '.codingdude-worktrees' / 'crashed').exists()
+
+
+def test_leftover_copies_are_named_for_the_next_start(repo):
+    from codingdude.kickoff import leftover_copies_block
+    from codingdude.worktrees import create_worktree, leftover_worktrees
+
+    create_worktree(repo, 'left-by-crash')
+    copies = leftover_worktrees(repo)
+    assert copies == ['left-by-crash']
+    block = leftover_copies_block(copies)
+    assert 'left-by-crash' in block and 'worktree_remove' in block
+    assert leftover_copies_block([]) == ''

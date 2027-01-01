@@ -34,6 +34,7 @@ import os
 import sys
 import threading
 import traceback
+from collections.abc import Sequence
 
 DEFAULT_WORKERS = '4'
 WORKERS_ENV = 'PYTEST_WORKERS'
@@ -58,12 +59,33 @@ def workers(env: dict[str, str] | None = None) -> str:
     return value
 
 
+FULL_FLAG = '--full'
+
+
+def parse_gate_args(args: Sequence[str]) -> tuple[bool, list[str]]:
+    """(is a whole-suite run, pytest args left after dropping --full).
+
+    A whole-suite run is no arguments, or an explicit `--full`; the flag lets
+    `-k` / `--lf` ride along without being mistaken for a named-file run.
+    """
+    rest = list(args)
+    full = FULL_FLAG in rest
+    if full:
+        rest.remove(FULL_FLAG)
+    return (full or not args), rest
+
+
 def gate_argv(args: list[str], env: dict[str, str] | None = None) -> list[str]:
-    """pytest argv for `args`: `-n <workers>` only for the whole suite."""
+    """pytest argv for `args`: `-n <workers>` only for the whole suite.
+
+    `--full -k expr` is still the whole suite: the options select tests inside
+    it, they do not turn off the workers.
+    """
+    full, rest = parse_gate_args(args)
     argv = ['-q']
-    if not args:
+    if full:
         argv += ['-n', workers(env)]
-    return argv + list(args)
+    return argv + rest
 
 
 def linger_seconds(env: dict[str, str] | None = None) -> float:
@@ -139,7 +161,8 @@ class Watchdog:
 
 def arm_watchdog(args: list[str], env: dict[str, str] | None = None):
     """The watchdog for the whole-suite run; None for named test files."""
-    if args:
+    full, _rest = parse_gate_args(args)
+    if not full:
         return None
     return Watchdog(linger_seconds(env))
 
@@ -153,9 +176,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     import pytest
 
-    if args:
-        return int(pytest.main(gate))
     watchdog = arm_watchdog(args)
+    if watchdog is None:
+        return int(pytest.main(gate))
     return int(pytest.main(gate, plugins=[watchdog]))
 
 

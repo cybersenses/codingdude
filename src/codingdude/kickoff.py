@@ -103,12 +103,35 @@ def compose_first_prompt(prompt: str, kickoff: str) -> str:
     return kickoff + KICKOFF_SEPARATOR + prompt
 
 
+def leftover_copies_block(copies: list[str]) -> str:
+    """Render worktrees a crash left behind, and how to remove one (#506).
+
+    Empty when there is nothing left over, so ordinary first turns stay
+    byte-identical to before. `worktree_remove(name)` is the one call.
+    """
+    if not copies:
+        return ''
+    lines = [
+        '## Leftover copies',
+        '',
+        'Worktrees left behind by a crash in this workdir:',
+        '',
+    ]
+    lines += [f'- {name}' for name in copies]
+    lines += [
+        '',
+        'Remove one with worktree_remove(name) - the worktree and its branch'
+        ' go in one call.',
+    ]
+    return '\n'.join(lines)
+
+
 def interrupted_claims_block(claims: list[dict]) -> str:
     """Render ExecutionStore.interrupted() rows for the first turn (DE-4).
 
     The replacement session learns which tickets died mid-run and that
     claim_ticket takes over with the prior steps, evidence, and waivers
-    inherited — resume, not re-derivation. '' when there is nothing to
+    inherited - resume, not re-derivation. '' when there is nothing to
     resume, so ordinary first turns are byte-identical to before."""
     if not claims:
         return ''
@@ -122,16 +145,16 @@ def interrupted_claims_block(claims: list[dict]) -> str:
         nxt = (
             f"continue at step {c['next_step_index']}"
             if c['next_step_index'] is not None
-            else 'all planned steps done — verify and release'
+            else 'all planned steps done - verify and release'
         )
         lines.append(
-            f"- ticket #{c['ticket_id']} — attempt #{c['attempt_id']} by dead"
+            f"- ticket #{c['ticket_id']} - attempt #{c['attempt_id']} by dead"
             f" session {c['session_id']} (run {c['run_status']}),"
             f" {c['done_count']} step(s) done; {nxt}."
         )
     lines += [
         '',
-        'To resume: claim_ticket(ticket_id) — the takeover inherits the',
+        'To resume: claim_ticket(ticket_id) - the takeover inherits the',
         'prior steps, evidence, and waivers; then get_resume_state and',
         'continue at the first non-done step.',
     ]

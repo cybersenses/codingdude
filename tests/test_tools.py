@@ -218,6 +218,51 @@ def test_read_file_reports_bytes_verbatim(tmp_path):
     assert '\r\n' in out
 
 
+def test_read_file_small_full_read_is_verbatim(tmp_path):
+    f = tmp_path / 'small.py'
+    f.write_bytes(b'a = 1\nb = 2\n')
+    assert _tool(tmp_path, 'read_file')('small.py') == 'a = 1\nb = 2\n'
+
+
+def test_read_file_line_range_reports_total_and_omissions(tmp_path):
+    f = tmp_path / 'five.py'
+    f.write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
+    out = _tool(tmp_path, 'read_file')('five.py', start_line=2, end_line=3)
+    assert out.startswith('[read_file: lines 2-3 of 5 (1 before, 2 after omitted)]\n')
+    assert 'two\nthree\n' in out
+    assert 'one' not in out and 'four' not in out
+
+
+def test_read_file_start_line_alone_reads_to_the_end(tmp_path):
+    f = tmp_path / 'four.py'
+    f.write_bytes(b'a\nb\nc\nd\n')
+    out = _tool(tmp_path, 'read_file')('four.py', start_line=3)
+    assert 'lines 3-4 of 4 (2 before, 0 after omitted)' in out
+    assert 'c\nd\n' in out and 'a\n' not in out
+
+
+def test_read_file_refuses_a_backwards_or_zero_range(tmp_path):
+    import pytest
+    from pydantic_ai import ModelRetry
+
+    f = tmp_path / 'x.py'
+    f.write_bytes(b'a\nb\n')
+    with pytest.raises(ModelRetry):
+        _tool(tmp_path, 'read_file')('x.py', start_line=0)
+    with pytest.raises(ModelRetry):
+        _tool(tmp_path, 'read_file')('x.py', start_line=3, end_line=2)
+
+
+def test_read_file_says_when_the_byte_cap_omits_lines(tmp_path):
+    from codingdude.tools import MAX_READ_BYTES
+
+    f = tmp_path / 'big.py'
+    lines = b'x = 1\n' * ((MAX_READ_BYTES // 6) + 50)
+    f.write_bytes(lines)
+    out = _tool(tmp_path, 'read_file')('big.py')
+    assert 'truncated at' in out and 'lines omitted' in out
+
+
 def test_edit_refuses_stale_file(tmp_path):
     """An external change since last observation must abort the edit (R12 #3)."""
     import pytest

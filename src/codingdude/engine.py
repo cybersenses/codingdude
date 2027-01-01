@@ -1057,6 +1057,13 @@ class Engine:
             self._failover_sink = None
             if lane is not None:
                 await lane.cleanup()
+            # #506: the sandbox copies the agent created in this task are
+            # removed on the exit path, abort and error included.
+            spec = locals().get('agent_spec')
+            if spec is not None:
+                from .sandbox import cleanup_created_sandboxes
+
+                cleanup_created_sandboxes(spec.toolsets, workdir)
 
         self._failover_sink = traced  # the repair turns are still this run
         try:
@@ -1540,6 +1547,7 @@ class Engine:
                 compose_first_prompt,
                 interrupted_claims_block,
                 kickoff_block,
+                leftover_copies_block,
             )
 
             mode, kick = kickoff_block(workdir)
@@ -1547,10 +1555,17 @@ class Engine:
             # turn too, so the replacement session can resume instead of
             # re-deriving. Empty when nothing is interruptible.
             from .execution import ExecutionStore
+            from .worktrees import leftover_worktrees
 
             claims = ExecutionStore(self._db, str(workdir)).interrupted()
             if claims:
                 block = interrupted_claims_block(claims)
+                kick = f'{kick}\n\n{block}' if kick else _headered(block)
+            # #506: a copy a crash left behind is listed at the next start,
+            # removable in one call (`worktree_remove`).
+            copies = leftover_worktrees(workdir)
+            if copies:
+                block = leftover_copies_block(copies)
                 kick = f'{kick}\n\n{block}' if kick else _headered(block)
             if kick:
                 prompt = compose_first_prompt(prompt, kick)

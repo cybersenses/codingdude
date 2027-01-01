@@ -1,0 +1,101 @@
+# CodingDude - a personal coding agent.
+# Copyright (C) 2025 Cyberflex (https://www.cyberflex.io)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""The cheap local gate: changed files -> their covering tests (#496)."""
+from __future__ import annotations
+
+import shutil
+import subprocess  # nosec B404 - test fixture spawns git only, argv list
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+import gate_changed  # noqa: E402 - after the sys.path insert by design
+
+
+def _git(workdir: Path, *args: str) -> None:
+    git = shutil.which("git") or "git"
+    subprocess.run(  # nosec B603 B607 - fixed argv, test repo only
+        [git, *args], cwd=workdir, capture_output=True, check=True,
+        env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+             "PATH": __import__("os").environ["PATH"]})
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@t")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "alpha.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "src" / "beta.py").write_text("B = 1\n", encoding="utf-8")
+    (repo / "tests" / "test_alpha.py").write_text(
+        "from src.alpha import A\n\ndef test_a():\n    assert A == 1\n",
+        encoding="utf-8")
+    (repo / "tests" / "test_beta.py").write_text(
+        "from src.beta import B\n\ndef test_b():\n    assert B == 1\n",
+        encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def test_changed_files_reports_modified_and_untracked_not_deleted(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    (repo / "src" / "new.py").write_text("N = 1\n", encoding="utf-8")
+    (repo / "src" / "beta.py").unlink()
+    assert gate_changed.changed_files(repo) == ["src/alpha.py", "src/new.py"]
+
+
+def test_changed_files_includes_committed_branch_changes(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "src" / "alpha.py").write_text("A = 3\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "change alpha")
+    assert gate_changed.changed_files(repo) == ["src/alpha.py"]
+
+
+def test_related_tests_are_only_the_covering_files(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    changed = gate_changed.changed_files(repo)
+    tests = gate_changed.related_tests(repo, changed)
+    assert tests == ["tests/test_alpha.py"]
+
+
+def test_run_calls_pytest_with_the_covering_files(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "src" / "beta.py").write_text("B = 2\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_pytest(argv):
+        seen.append(list(argv))
+        return 0
+
+    assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
+    assert seen == [["-q", "tests/test_beta.py"]]
+
+
+def test_run_with_no_changes_runs_nothing(tmp_path):
+    repo = _repo(tmp_path)
+    seen: list[list[str]] = []
+    assert gate_changed.run(repo, pytest_main=seen.append) == 0
+    assert seen == []

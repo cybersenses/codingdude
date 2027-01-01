@@ -50,6 +50,22 @@ class WorktreeError(Exception):
     pass
 
 
+def _inside_project(workdir: Path, path: Path) -> bool:
+    try:
+        path.resolve().relative_to(workdir.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _refuse_outside(workdir: Path, path: Path) -> None:
+    if not _inside_project(workdir, path):
+        raise WorktreeError(
+            f'{path} is outside the project folder {workdir.resolve()}; '
+            'code copies must stay inside the project folder '
+            f'({WORKTREE_DIRNAME}/)')
+
+
 def _uncommitted(workdir: Path) -> str | None:
     """A commit on no branch holding the tree as it is now, or None when it is
     just `HEAD`. Neither the user's index nor any of their branches changes."""
@@ -124,8 +140,10 @@ def _worktree_name(branch: str) -> str:
 
 def existing_worktree(workdir: Path, target: str) -> Path:
     """An existing worktree by name (`.codingdude-worktrees/<name>`) or by
-    absolute path. Raises WorktreeError naming what was missing."""
+    absolute path. Raises WorktreeError naming what was missing, and refuses a
+    path outside the project folder before anything is created."""
     path = Path(target) if Path(target).is_absolute() else workdir / WORKTREE_DIRNAME / target
+    _refuse_outside(workdir, path)
     if not path.is_dir():
         raise WorktreeError(f'worktree not found: {path}')
     if not (path / '.git').exists():
@@ -137,7 +155,7 @@ def branch_worktree(workdir: Path, branch: str) -> Path:
     """A worktree holding `branch`: reused when the branch is already checked
     out in a worktree, else created under .codingdude-worktrees/<name> with
     `git worktree add <path> <branch>`. Raises WorktreeError when the branch
-    does not exist."""
+    does not exist or is checked out outside the project folder."""
     ref = f'refs/heads/{branch}'
     if not _git(workdir, 'rev-parse', '--verify', '--quiet', ref, check=False):
         raise WorktreeError(f'branch does not exist: {branch}')
@@ -151,10 +169,35 @@ def branch_worktree(workdir: Path, branch: str) -> Path:
             elif line.startswith('branch '):
                 branch_ref = line.removeprefix('branch ')
         if branch_ref == ref and path is not None:
+            _refuse_outside(workdir, path)
             return path
     path = workdir / WORKTREE_DIRNAME / _worktree_name(branch)
+    _refuse_outside(workdir, path)
     _git(workdir, 'worktree', 'add', str(path), branch)
     return path
+
+
+def leftover_worktrees(workdir: Path) -> list[str]:
+    """Names of worktrees under `.codingdude-worktrees/` still in git's list.
+
+    A crash can leave a copy behind; the next start lists these names and
+    `worktree_remove(name)` removes one in a single call.
+    """
+    out = _git(workdir, 'worktree', 'list', '--porcelain', check=False)
+    root = (workdir / WORKTREE_DIRNAME).resolve()
+    names: list[str] = []
+    for block in out.split('\n\n'):
+        for line in block.splitlines():
+            if not line.startswith('worktree '):
+                continue
+            path = Path(line.removeprefix('worktree ')).resolve()
+            try:
+                rel = path.relative_to(root)
+            except ValueError:
+                continue
+            if rel.parts and path.is_dir():
+                names.append(rel.parts[0])
+    return sorted(set(names))
 
 
 @contextmanager
@@ -178,9 +221,9 @@ def delegation_worktree(workdir: Path, name: str) -> Iterator[tuple[Path, bool]]
 
 
 def build_worktree_toolset(workdir: Path, approvals=None) -> FunctionToolset:
-    """`worktree_create` / `worktree_list` / `worktree_merge`: the isolation
-    lifecycle. merge runs `git merge` in the MAIN checkout — gated like other
-    mutations of the main tree."""
+    """`worktree_create` / `worktree_list` / `worktree_remove` / `worktree_merge`:
+    the isolation lifecycle. merge runs `git merge` in the MAIN checkout — gated
+    like other mutations of the main tree."""
 
     async def worktree_create(name: str) -> str:
         """Create `.codingdude-worktrees/<name>` on branch `codingdude/<name>`
@@ -211,6 +254,24 @@ def build_worktree_toolset(workdir: Path, approvals=None) -> FunctionToolset:
                     out.append(line.removeprefix('worktree '))
         return '\n'.join(out) or '(none)'
 
+    async def worktree_remove(name: str) -> str:
+        """Remove `.codingdude-worktrees/<name>` and its branch in one call
+        (gated like create; the one call for a copy a crash left behind)."""
+        if approvals is not None:
+            from .approvals import DENIED, NEEDS_GATE
+            from .tools import _resolve_gate
+
+            command = f'git worktree remove {name}'
+            decision = approvals.decide(command)
+            if decision in (NEEDS_GATE, DENIED):
+                await _resolve_gate(approvals, command, always=decision == DENIED)
+        path = workdir / WORKTREE_DIRNAME / name
+        _refuse_outside(workdir, path)
+        if not path.exists():
+            return f'error: worktree not found: {name}'
+        remove_worktree(workdir, name)
+        return f'worktree {name} removed'
+
     async def worktree_merge(name: str) -> str:
         """Merge `codingdude/<name>` into the current branch of the main
         checkout (gated like other main-tree mutations)."""
@@ -239,4 +300,5 @@ def build_worktree_toolset(workdir: Path, approvals=None) -> FunctionToolset:
         summary = f'exit {code}\n{out}' if out else f'exit {code}'
         return summary
 
-    return FunctionToolset([worktree_create, worktree_merge, worktree_list])
+    return FunctionToolset([
+        worktree_create, worktree_merge, worktree_list, worktree_remove])

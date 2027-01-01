@@ -2421,11 +2421,19 @@ Tickets only. Nothing is built yet.
 **Tickets only.** Nothing is built yet.
 
 ## R118 — The remaining fleet work the user listed on 2026-12-31: a parallel suite, session copies and messages, the short route, a remembered green run, package briefs, per-ticket cost, splitting big files
-**Status:** in_progress — a and b built on branch `codingdude/r116-503-499`
+**Status:** in_progress — a and b built on branch `codingdude/r116-503-499`; #506, #512, #513, #514 on branch `codingdude/r118-506-edit-read-gate`
+
+**Built (2026-01-01, branch `codingdude/r118-506-edit-read-gate`):**
+
+- **#512** `edit_file` keeps every line ending outside the edited lines, also in a mixed-ending file; new lines take the ending of the lines around them (`editmatch._restore_endings`, `adapt_newlines`, `anchor_ending`). Tests: `tests/test_editmatch.py`.
+- **#513** `read_file(path, start_line=None, end_line=None)` returns the 1-based inclusive range, names the total line count and says what was omitted (range or byte cap). Tests: `tests/test_tools.py`.
+- **#514** `gates.bat` with no arguments runs ruff, mypy and the covering tests of the changed files via the #496 check (`tools/gate_changed.py`); `gates.bat --full` runs the whole suite and `--full` keeps `-n` workers and the watchdog under options such as `-k` or `--lf`. Tests: `tests/test_gate_changed.py`, `tests/test_gate_pytest.py`, `tests/test_gates_parity.py`.
+- **#506** a worktree or branch copy outside the project folder is refused naming the project folder; agent-created sandbox copies are removed on the run exit path (success, abort, error); a crash leftover is listed on the next start and removed with `worktree_remove(name)` in one call. Tests: `tests/test_worktrees.py`, `tests/test_delegate_branch.py`, `tests/test_sandbox.py`.
+- **Project rule (user):** never run the full test suite on this PC — GitHub CI runs it once. Local gate is `gates.bat` with no arguments; `gates.bat --full` is not run here.
 
 **Built (2026-01-01, branch `codingdude/r116-503-499`):**
 
-- **a #503** — `tools/gate_pytest.py` runs a whole-suite run on 4 pytest-xdist workers (`PYTEST_WORKERS` overrides it, `0` = serial) and arms a `Watchdog` plugin: 30 s after the session finished (`GATE_LINGER_SECONDS`) it prints every live thread's stack to stderr, ends the leftover workers and exits with the recorded exit status. Collect-only node ids are identical under `-n 0` and `-n 4` (2482 each, no difference). Tests: `tests/test_gate_pytest.py`.
+- **a #503** — `tools/gate_pytest.py` runs a whole-suite run on 4 pytest-xdist workers (`PYTEST_WORKERS` overrides it, `0` = serial) and arms a `Watchdog` plugin: 30 s after the session finished (`GATE_LINGER_SECONDS`) it prints every live thread's stack to stderr, ends the leftover workers and exits with the recorded exit status. Collect-only node ids are identical under `-n 0` and `-n 4` (2532 collected now; 2482 when #503 was measured, same under both, no difference). Tests: `tests/test_gate_pytest.py`.
 - **b #499** — `delegate` takes `branch` or `worktree` (both resolved with `worktrees.branch_worktree` / `existing_worktree`, kept, never torn down; unknown names refused before any spend) and every envelope names the copy it worked in (`tree:` line). A reviewer refuses an empty diff in a git workdir (`planning._review_impl`). The evaluator grades the tree the work landed in (`copy=`), records `graded_workdir` / `graded_commit`, names the tree and commit in its prompt, and refuses an empty diff as `wrong tree / not gradeable` (also for an empty assembled diff). Tests: `tests/test_worktrees.py`, `tests/test_delegation_result.py`, `tests/test_delegate_branch.py`, `tests/test_review_brief.py`, `tests/test_evaluator_tree.py`.
 
 **Follow-ups on the same branch (2026-01-01):**

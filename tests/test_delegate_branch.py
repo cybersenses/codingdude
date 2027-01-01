@@ -57,6 +57,19 @@ async def test_fresh_worktree_is_named_and_torn_down(repo):
     assert not wt.exists() or not any(wt.iterdir())
 
 
+async def test_aborted_delegation_leaves_no_worktree(repo):
+    def explode(messages, info):
+        raise RuntimeError('the model endpoint went away')
+
+    fleet = Fleet(repo, model=scripted(explode))
+    with pytest.raises(RuntimeError):
+        await delegate(fleet)
+    listing = git(repo, 'worktree', 'list')
+    assert 'delegation-' not in listing
+    wt = repo / '.codingdude-worktrees'
+    assert not wt.exists() or not any(wt.iterdir())
+
+
 async def test_write_delegation_into_session_worktree_is_refused(repo):
     fleet = make_fleet(repo)
     text = await delegate(fleet, write=True, worktree=str(repo),

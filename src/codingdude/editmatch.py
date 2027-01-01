@@ -43,6 +43,7 @@ how to report it.
 
 from __future__ import annotations
 
+import re
 from difflib import SequenceMatcher
 
 __all__ = ['replace_most_similar_chunk', 'find_similar_lines']
@@ -58,8 +59,98 @@ def _has_crlf(text: str) -> bool:
     return '\r\n' in text
 
 
-def _restore_eol(text: str) -> str:
-    return text.replace('\n', '\r\n')
+def _split_raw(text: str) -> list[str]:
+    """Split on LF only, keeping every line's own ending (\r\n, \n, or none)."""
+    return re.findall(r'[^\n]*\n|[^\n]+', text)
+
+
+def _strip_eol(line: str) -> tuple[str, str]:
+    if line.endswith('\r\n'):
+        return line[:-2], '\r\n'
+    if line.endswith('\n'):
+        return line[:-1], '\n'
+    if line.endswith('\r'):
+        return line[:-1], '\r'
+    return line, ''
+
+
+def _restore_endings(original: str, result_lf: str) -> str:
+    """Map an LF-normalised result back onto the original file's line endings.
+
+    Lines that are unchanged in `result_lf` keep their own original ending
+    byte for byte, so a mixed-ending file stays mixed; new/replaced lines take
+    the ending of the line they replace or the nearest surrounding line. A
+    file that did not end with a newline still does not.
+    """
+    orig_raw = _split_raw(original)
+    res_raw = _split_raw(result_lf)
+    orig_parts = [_strip_eol(line) for line in orig_raw]
+    orig_contents = [content for content, _ in orig_parts]
+    orig_eols = [eol for _, eol in orig_parts]
+    res_contents = [_strip_eol(line)[0] for line in res_raw]
+
+    def fallback_eol() -> str:
+        for eol in orig_eols:
+            if eol:
+                return eol
+        return '\n'
+
+    def anchor_eol(i1: int, i2: int) -> str:
+        if i1 < i2 and orig_eols[i1]:
+            return orig_eols[i1]
+        if i1 > 0 and orig_eols[i1 - 1]:
+            return orig_eols[i1 - 1]
+        if i2 < len(orig_eols) and orig_eols[i2]:
+            return orig_eols[i2]
+        return fallback_eol()
+
+    out: list[list[str]] = []
+    matcher = SequenceMatcher(
+        None, orig_contents, res_contents, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            for k in range(i2 - i1):
+                out.append([orig_contents[i1 + k], orig_eols[i1 + k]])
+        elif tag in ('replace', 'insert'):
+            block_anchor = anchor_eol(i1, i2)
+            for k in range(j2 - j1):
+                if tag == 'replace' and k < (i2 - i1) and orig_eols[i1 + k]:
+                    eol = orig_eols[i1 + k]
+                else:
+                    eol = block_anchor
+                out.append([res_contents[j1 + k], eol])
+        # 'delete': the lines are gone, nothing to emit
+
+    if out and orig_eols and orig_eols[-1] == '':
+        out[-1][1] = ''  # original had no trailing newline; keep it that way
+    for idx in range(len(out) - 1):
+        if out[idx][1] == '':
+            out[idx][1] = out[idx + 1][1] or '\n'
+    return ''.join(content + eol for content, eol in out)
+
+
+def adapt_newlines(new_text: str, anchor_eol: str | None) -> str:
+    """Give `new_text`'s line endings the ending of the lines around it."""
+    if not anchor_eol:
+        return new_text
+    normalized = new_text.replace('\r\n', '\n').replace('\r', '\n')
+    return normalized.replace('\n', anchor_eol)
+
+
+def anchor_ending(text: str, start: int, length: int) -> str | None:
+    """The line ending around `text[start:start+length]`, or None if none exists."""
+    match = text[start:start + length]
+    m = re.search(r'\r\n|\n', match)
+    if m:
+        return m.group(0)
+    after = text[start + length:]
+    m = re.search(r'\r\n|\n', after)
+    if m:
+        return m.group(0)
+    before = text[:start]
+    endings = re.findall(r'\r\n|\n', before)
+    return endings[-1] if endings else None
+
 
 
 def _count_tuple_matches(whole_lines: list[str], part_lines: list[str]) -> int:
@@ -150,8 +241,6 @@ def _try_dotdotdots(
 def _split_on_dots(whole: str, text: str) -> list[str]:
     """Split `text` on `...` lines, keeping separators at even indices and
     content chunks at odd ones (leading empty string first)."""
-    import re
-
     pieces: list[str] = ['']
     buf: list[str] = []
     for line in text.replace('\r\n', '\n').splitlines(keepends=True):
@@ -168,12 +257,13 @@ def _split_on_dots(whole: str, text: str) -> list[str]:
 def replace_most_similar_chunk(whole: str, part: str, replace: str) -> str | None:
     """Best-effort locate `part` in `whole` and swap in `replace`.
 
-    Returns the full updated file text (original EOLs preserved), or None if
-    the part cannot be matched unambiguously by any strategy.
+    Returns the full updated file text, or None if the part cannot be matched
+    unambiguously by any strategy. Every line outside the matched block keeps
+    its own original ending (mixed CRLF/LF files included); new lines take the
+    ending of the lines around them.
     """
     if not part.strip():
         return None
-    crlf = _has_crlf(whole)
     whole_lf = whole.replace('\r\n', '\n')
     if not whole_lf.endswith('\n'):
         whole_lf += '\n'
@@ -189,7 +279,7 @@ def replace_most_similar_chunk(whole: str, part: str, replace: str) -> str | Non
     replace_lines = replace_lf.splitlines(keepends=True)
 
     def done(result: str | None) -> str | None:
-        return _restore_eol(result) if crlf and result is not None else result
+        return _restore_endings(whole, result) if result is not None else None
 
     # 1. Exact match (unique only).
     if _count_tuple_matches(whole_lines, part_lines) == 1:

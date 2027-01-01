@@ -139,6 +139,21 @@ async def test_teardown_is_byte_identical(repo):
     assert 'codingdude/temp' not in branches.stdout
 
 
+async def test_task_exit_removes_the_sandbox_copy_the_agent_created(repo):
+    from codingdude.sandbox import cleanup_created_sandboxes
+
+    toolset = build_sandbox_toolset(repo, policy())
+    await toolset.tools['sandbox_create'].function(name='mine')
+    assert (repo / '.codingdude-worktrees' / 'mine').exists()
+    removed = cleanup_created_sandboxes([toolset], repo)
+    assert removed == ['mine']
+    assert not (repo / '.codingdude-worktrees' / 'mine').exists()
+    listing = subprocess.run(  # nosec B603 B607 - fixed argv, test repo only
+        ['git', 'worktree', 'list'], cwd=repo,
+        capture_output=True, text=True).stdout
+    assert 'mine' not in listing
+
+
 async def test_promote_is_gated(repo):
     toolset = build_sandbox_toolset(repo, policy())
     await toolset.tools['sandbox_create'].function(name='feat')
