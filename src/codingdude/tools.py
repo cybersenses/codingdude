@@ -1887,6 +1887,10 @@ def build_delegation_toolset(
             # No git history or a name clash leaves the child unisolated, said so.
             copy_cm = delegation_worktree(workdir, sandbox_name)
         with copy_cm as (agent_workdir, isolated):
+            if write and Path(agent_workdir).resolve() == Path(workdir).resolve():
+                return _refusal(
+                    f'refused: a write delegation cannot run in this session\'s own workdir ({Path(agent_workdir).resolve()}); give it its own branch or worktree'
+                )
             copy_label = (f'branch {named_branch} at {agent_workdir}'
                           if named_branch else f'worktree {agent_workdir}')
             base_sha = await _head_sha(agent_workdir) if isolated else 'HEAD'

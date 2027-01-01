@@ -141,7 +141,10 @@ def content_tree(workdir: str) -> str | None:
     with tempfile.TemporaryDirectory(prefix='codingdude-tree-') as tmp:
         copy = Path(tmp) / 'index'
         try:
-            shutil.copyfile(Path(workdir) / index, copy)
+            # copy2 keeps the index's mtime: git only re-hashes a racy entry
+            # (entry mtime >= index file mtime), so a copy stamped with the
+            # current time trusts the stale stat cache and misses a same-size edit
+            shutil.copy2(Path(workdir) / index, copy)
         except OSError:
             pass  # a repository without an index yet: git makes one
         env = {'GIT_INDEX_FILE': str(copy)}
@@ -567,6 +570,11 @@ class ExecutionStore:
         Only the newest attempt counts, and on it only a verdict about the whole
         ticket: a milestone's PASS says nothing of the steps after it. With
         `tree` (see `content_tree`) a PASS counts for the files it graded.
+
+        If the record carries `graded_workdir` (the evaluator graded a copy of
+        the workdir), the files compared are the copy's: `content_tree` of
+        `graded_workdir`, computed now - not the caller's `tree`. A copy that
+        is gone (merged and removed) has no tree, so it compares nothing.
         """
         state = self.resume_state(ticket_id)
         if state is None:
@@ -582,6 +590,9 @@ class ExecutionStore:
         if verdict == OVERRIDDEN:
             return None
         if verdict == 'PASS':
+            graded_workdir = last.get('graded_workdir')
+            if graded_workdir and Path(graded_workdir).resolve() != Path(self.workdir).resolve():
+                tree = content_tree(graded_workdir)
             if tree and last.get('tree') and last['tree'] != tree:
                 return 'files changed after the evaluator said PASS'
             return None
@@ -941,12 +952,15 @@ def build_execution_toolset(
             ' (recorded on the attempt; visible in resume_state)'
         )
 
-    async def evaluate_work(ticket_id: int) -> str:
+    async def evaluate_work(ticket_id: int, branch: str = '', worktree: str = '') -> str:
         """Run one evaluator pass on the active attempt: a fresh read-only
         session grades the work against this ticket's contract (verdict
         PASS/NEEDS_WORK + findings, persisted on the attempt; capped at 3
-        passes per attempt)."""
-        return await _run_evaluation('manual', ticket_id=ticket_id)
+        passes per attempt). With `branch` or `worktree` given, the pass
+        grades that copy instead of the session workdir."""
+        if branch and worktree:
+            return 'give branch or worktree, not both'
+        return await _run_evaluation('manual', ticket_id=ticket_id, copy=branch or worktree)
 
     async def get_resume_state(ticket_id: int) -> str:
         """Read the resume state for a ticket: who claimed it, plan, per-step progress and evidence."""

@@ -163,3 +163,59 @@ async def test_copy_grades_the_copy_and_names_it(home, workdir):
     assert record['graded_workdir'] == str(worktree_path)
     assert record['graded_commit'] == _git(worktree_path, 'rev-parse', 'HEAD')
     assert 'COPY-MARKER' in seen['prompt']
+
+
+class _StubEvaluator:
+    def __init__(self):
+        self.calls = []
+
+    async def evaluate(self, ticket_id, attempt_id, trigger, step_index=None, copy=''):
+        self.calls.append({'ticket_id': ticket_id, 'attempt_id': attempt_id,
+                          'trigger': trigger, 'step_index': step_index,
+                          'copy': copy})
+        return {'trigger': trigger, 'verdict': 'PASS',
+                'findings': [], 'summary': 'ok'}
+
+
+async def _call(toolset, name, **args):
+    return await toolset.tools[name].function(**args)
+
+
+async def test_evaluate_work_passes_worktree_copy_through(home, workdir):
+    from codingdude.execution import build_execution_toolset
+
+    store = _store(home, workdir)
+    tid = _ticket(home, workdir)
+    stub = _StubEvaluator()
+    ts = build_execution_toolset(store, 's1', evaluator=stub)
+    await _call(ts, 'claim_ticket', ticket_id=tid, plan_steps=['step'])
+    result = await _call(ts, 'evaluate_work', ticket_id=tid, worktree='/some/path')
+    assert stub.calls[-1]['copy'] == '/some/path'
+    assert 'PASS' in result
+
+
+async def test_evaluate_work_passes_branch_copy_through(home, workdir):
+    from codingdude.execution import build_execution_toolset
+
+    store = _store(home, workdir)
+    tid = _ticket(home, workdir)
+    stub = _StubEvaluator()
+    ts = build_execution_toolset(store, 's1', evaluator=stub)
+    await _call(ts, 'claim_ticket', ticket_id=tid, plan_steps=['step'])
+    result = await _call(ts, 'evaluate_work', ticket_id=tid, branch='feature')
+    assert stub.calls[-1]['copy'] == 'feature'
+    assert 'PASS' in result
+
+
+async def test_evaluate_work_refuses_both_branch_and_worktree(home, workdir):
+    from codingdude.execution import build_execution_toolset
+
+    store = _store(home, workdir)
+    tid = _ticket(home, workdir)
+    stub = _StubEvaluator()
+    ts = build_execution_toolset(store, 's1', evaluator=stub)
+    await _call(ts, 'claim_ticket', ticket_id=tid, plan_steps=['step'])
+    result = await _call(ts, 'evaluate_work', ticket_id=tid,
+                         branch='x', worktree='y')
+    assert stub.calls == []
+    assert 'branch' in result and 'worktree' in result

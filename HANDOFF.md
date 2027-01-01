@@ -22,6 +22,22 @@ and **b**:
   `graded_workdir` / `graded_commit` and refuses an empty diff as
   `wrong tree / not gradeable`.
 
+Follow-ups on the same branch (2026-01-01, all delegated to `coder`):
+
+- `content_tree` copies the index with `shutil.copy2`, not `copyfile`: a copy
+  stamped with the current time defeats git's racy-git guard, so a same-size
+  edit in the same second went unseen (`tests/test_ticket_closing.py`).
+- `evaluate_work` takes `branch=` / `worktree=` and passes it on as `copy`;
+  `close_objection` compares the files of the copy that was graded when the
+  PASS record carries `graded_workdir` (`tests/test_evaluator_tree.py`,
+  `tests/test_graded_copy_closing.py`).
+- a `write=true` delegate refuses the session's own workdir, whether named by
+  absolute path or by the branch checked out here (`tests/test_delegate_branch.py`).
+- `test_memory_compactor.py::test_the_server_loop_compacts_without_anyone_awaiting_it`
+  waited on the first archive row but asserted the oldest message, which is
+  written last: the poll now waits for the stubbed payload (both assertions
+  unchanged). That was the second CI flake.
+
 Models for this work: main, architect, designer, evaluator = DeepSeek
 (`deepseek-flash`); coder, debugger, researcher = `fermion:neutrino-2`. The
 development work of this branch was done by delegated coders: `delegate` with

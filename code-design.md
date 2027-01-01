@@ -4257,3 +4257,36 @@ Observed, not resolved: in 3 of 8 measured full runs the pytest process printed
 its summary and then stayed alive rather than exiting (the harness killed the
 tree 45-90 s later; the suite result was green each time). A linger would burn
 CI's 30-minute job cap instead of failing it. It is recorded here as open.
+
+## R118 - closing on the graded copy, and a same-size edit git can see
+
+`content_tree` copied the index with `shutil.copyfile`, which stamps the copy
+with the current time. Git re-hashes an index entry only when the entry's mtime
+is at or after the index FILE's mtime (the racy-git guard), so a copy newer than
+every entry trusted the stale stat cache and missed a same-size edit. It now
+uses `shutil.copy2`, keeping the real index's mtime. The timing was probed on
+this machine (file mtime, re-add, index mtime all in one past second):
+`copyfile` missed the edit 5 of 5 runs, `copy2` saw it 5 of 5.
+Test: `tests/test_ticket_closing.py::test_content_tree_sees_a_same_second_same_size_edit`.
+
+`evaluate_work` takes optional `branch` / `worktree` and passes whichever was
+given on as `copy` to the evaluator (both at once is refused before any pass).
+`close_objection` compares the files of the copy that was graded: when the
+latest PASS record carries a `graded_workdir` other than the session workdir,
+it compares `content_tree(graded_workdir)` computed now, not the caller's
+session tree; records without `graded_workdir` keep the old path.
+Tests: `tests/test_evaluator_tree.py`, `tests/test_graded_copy_closing.py`.
+
+A write delegation refuses the session's own workdir: `existing_worktree` with
+the session's absolute path and `branch_worktree` with the branch checked out
+here both resolved to the session tree, so a coding child would have edited it
+directly. The check runs inside the `with copy_cm` block, before the brief and
+before any model spend. Tests: `tests/test_delegate_branch.py` (three new).
+
+CI flake `tests/test_memory_compactor.py::test_the_server_loop_compacts_without_anyone_awaiting_it`:
+the poll broke on the first archive row, but `sweep_history` stubs newest-first
+in one transaction per message, and the assertion reads the oldest message
+(index 0), written last. Under a loaded four-worker run the task was cancelled
+between. The poll now waits for the stubbed payload itself; both assertions are
+unchanged. Proven with a slow `compact_message` monkeypatch: the old poll fails
+on the payload assertion, the new poll passes.

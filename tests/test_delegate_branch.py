@@ -55,3 +55,30 @@ async def test_fresh_worktree_is_named_and_torn_down(repo):
     assert re.search(r'tree: worktree ', text)
     wt = repo / '.codingdude-worktrees'
     assert not wt.exists() or not any(wt.iterdir())
+
+
+async def test_write_delegation_into_session_worktree_is_refused(repo):
+    fleet = make_fleet(repo)
+    text = await delegate(fleet, write=True, worktree=str(repo),
+                         files_in_scope=['src/alpha.py'])
+    assert 'refused' in text.lower()
+    assert 'own' in text.lower()
+    assert str(repo) in text
+    assert fleet.spend.requests == 0
+
+
+async def test_write_delegation_on_current_branch_is_refused(repo):
+    fleet = make_fleet(repo)
+    branch = git(repo, 'rev-parse', '--abbrev-ref', 'HEAD').strip()
+    text = await delegate(fleet, write=True, branch=branch,
+                         files_in_scope=['src/alpha.py'])
+    assert 'refused' in text.lower()
+    assert 'own' in text.lower()
+    assert fleet.spend.requests == 0
+
+
+async def test_read_only_delegation_in_session_worktree_is_not_refused(repo):
+    fleet = make_fleet(repo)
+    text = await delegate(fleet, worktree=str(repo))
+    assert 'refused' not in text.lower()
+    assert 'own' not in text.lower()
