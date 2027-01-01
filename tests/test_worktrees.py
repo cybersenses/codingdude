@@ -206,3 +206,45 @@ def test_remove_worktree_takes_the_files_git_leaves_behind(repo):
     remove_worktree(repo, 'deep')
 
     assert not path.exists()
+
+
+def test_existing_worktree_by_name_and_missing(repo):
+    from codingdude.worktrees import WorktreeError, create_worktree, existing_worktree
+
+    path = create_worktree(repo, 'feature')
+    assert existing_worktree(repo, 'feature') == path
+    assert existing_worktree(repo, str(path)) == path
+    with pytest.raises(WorktreeError, match='missing'):
+        existing_worktree(repo, 'missing')
+
+
+def test_existing_worktree_not_a_worktree_raises(repo):
+    from codingdude.worktrees import WorktreeError, existing_worktree
+
+    plain = repo / 'plain'
+    plain.mkdir()
+    with pytest.raises(WorktreeError, match='not a git worktree'):
+        existing_worktree(repo, str(plain))
+
+
+def test_branch_worktree_creates_for_unattached_branch(repo):
+    from codingdude.worktrees import branch_worktree
+
+    git(repo, 'branch', 'feature')
+    path = branch_worktree(repo, 'feature')
+    assert path == repo / '.codingdude-worktrees' / 'feature'
+    assert (path / '.git').exists()
+
+
+def test_branch_worktree_reuses_attached_branch(repo):
+    from codingdude.worktrees import branch_worktree, create_worktree
+
+    path = create_worktree(repo, 'feature')
+    assert branch_worktree(repo, 'codingdude/feature') == path
+
+
+def test_branch_worktree_unknown_branch_raises(repo):
+    from codingdude.worktrees import WorktreeError, branch_worktree
+
+    with pytest.raises(WorktreeError, match='unknown-branch'):
+        branch_worktree(repo, 'unknown-branch')

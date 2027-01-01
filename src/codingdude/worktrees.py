@@ -22,6 +22,7 @@ Layout: `<repo>/.codingdude-worktrees/<name>/` with branch
 """
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -112,6 +113,48 @@ def remove_worktree(workdir: Path, name: str) -> None:
         shutil.rmtree('\\\\?\\' + target if os.name == 'nt' else target,
                       ignore_errors=True)
     _git(workdir, 'branch', '-D', f'{BRANCH_PREFIX}{name}', check=False)
+
+
+def _worktree_name(branch: str) -> str:
+    """The `.codingdude-worktrees/<name>` name for a branch: the leading
+    `codingdude/` prefix dropped, non-alphanumeric runs replaced by `-`."""
+    name = branch.removeprefix(BRANCH_PREFIX)
+    return re.sub(r'[^A-Za-z0-9]+', '-', name)
+
+
+def existing_worktree(workdir: Path, target: str) -> Path:
+    """An existing worktree by name (`.codingdude-worktrees/<name>`) or by
+    absolute path. Raises WorktreeError naming what was missing."""
+    path = Path(target) if Path(target).is_absolute() else workdir / WORKTREE_DIRNAME / target
+    if not path.is_dir():
+        raise WorktreeError(f'worktree not found: {path}')
+    if not (path / '.git').exists():
+        raise WorktreeError(f'not a git worktree: {path}')
+    return path
+
+
+def branch_worktree(workdir: Path, branch: str) -> Path:
+    """A worktree holding `branch`: reused when the branch is already checked
+    out in a worktree, else created under .codingdude-worktrees/<name> with
+    `git worktree add <path> <branch>`. Raises WorktreeError when the branch
+    does not exist."""
+    ref = f'refs/heads/{branch}'
+    if not _git(workdir, 'rev-parse', '--verify', '--quiet', ref, check=False):
+        raise WorktreeError(f'branch does not exist: {branch}')
+    out = _git(workdir, 'worktree', 'list', '--porcelain')
+    for block in out.split('\n\n'):
+        path = None
+        branch_ref = None
+        for line in block.splitlines():
+            if line.startswith('worktree '):
+                path = Path(line.removeprefix('worktree '))
+            elif line.startswith('branch '):
+                branch_ref = line.removeprefix('branch ')
+        if branch_ref == ref and path is not None:
+            return path
+    path = workdir / WORKTREE_DIRNAME / _worktree_name(branch)
+    _git(workdir, 'worktree', 'add', str(path), branch)
+    return path
 
 
 @contextmanager

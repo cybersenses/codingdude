@@ -2421,7 +2421,19 @@ Tickets only. Nothing is built yet.
 **Tickets only.** Nothing is built yet.
 
 ## R118 — The remaining fleet work the user listed on 2026-12-31: a parallel suite, session copies and messages, the short route, a remembered green run, package briefs, per-ticket cost, splitting big files
-**Status:** open
+**Status:** in_progress — a and b built on branch `codingdude/r116-503-499`
+
+**Built (2026-01-01, branch `codingdude/r116-503-499`):**
+
+- **a #503** — `tools/gate_pytest.py` runs a whole-suite run on 4 pytest-xdist workers (`PYTEST_WORKERS` overrides it, `0` = serial) and arms a `Watchdog` plugin: 30 s after the session finished (`GATE_LINGER_SECONDS`) it prints every live thread's stack to stderr, ends the leftover workers and exits with the recorded exit status. Collect-only node ids are identical under `-n 0` and `-n 4` (2482 each, no difference). Tests: `tests/test_gate_pytest.py`.
+- **b #499** — `delegate` takes `branch` or `worktree` (both resolved with `worktrees.branch_worktree` / `existing_worktree`, kept, never torn down; unknown names refused before any spend) and every envelope names the copy it worked in (`tree:` line). A reviewer refuses an empty diff in a git workdir (`planning._review_impl`). The evaluator grades the tree the work landed in (`copy=`), records `graded_workdir` / `graded_commit`, names the tree and commit in its prompt, and refuses an empty diff as `wrong tree / not gradeable` (also for an empty assembled diff). Tests: `tests/test_worktrees.py`, `tests/test_delegation_result.py`, `tests/test_delegate_branch.py`, `tests/test_review_brief.py`, `tests/test_evaluator_tree.py`.
+
+**Follow-ups on the same branch (2026-01-01):**
+
+- `content_tree` uses `shutil.copy2` so the index copy keeps its mtime and git's racy-git guard re-hashes a same-size edit (`tests/test_ticket_closing.py::test_content_tree_sees_a_same_second_same_size_edit`).
+- `evaluate_work(branch=, worktree=)` grades that copy; `close_objection` compares the tree of the copy that was graded (`graded_workdir`) instead of the session workdir (`tests/test_evaluator_tree.py`, `tests/test_graded_copy_closing.py`).
+- a `write=true` delegate refuses a branch or worktree that resolves to the session's own workdir, before any spend (`tests/test_delegate_branch.py`).
+- the memory-compactor loop test waits for the stubbed payload instead of the first archive row (the second CI flake, cause in code-design.md).
 
 **Tickets, in the order the user gave them (2026-12-31).** Logged, not built; each ticket carries its own "Done when" test. Checked first against the board and the open GitHub issues: no board ticket existed for any of them, so new ones were made and each names the GitHub issue it relates to.
 

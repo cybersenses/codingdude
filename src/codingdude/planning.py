@@ -32,7 +32,7 @@ from .config import ThinkingSetting
 from .db import utc_now_iso as _now
 from .errors import failure_text
 from .limits import review_request_limit, spend_limits
-from .review_gate import changed_file_count, collect_review_diff
+from .review_gate import changed_file_count, collect_review_diff, resolve_base
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +262,10 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     # review runs — so the seam reviewed nothing and reported CLEAN. The same
     # helper keys the push gate, so one definition decides what "the diff" is.
     diff = collect_review_diff(Path(workdir)) if workdir else ''
+
+    if not diff.strip() and workdir and (Path(workdir) / '.git').exists():
+        return ('REVIEW FAILED — no diff to review: the branch and working '
+                f'tree have no changes against {resolve_base(Path(workdir))}.')
 
     from pydantic_ai.settings import ModelSettings
 

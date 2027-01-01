@@ -21,15 +21,24 @@ same name in CI). Passing test paths — the iteration loop `gates.bat
 tests/test_x.py` — runs them in this process with no workers: xdist's startup
 would cost more than the few tests save.
 
+A whole-suite run also arms a watchdog plugin (`Watchdog`): if leftover
+threads keep the process alive past the session, it prints every live
+thread's real stack to stderr and exits with the recorded exitstatus — a
+failed run never exits 0. `GATE_LINGER_SECONDS` (default 30) sets the delay.
+
 Usage: python tools/gate_pytest.py [pytest args...]
 """
 from __future__ import annotations
 
 import os
 import sys
+import threading
+import traceback
 
 DEFAULT_WORKERS = '4'
 WORKERS_ENV = 'PYTEST_WORKERS'
+LINGER_ENV = 'GATE_LINGER_SECONDS'
+LINGER_SECONDS = 30
 
 
 def workers(env: dict[str, str] | None = None) -> str:
@@ -57,6 +66,84 @@ def gate_argv(args: list[str], env: dict[str, str] | None = None) -> list[str]:
     return argv + list(args)
 
 
+def linger_seconds(env: dict[str, str] | None = None) -> float:
+    """The linger delay in seconds: `GATE_LINGER_SECONDS` when set, else 30.
+
+    Validated here, at the boundary: a non-number or a zero/negative value is
+    refused with a readable message instead of a pytest crash.
+    """
+    raw = ((env if env is not None else os.environ).get(LINGER_ENV) or '').strip()
+    if not raw:
+        return float(LINGER_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(
+            f'{LINGER_ENV}={raw!r} is not a number of seconds') from None
+    if value <= 0:
+        raise ValueError(
+            f'{LINGER_ENV}={raw!r} must be a positive number of seconds')
+    return value
+
+
+def end_xdist_workers(config) -> None:
+    """Best-effort end of leftover xdist workers; prints a reason on failure."""
+    try:
+        dsession = config.pluginmanager.getplugin('dsession')
+        if dsession is None:
+            return
+        dsession.nodemanager.group.terminate(timeout=2)
+    except Exception as exc:
+        print(f'[gates] could not stop xdist workers: {exc}', file=sys.stderr)
+
+
+class Watchdog:
+    """A pytest plugin that dumps live thread stacks if the suite exits late."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self.exitstatus: int | None = None
+        self.config = None
+        self.timer: threading.Timer | None = None
+
+    def pytest_sessionfinish(self, session, exitstatus) -> None:
+        self.exitstatus = exitstatus
+        self.config = session.config
+        self.timer = threading.Timer(self.seconds, self._fire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def cancel(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+    def _fire(self) -> None:
+        print(
+            f'pytest still alive {self.seconds:g}s after the session finished'
+            ' - thread stacks:',
+            file=sys.stderr)
+        frames = sys._current_frames()
+        for thread in threading.enumerate():
+            if not thread.is_alive():
+                continue
+            print(f'{thread.name}:', file=sys.stderr)
+            for line in traceback.format_stack(frames.get(thread.ident)):
+                print(line, file=sys.stderr, end='')
+        if self.config is not None:
+            end_xdist_workers(self.config)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(self.exitstatus if self.exitstatus is not None else 0)
+
+
+def arm_watchdog(args: list[str], env: dict[str, str] | None = None):
+    """The watchdog for the whole-suite run; None for named test files."""
+    if args:
+        return None
+    return Watchdog(linger_seconds(env))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     try:
@@ -66,7 +153,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     import pytest
 
-    return int(pytest.main(gate))
+    if args:
+        return int(pytest.main(gate))
+    watchdog = arm_watchdog(args)
+    return int(pytest.main(gate, plugins=[watchdog]))
 
 
 if __name__ == '__main__':

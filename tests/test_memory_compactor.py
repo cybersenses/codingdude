@@ -288,10 +288,13 @@ async def test_the_server_loop_compacts_without_anyone_awaiting_it(
     try:
         # The sweep runs on a worker thread, so it is never synchronous with
         # the loop: poll, with room for a loaded suite, and surface the loop's
-        # own log if it never lands.
+        # own log if it never lands. The assertion below reads the oldest
+        # message, which is written last (one message per transaction, newest
+        # first), so wait for the stubbed payload itself, not for the first
+        # archive row.
         for _ in range(400):
             await asyncio.sleep(0.05)
-            if MemoryArchiveStore(db).search('budget'):
+            if _payloads(db, session)[0].parts[0].content.startswith(STUB_PREFIX):
                 break
     finally:
         task.cancel()

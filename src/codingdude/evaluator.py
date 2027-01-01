@@ -41,6 +41,7 @@ from .db import Database
 from .errors import failure_text
 from .execution import CONSOLIDATION_TRIGGER, NO_VERDICT, ExecutionStore, content_tree
 from .tools import run_captured
+from .worktrees import WorktreeError, branch_worktree, existing_worktree
 
 if TYPE_CHECKING:
     from .consolidation import ConsolidationSummary
@@ -144,18 +145,21 @@ class WorkEvaluator:
             evidence_lines.append(line)
         return '\n'.join(evidence_lines) or '(no steps recorded)'
 
-    async def _work_diff(self, base: str | None = None) -> str:
+    async def _work_diff(self, base: str | None = None, path: str | None = None) -> str:
         """The work the evaluator grades: everything since `base`, the commit
         the attempt started from, so committed work is still there to grade.
         Without one, or when it is gone, what is not committed. Untracked files
         come with bounded contents: a diff alone hides them.
-        Strictly read-only: no `git add -N` index mutation."""
+        Strictly read-only: no `git add -N` index mutation.
+        `path` grades the given tree; without one, the evaluator's own workdir.
+        """
+        graded = Path(path) if path else self.workdir
         parts: list[str] = []
         cap = await run_captured(
             ['git', 'diff', '--stat', '--patch', base or 'HEAD'],
-            cwd=self.workdir, timeout=60)
+            cwd=graded, timeout=60)
         if base and cap is not None and cap.code != 0:
-            return await self._work_diff()
+            return await self._work_diff(path=str(graded))
         if cap is None:
             parts.append('(diff unavailable — timed out)')
         elif cap.code != 0:
@@ -169,7 +173,7 @@ class WorkEvaluator:
                              'read the files for the rest)')
         status = await run_captured(
             ['git', 'ls-files', '--others', '--exclude-standard'],
-            cwd=self.workdir, timeout=30)
+            cwd=graded, timeout=30)
         untracked = (
             [ln for ln in (status.stdout or '').splitlines() if ln.strip()]
             if status is not None and status.code == 0 else []
@@ -182,7 +186,7 @@ class WorkEvaluator:
                 if shown >= 5:
                     parts.append(f'(… {len(untracked) - 5} more untracked)')
                     break
-                target = self.workdir / name
+                target = graded / name
                 try:
                     text = target.read_text(encoding='utf-8', errors='replace')
                 except OSError:
@@ -211,32 +215,82 @@ class WorkEvaluator:
         except Exception:  # noqa: BLE001 — accounting must never fail grading
             logger.warning('evaluator usage billing failed', exc_info=True)
 
+    def _resolve_copy(self, copy: str) -> Path:
+        """The tree a `copy` points at: an existing worktree path (absolute or
+        under `.codingdude-worktrees/`), or a branch name resolved through
+        `worktrees.branch_worktree`. An unknown copy raises a readable error."""
+        try:
+            return existing_worktree(self.workdir, copy)
+        except WorktreeError:
+            pass
+        try:
+            return branch_worktree(self.workdir, copy)
+        except WorktreeError as exc:
+            raise WorktreeError(
+                f'unknown copy: {copy!r} — not an existing worktree path or branch'
+            ) from exc
+
     async def evaluate(
         self, ticket_id: int, attempt_id: int, trigger: str,
-        step_index: int | None = None,
+        step_index: int | None = None, copy: str = '',
     ) -> dict:
         """One grading pass; returns the verdict record (the caller
-        persists it via ExecutionStore.record_evaluation)."""
+        persists it via ExecutionStore.record_evaluation).
+        `copy` grades a different worktree: the graded tree is that copy's
+        path, named in the record and the prompt."""
         from .prompts import load_prompt
 
+        graded = self._resolve_copy(copy) if copy else self.workdir
+        graded_str = str(graded)
+        sha = ''
+        cap = await run_captured(
+            ['git', 'rev-parse', '--verify', 'HEAD'],
+            cwd=graded, timeout=30)
+        if cap is not None and cap.code == 0:
+            sha = cap.stdout.strip()
         store = ExecutionStore(self.db, str(self.workdir))
         attempt = store._by_id(attempt_id) or {}
         # The files as graded: taken first, so an edit during a slow pass
         # makes its PASS stale instead of slipping in under it.
-        tree = await asyncio.to_thread(content_tree, str(self.workdir))
+        tree = await asyncio.to_thread(content_tree, graded_str)
+        diff = await self._work_diff(attempt.get('base_sha'), graded_str)
+        # Wrong-tree refusal, before any model spend: a git graded tree with
+        # no diff and no untracked files is not gradeable.
+        if sha and diff == '(empty diff)':
+            record: dict = {
+                'trigger': trigger,
+                'step_index': step_index,
+                'verdict': NO_VERDICT,
+                'findings': [],
+                'summary': f'wrong tree / not gradeable: no diff in {graded_str} at commit {sha}',
+                'graded_workdir': graded_str,
+                'graded_commit': sha,
+                'tree': tree,
+            }
+            store.record_evaluation(attempt_id, record)
+            logger.info(
+                'EVALUATION ticket=%s attempt=%s verdict=%s findings=%d',
+                ticket_id, attempt_id, record['verdict'], 0,
+            )
+            return record
         # The rubric lives in the agent instructions; the prompt carries the
         # graded artifacts (contract, evidence, diff) — stated once each.
+        tree_section = (
+            f'## Tree graded\n{graded_str} at commit {sha}\n\n'
+            if sha else f'## Tree graded\n{graded_str} (not a git repo)\n\n'
+        )
         prompt = (
+            tree_section +
             '## Ticket contract\n'
             f'{_ticket_contract(self.db, str(self.workdir), ticket_id)}\n\n'
             '## Claimed plan and step evidence\n'
             f'{self._attempt_summary(store, attempt_id)}\n\n'
-            f'## Work diff\n{await self._work_diff(attempt.get("base_sha"))}\n\n'
+            f'## Work diff\n{diff}\n\n'
             'Grade this work now: explore the repo read-only if you need '
             'more context, then call submit_verdict exactly once.'
         )
         said = await self._grading_session(
-            'evaluator', load_prompt('evaluator'), prompt)
+            'evaluator', load_prompt('evaluator'), prompt, graded_str)
         findings = [f for f in said.get('findings') or [] if isinstance(f, dict)]
         record = {
             'trigger': trigger,
@@ -247,6 +301,8 @@ class WorkEvaluator:
             else 'NEEDS_WORK' if said.get('verdict') else NO_VERDICT,
             'findings': findings,
             'summary': said.get('summary') or 'the evaluator gave no verdict',
+            'graded_workdir': graded_str,
+            'graded_commit': sha,
             'tree': tree,
         }
         # Findings contract is {file, symbol?, note, severity}; live models
@@ -280,6 +336,13 @@ class WorkEvaluator:
         from .prompts import load_prompt
 
         diff = summary.assembled_diff
+        if not diff:
+            return replace(summary, grade={
+                'trigger': CONSOLIDATION_TRIGGER,
+                'verdict': NO_VERDICT,
+                'findings': [],
+                'summary': 'not gradeable: no assembled diff',
+            })
         if len(diff) > _DIFF_CAP:
             diff = (f'{diff[:_DIFF_CAP]}\n(cut at {_DIFF_CAP} of {len(diff)} '
                     'characters: read the files for the rest)')
@@ -308,12 +371,13 @@ class WorkEvaluator:
         return replace(summary, grade=grade)
 
     async def _grading_session(self, name: str, instructions: str,
-                               prompt: str) -> dict:
+                               prompt: str, graded: str | None = None) -> dict:
         """One read-only grading run; no `verdict` key when it submitted none.
 
         A grader that read until its budget was gone, or stopped without
         submitting, is asked once more with nothing left to call but
         `submit_verdict`: minutes of reading should not end in silence.
+        `graded` grades the given tree; without one, the evaluator's own workdir.
         """
         from pydantic_ai import Agent
         from pydantic_ai.exceptions import UsageLimitExceeded
@@ -337,7 +401,7 @@ class WorkEvaluator:
         if self.thinking is not None:
             settings['thinking'] = self.thinking
         toolsets = [error_feedback_toolset([
-            *reading_tools(self.workdir),
+            *reading_tools(Path(graded or str(self.workdir))),
             FunctionToolset([submit_verdict]),
         ])]
         thinks = will_think(self.model, self.thinking)

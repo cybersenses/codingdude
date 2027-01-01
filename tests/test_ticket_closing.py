@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -173,6 +174,28 @@ async def test_a_pass_is_for_the_files_it_graded_committed_or_not(db, repo):
     assert content_tree(str(repo)) == tree
     await ticket.release()
     assert ticket.evaluator.passes == 2 and ticket.status == 'done'
+
+
+def test_content_tree_sees_a_same_second_same_size_edit(repo):
+    """A same-size edit whose mtime matches the cached stat is still seen.
+
+    The index copy must keep the real index's mtime: git only re-hashes a
+    racy entry (entry mtime >= index file mtime), so a copy stamped with the
+    current time trusts the stale stat cache and misses the edit.
+    """
+    t0 = os.stat(repo).st_mtime - 100           # a whole second in the past
+    index = repo / '.git' / 'index'
+    # re-record a.py's stat at t0: utime the file, re-add it, then set the
+    # index file's own mtime to the same second (the racy condition)
+    os.utime(repo / 'a.py', (t0, t0))
+    git(repo, 'add', '-A')
+    git(repo, 'update-index', '--refresh')
+    os.utime(index, (t0, t0))
+
+    before = content_tree(str(repo))
+    (repo / 'a.py').write_text('B = 2\n')       # same size as 'A = 1\n'
+    os.utime(repo / 'a.py', (t0, t0))           # stat still matches the entry
+    assert content_tree(str(repo)) != before    # the edit must be seen
 
 
 def test_reading_the_tree_leaves_the_index_alone(repo):

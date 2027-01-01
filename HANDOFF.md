@@ -6,27 +6,52 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Start here, 2026-12-31.** **#496 is merged and pushed**: PR #418, squash-merged
-as `af56248`. R116's first rule is on main. A covering check runs the test files
-that import a file the agent just edited:
+**Start here, 2026-01-01.** Branch `codingdude/r116-503-499` (one branch, one
+PR, checked out in the session workdir — the delegate/apply toolchain reads only
+the session workdir, so the branch lives there) carries R118 items **a**
+and **b**:
 
-- a 30 s wall-clock budget (`[covering] budget_seconds`, default 30) instead of a
-  file count; the module map build is charged to the same budget;
-- per-test-file durations are remembered in a cache next to the kept map, and the
-  nearest covering files that fit are run, the nearest one whatever is left;
-- one pytest per file, so a spent budget keeps what finished and the report reads
-  "passed so far, N files left for the full run"; a real failure stops it at once
-  with the failing node id;
-- it runs once per group of edits, not per edit, and again at the end of the run;
-  unchanged code is not tested again.
+- **#503** the whole-suite run uses 4 pytest-xdist workers (`PYTEST_WORKERS`
+  overrides, `0` = serial) and a watchdog prints every live thread's stack 30 s
+  after the session finished, ends the leftover workers and exits with the real
+  exit status (`tools/gate_pytest.py`, `tests/test_gate_pytest.py`). Collected
+  node ids are identical with `-n 0` and `-n 4` (2482 both).
+- **#499** `delegate` takes `branch=` / `worktree=` and names the copy in its
+  envelope (`tree:`); a reviewer refuses an empty diff in a git workdir; the
+  evaluator grades the tree the work landed in (`copy=`), records
+  `graded_workdir` / `graded_commit` and refuses an empty diff as
+  `wrong tree / not gradeable`.
 
-Measured before the merge: cold map on `src/codingdude/cli.py` 22.55 s (map
-3.35 s), on `src/codingdude/tools.py` 33.91 s (map 2.81 s, 131 covering files
-left). `gates.bat` on the branch: 2434 passed, 1 skipped. Design and the limits
-still open are in `code-design.md`, search `R116`.
+Follow-ups on the same branch (2026-01-01, all delegated to `coder`):
 
-**Also on main, not built:** roadmap item R117 in `ROADMAP.md` — a configured API
-key must not be printed by any tool output.
+- `content_tree` copies the index with `shutil.copy2`, not `copyfile`: a copy
+  stamped with the current time defeats git's racy-git guard, so a same-size
+  edit in the same second went unseen (`tests/test_ticket_closing.py`).
+- `evaluate_work` takes `branch=` / `worktree=` and passes it on as `copy`;
+  `close_objection` compares the files of the copy that was graded when the
+  PASS record carries `graded_workdir` (`tests/test_evaluator_tree.py`,
+  `tests/test_graded_copy_closing.py`).
+- a `write=true` delegate refuses the session's own workdir, whether named by
+  absolute path or by the branch checked out here (`tests/test_delegate_branch.py`).
+- `test_memory_compactor.py::test_the_server_loop_compacts_without_anyone_awaiting_it`
+  waited on the first archive row but asserted the oldest message, which is
+  written last: the poll now waits for the stubbed payload (both assertions
+  unchanged). That was the second CI flake.
+
+Models for this work: main, architect, designer, evaluator = DeepSeek
+(`deepseek-flash`); coder, debugger, researcher = `fermion:neutrino-2`. The
+development work of this branch was done by delegated coders: `delegate` with
+`write=true` and a narrow brief (exact snippets, one file set, a fast
+acceptance command). Give the coder one file set and the exact lines; a broad
+brief burns its 40-request budget reading.
+
+Earlier on main: **#496 is merged and pushed** (PR #418, `af56248`) — the
+covering check runs the test files that import a file the agent just edited,
+inside a 30 s budget, once per group of edits. Design in `code-design.md`,
+search `R116`.
+
+**Still open in R118:** items c–j (#504–#511) and #495, #497, #498, #500,
+#501.
 
 **Still open:** the tickets under "Next work" below, and **#487 (359) the fan-out
 probe** — merged, with one finished fan-out behind it: 3 of 4 units right in the

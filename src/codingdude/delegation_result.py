@@ -87,6 +87,7 @@ class DelegationResult:
     scope_violations: list[str]
     spend: dict
     reason: str | None = None
+    tree: str = ''
     defects: list[str] = field(default_factory=list)
     #: The child wrote a block and it could not be parsed - a different
     #: failure from writing no block at all, so it is a flag and not a note
@@ -260,6 +261,7 @@ def assemble_result(
     diff: str = '',
     spend: dict | None = None,
     reason: str | None = None,
+    tree: str = '',
     files_in_scope: Sequence[str] | None = None,
     forbidden: Sequence[str] = (),
 ) -> DelegationResult:
@@ -295,6 +297,7 @@ def assemble_result(
         ),
         spend=dict(spend or {}),
         reason=reason,
+        tree=tree,
         defects=defects,
         unparsed=block_written and not from_block,
     )
@@ -363,6 +366,7 @@ def render_envelope(result: DelegationResult) -> str:
         f'claim: {result.claim}',
         'files_touched: '
         + (', '.join(result.files_touched) or '(none)'),
+        *([f'tree: {result.tree}'] if result.tree else []),
         'could_not_do: '
         + ('; '.join(result.could_not_do) or '(none)'),
         'scope_violations: '

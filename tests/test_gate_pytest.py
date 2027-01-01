@@ -22,6 +22,7 @@ collection: the same node ids under 4 workers as serially.
 
 from __future__ import annotations
 
+import os
 import subprocess  # nosec B404 - test fixture spawns pytest only, argv list
 import sys
 from pathlib import Path
@@ -84,3 +85,66 @@ def test_the_same_node_ids_under_four_workers_as_serial(tmp_path):
     parallel = collect("-n", "4")
     assert len(serial) == 3
     assert serial == parallel
+
+
+def test_linger_seconds_defaults_to_30_and_reads_the_env():
+    assert gate.linger_seconds({}) == 30
+    assert gate.linger_seconds({"GATE_LINGER_SECONDS": "2"}) == 2.0
+    assert gate.linger_seconds({"GATE_LINGER_SECONDS": ""}) == 30
+
+
+def test_a_bad_linger_seconds_is_refused_by_name():
+    for bad in ("0", "-1", "abc"):
+        with pytest.raises(ValueError, match="GATE_LINGER_SECONDS"):
+            gate.linger_seconds({"GATE_LINGER_SECONDS": bad})
+
+
+def test_watchdog_is_not_armed_for_named_test_files():
+    assert gate.arm_watchdog(["tests/test_x.py"], {}) is None
+    assert gate.arm_watchdog([], {"GATE_LINGER_SECONDS": "2"}).seconds == 2.0
+
+
+def test_the_watchdog_dumps_real_stacks_when_a_passing_suite_leaves_a_thread_hanging(tmp_path):
+    (tmp_path / "test_hanging.py").write_text(
+        "import threading, time\n"
+        "def _hang():\n"
+        "    time.sleep(60)\n"
+        "_t = threading.Thread(target=_hang, name=\"sleepy_thread\")\n"
+        "_t.start()\n"
+        "def test_ok():\n"
+        "    assert True\n",
+        encoding="utf-8")
+    out = subprocess.run(  # nosec B603 - fixed argv, tmp_path fixture only
+        [sys.executable, str(ROOT / "tools" / "gate_pytest.py")],
+        cwd=tmp_path,
+        env=os.environ | {"GATE_LINGER_SECONDS": "2", "PYTEST_WORKERS": "0"},
+        capture_output=True, text=True, timeout=60, check=False)
+    assert out.returncode == 0, out.stderr
+    assert "pytest still alive" in out.stderr
+    assert "thread stacks:" in out.stderr
+    assert "sleepy_thread" in out.stderr
+    assert "test_hanging.py" in out.stderr
+    assert "time.sleep" in out.stderr
+
+
+def test_the_watchdog_never_turns_a_failure_into_a_pass(tmp_path):
+    (tmp_path / "test_hanging.py").write_text(
+        "import threading, time\n"
+        "def _hang():\n"
+        "    time.sleep(60)\n"
+        "_t = threading.Thread(target=_hang, name=\"sleepy_thread\")\n"
+        "_t.start()\n"
+        "def test_ok():\n"
+        "    assert False\n",
+        encoding="utf-8")
+    out = subprocess.run(  # nosec B603 - fixed argv, tmp_path fixture only
+        [sys.executable, str(ROOT / "tools" / "gate_pytest.py")],
+        cwd=tmp_path,
+        env=os.environ | {"GATE_LINGER_SECONDS": "2", "PYTEST_WORKERS": "0"},
+        capture_output=True, text=True, timeout=60, check=False)
+    assert out.returncode != 0
+    assert "pytest still alive" in out.stderr
+    assert "thread stacks:" in out.stderr
+    assert "sleepy_thread" in out.stderr
+    assert "test_hanging.py" in out.stderr
+    assert "time.sleep" in out.stderr
