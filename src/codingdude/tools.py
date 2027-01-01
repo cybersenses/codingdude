@@ -248,26 +248,6 @@ async def _end_tree(
     if registry is not None:
         registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
     return stdout, stderr
-    """Kill a command's process tree and return once it has exited (#494).
-
-    One teardown for the timeout and the cancellation path, so neither can
-    return with the child unreaped or leave the registry saying `running`.
-    `taskkill` is itself a process that can fail or time out on a loaded
-    machine; the direct child is then terminated by handle, so waiting for its
-    exit always ends.
-    """
-    await asyncio.to_thread(_kill_tree_sync, proc.pid)
-    deadline = time.monotonic() + _KILL_GRACE_SECONDS
-    while proc.returncode is None:
-        if time.monotonic() >= deadline:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await asyncio.sleep(0.05)
-    _close_pipes(proc)
-    if registry is not None:
-        registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
 
 
 class Captured(NamedTuple):

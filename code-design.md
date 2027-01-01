@@ -4208,3 +4208,16 @@ fixes, one seam each:
 **Reads.** `ReadDedupToolset` (`src/codingdude/read_dedup.py`) memoises `read_file`/`list_dir`/`grep`/`glob`/`find_definition` by name and args for 120 s, forgets everything on any other call. One turn emitted 1485 identical `read_file` calls in 3 s.
 
 **Two smaller ones.** `security.scan_source` skips B101 for `.scratch/` the way it already did for tests (30 of 59 refusals were `.scratch` probes); every other bandit and semgrep rule still applies there. `write_file`, `edit_file` and `edit_symbol` docstrings say to keep one call under 30 KB (199k-char truncated edits arrive as invalid JSON).
+
+## R116 - the duplicate-read memo under concurrency (#502 follow-up)
+
+`ReadDedupToolset` (`src/codingdude/read_dedup.py`) remembered a read only after
+it answered, so twenty identical `read_file` calls issued in one response all
+found an empty memo and all ran. It now holds the running read as one task per
+key, and every later identical call awaits that task; the answer is remembered
+only if the epoch the read started in is still current. Any non-read-only call
+bumps the epoch, clears the memo and drops the in-flight entries, so a read that
+was running across an edit is neither remembered nor joined. Two tests in
+`tests/test_read_dedup.py`: twenty concurrent identical reads cost one real read,
+and a read straddling an edit is not remembered. `_end_tree` in
+`src/codingdude/tools.py` lost a second copy of its body that sat after the return.

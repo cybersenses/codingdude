@@ -119,3 +119,74 @@ def test_the_read_only_set_is_the_file_reads():
     assert {'read_file', 'grep', 'glob', 'list_dir'} <= READ_ONLY_TOOLS
     assert 'edit_file' not in READ_ONLY_TOOLS
     assert 'shell' not in READ_ONLY_TOOLS
+
+
+def test_twenty_identical_reads_at_once_cost_one_real_read():
+    async def go():
+        reads: list[str] = []
+
+        async def read_file(path: str) -> str:
+            """Read a file."""
+            reads.append(path)
+            await asyncio.sleep(0)
+            return f'contents of {path}'
+
+        wrapped = read_dedup_toolset([FunctionToolset([read_file])])
+
+        async def one():
+            ctx = _ctx()
+            tools = await wrapped.get_tools(ctx)
+            return await wrapped.call_tool(
+                'read_file', {'path': 'a.py'}, ctx=ctx, tool=tools['read_file'])
+
+        results = await asyncio.gather(*(one() for _ in range(20)))
+        return reads, results
+
+    reads, results = asyncio.run(go())
+
+    assert reads == ['a.py'], (
+        f'20 identical reads in one response must be one real read, got {len(reads)}'
+    )
+    assert set(results) == {'contents of a.py'}
+
+
+def test_a_read_running_during_an_edit_is_not_remembered():
+    async def go():
+        reads: list[str] = []
+        edits: list[str] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def read_file(path: str) -> str:
+            """Read a file."""
+            reads.append(path)
+            started.set()
+            await release.wait()
+            return f'contents v{len(edits) + 1} of {path}'
+
+        async def edit_file(path: str) -> str:
+            """Edit a file."""
+            edits.append(path)
+            return f'edited {path}'
+
+        wrapped = read_dedup_toolset([FunctionToolset([read_file, edit_file])])
+
+        async def call(name: str, **args):
+            ctx = _ctx()
+            tools = await wrapped.get_tools(ctx)
+            return await wrapped.call_tool(name, args, ctx=ctx, tool=tools[name])
+
+        first = asyncio.create_task(call('read_file', path='a.py'))
+        await started.wait()
+        await call('edit_file', path='a.py')
+        release.set()
+        await first
+        after = await call('read_file', path='a.py')
+        return reads, after
+
+    reads, after = asyncio.run(go())
+
+    assert len(reads) == 2, (
+        'the read that straddled the edit must not be remembered'
+    )
+    assert after == 'contents v2 of a.py'
