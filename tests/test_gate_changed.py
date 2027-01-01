@@ -99,3 +99,113 @@ def test_run_with_no_changes_runs_nothing(tmp_path):
     seen: list[list[str]] = []
     assert gate_changed.run(repo, pytest_main=seen.append) == 0
     assert seen == []
+
+
+def _repo_chain(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@t")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "alpha.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "src" / "beta.py").write_text(
+        "from src.alpha import A\n\nB = A\n", encoding="utf-8")
+    (repo / "tests" / "test_alpha.py").write_text(
+        "from src.alpha import A\n\ndef test_a():\n    assert A == 1\n",
+        encoding="utf-8")
+    (repo / "tests" / "test_beta.py").write_text(
+        "from src.beta import B\n\ndef test_b():\n    assert B == 1\n",
+        encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def test_covering_tests_within_distance_zero_changed_test_file(tmp_path):
+    repo = _repo_chain(tmp_path)
+    (repo / "tests" / "test_alpha.py").write_text("A = 2\n", encoding="utf-8")
+    changed = gate_changed.changed_files(repo)
+    assert changed == ["tests/test_alpha.py"]
+    from codingdude.covering import covering_tests_within
+    assert covering_tests_within(repo, changed, 1) == ["tests/test_alpha.py"]
+
+
+def test_covering_tests_within_distance_one_importing_changed_module(tmp_path):
+    repo = _repo_chain(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    changed = gate_changed.changed_files(repo)
+    assert changed == ["src/alpha.py"]
+    from codingdude.covering import covering_tests_within
+    assert covering_tests_within(repo, changed, 1) == ["tests/test_alpha.py"]
+
+
+def test_covering_tests_within_excludes_distance_two(tmp_path):
+    repo = _repo_chain(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    changed = gate_changed.changed_files(repo)
+    from codingdude.covering import covering_tests_within
+    assert covering_tests_within(repo, changed, 1) == ["tests/test_alpha.py"]
+
+
+def test_run_distance_two_not_run_and_left_for_ci_line(tmp_path, capsys):
+    repo = _repo_chain(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_pytest(argv):
+        seen.append(list(argv))
+        return 0
+
+    assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
+    assert seen == [["-q", "tests/test_alpha.py"]]
+    out = capsys.readouterr().out
+    assert "[gates] 1 covering test file(s) left for CI" in out
+
+
+def _repo_six_tests(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@t")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "alpha.py").write_text("A = 1\n", encoding="utf-8")
+    for i in range(6):
+        (repo / "tests" / f"test_alpha_{i}.py").write_text(
+            "from src.alpha import A\n\ndef test_a():\n    assert A == 1\n",
+            encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def test_run_with_six_covering_files_adds_n_4(tmp_path):
+    repo = _repo_six_tests(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_pytest(argv):
+        seen.append(list(argv))
+        return 0
+
+    assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
+    assert seen == [["-q", "-n", "4", "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py", "tests/test_alpha_5.py"]]
+
+
+def test_run_with_five_covering_files_has_no_n(tmp_path):
+    repo = _repo_six_tests(tmp_path)
+    (repo / "tests" / "test_alpha_5.py").unlink()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "drop one")
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_pytest(argv):
+        seen.append(list(argv))
+        return 0
+
+    assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
+    assert seen == [["-q", "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py"]]

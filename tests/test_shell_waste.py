@@ -121,6 +121,84 @@ def test_a_long_sleep_is_refused_and_points_at_wait_for(tmp_path):
     assert 'wait_for' in str(caught.value)
 
 
+# --- rule: a checkout outside the project folder is refused (R118) ----------
+
+
+def test_a_clone_outside_the_project_is_refused(tmp_path):
+    toolset = _shell_toolset(tmp_path)
+
+    with pytest.raises(ModelRetry) as caught:
+        _call(toolset, 'shell', command='git clone https://x/y G:/elsewhere/y')
+
+    assert str(tmp_path.resolve()) in str(caught.value)
+
+
+def test_a_worktree_add_outside_the_project_is_refused(tmp_path):
+    toolset = _shell_toolset(tmp_path)
+
+    with pytest.raises(ModelRetry) as caught:
+        _call(toolset, 'shell', command='git worktree add G:/elsewhere/wt -b b')
+
+    assert str(tmp_path.resolve()) in str(caught.value)
+
+
+def test_a_worktree_add_inside_the_project_is_allowed(tmp_path, monkeypatch):
+    async def fake_run_captured(argv, **kwargs):
+        return Captured(code=0, stdout='ok', stderr='')
+
+    monkeypatch.setattr(tools_mod, 'run_captured', fake_run_captured)
+    toolset = _shell_toolset(tmp_path)
+
+    answer = _call(toolset, 'shell', command='git worktree add .codingdude-worktrees/x -b b')
+
+    assert 'exit code: 0' in answer
+
+
+def test_a_clone_with_no_path_is_allowed(tmp_path, monkeypatch):
+    async def fake_run_captured(argv, **kwargs):
+        return Captured(code=0, stdout='ok', stderr='')
+
+    monkeypatch.setattr(tools_mod, 'run_captured', fake_run_captured)
+    toolset = _shell_toolset(tmp_path)
+
+    answer = _call(toolset, 'shell', command='git clone https://x/y')
+
+    assert 'exit code: 0' in answer
+
+
+def test_a_clone_inside_the_project_is_allowed(tmp_path, monkeypatch):
+    async def fake_run_captured(argv, **kwargs):
+        return Captured(code=0, stdout='ok', stderr='')
+
+    monkeypatch.setattr(tools_mod, 'run_captured', fake_run_captured)
+    toolset = _shell_toolset(tmp_path)
+
+    answer = _call(toolset, 'shell', command=f'git clone https://x/y {tmp_path}/y')
+
+    assert 'exit code: 0' in answer
+
+
+def test_a_clone_with_a_cd_inside_the_project_is_allowed(tmp_path, monkeypatch):
+    async def fake_run_captured(argv, **kwargs):
+        return Captured(code=0, stdout='ok', stderr='')
+
+    monkeypatch.setattr(tools_mod, 'run_captured', fake_run_captured)
+    toolset = _shell_toolset(tmp_path)
+
+    answer = _call(toolset, 'shell', command=f'cd {tmp_path} && git clone https://x/y')
+
+    assert 'exit code: 0' in answer
+
+
+def test_a_clone_with_a_cd_outside_the_project_is_refused(tmp_path):
+    toolset = _shell_toolset(tmp_path)
+
+    with pytest.raises(ModelRetry) as caught:
+        _call(toolset, 'shell', command='cd G:/elsewhere && git clone https://x/y')
+
+    assert str(tmp_path.resolve()) in str(caught.value)
+
+
 def test_the_shell_timeout_is_capped(tmp_path, monkeypatch):
     seen: list[int] = []
 

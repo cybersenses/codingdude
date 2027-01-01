@@ -383,6 +383,27 @@ def _iter_toolsets(toolsets):
         yield from _iter_toolsets(inner)
 
 
+def _copy_inspection(sandbox: Path) -> tuple[bool, str]:
+    """(safe, reason) — safe=True means the copy may be removed.
+
+    Uninspectable copies are kept too."""
+    if not sandbox.exists():
+        return False, 'uninspectable'
+    status = _git(sandbox, 'status', '--porcelain')
+    if status.returncode != 0:
+        return False, 'uninspectable'
+    if status.stdout.strip():
+        return False, 'uncommitted work'
+    for ref in ('main', 'origin/main'):
+        log = _git(sandbox, 'log', f'{ref}..HEAD', '--oneline')
+        if log.returncode == 0:
+            lines = log.stdout.strip().splitlines()
+            if lines:
+                return False, f'{len(lines)} unmerged commit(s)'
+            return True, ''
+    return False, 'uninspectable'
+
+
 def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
     """Remove the sandbox copies the agent created during this task (#506).
 
@@ -391,6 +412,10 @@ def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
     it. Explicit `sandbox_create` names are tracked on the toolset's metadata
     by `build_sandbox_toolset`; lane worktrees are created directly and are
     the run's work product, not an agent copy.
+
+    A copy is kept (and named in the report) when it cannot be inspected,
+    when its worktree has uncommitted changes, or when it carries commits
+    not reachable from the project's main branch.
     """
     removed: list[str] = []
     seen: set[str] = set()
@@ -405,9 +430,14 @@ def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
             if name in seen:
                 continue
             seen.add(name)
-            remove_container(name)
-            remove_worktree(workdir, name)
-            removed.append(name)
+            sandbox = workdir / WORKTREE_DIRNAME / name
+            safe, reason = _copy_inspection(sandbox)
+            if safe:
+                remove_container(name)
+                remove_worktree(workdir, name)
+                removed.append(f'{name}, removed')
+            else:
+                removed.append(f'{name}, kept: {reason}')
         created.clear()
     return removed
 

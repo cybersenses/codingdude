@@ -146,12 +146,48 @@ async def test_task_exit_removes_the_sandbox_copy_the_agent_created(repo):
     await toolset.tools['sandbox_create'].function(name='mine')
     assert (repo / '.codingdude-worktrees' / 'mine').exists()
     removed = cleanup_created_sandboxes([toolset], repo)
-    assert removed == ['mine']
+    assert removed == ['mine, removed']
     assert not (repo / '.codingdude-worktrees' / 'mine').exists()
     listing = subprocess.run(  # nosec B603 B607 - fixed argv, test repo only
         ['git', 'worktree', 'list'], cwd=repo,
         capture_output=True, text=True).stdout
     assert 'mine' not in listing
+
+
+async def test_cleanup_removes_a_clean_merged_copy(repo):
+    from codingdude.sandbox import cleanup_created_sandboxes
+
+    toolset = build_sandbox_toolset(repo, policy())
+    await toolset.tools['sandbox_create'].function(name='clean')
+    removed = cleanup_created_sandboxes([toolset], repo)
+    assert removed == ['clean, removed']
+    assert not (repo / '.codingdude-worktrees' / 'clean').exists()
+
+
+async def test_cleanup_keeps_a_copy_with_unmerged_commits(repo):
+    from codingdude.sandbox import cleanup_created_sandboxes
+
+    toolset = build_sandbox_toolset(repo, policy())
+    await toolset.tools['sandbox_create'].function(name='feat')
+    box = repo / '.codingdude-worktrees' / 'feat'
+    (box / 'feature.txt').write_text('f')
+    git(box, 'add', '-A')
+    git(box, 'commit', '-m', 'feature')
+    removed = cleanup_created_sandboxes([toolset], repo)
+    assert removed == ['feat, kept: 1 unmerged commit(s)']
+    assert (repo / '.codingdude-worktrees' / 'feat').exists()
+
+
+async def test_cleanup_keeps_a_copy_with_uncommitted_work(repo):
+    from codingdude.sandbox import cleanup_created_sandboxes
+
+    toolset = build_sandbox_toolset(repo, policy())
+    await toolset.tools['sandbox_create'].function(name='dirty')
+    box = repo / '.codingdude-worktrees' / 'dirty'
+    (box / 'made.txt').write_text('x')
+    removed = cleanup_created_sandboxes([toolset], repo)
+    assert removed == ['dirty, kept: uncommitted work']
+    assert (repo / '.codingdude-worktrees' / 'dirty').exists()
 
 
 async def test_promote_is_gated(repo):

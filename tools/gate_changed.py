@@ -93,16 +93,29 @@ def run(workdir: Path | None = None, pytest_main=None) -> int:
         print('[gates] no changed files - nothing to run')
         return 0
     print(f'[gates] changed: {", ".join(changed)}')
-    tests = related_tests(workdir, changed)
+    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gate_pytest
+
+    from codingdude.covering import covering_tests, covering_tests_within
+
+    tests = covering_tests_within(workdir, changed, 1)
     if not tests:
         print('[gates] no covering tests for the changed files')
         return 0
+    transitive = covering_tests(workdir, changed)
+    if len(transitive) > len(tests):
+        print(f'[gates] {len(transitive) - len(tests)} covering test file(s) left for CI')
     print(f'[gates] pytest {len(tests)} covering test file(s) ...')
+    argv = ['-q']
+    if len(tests) > 5:
+        argv += ['-n', gate_pytest.workers()]
+    argv += tests
     if pytest_main is None:
         import pytest
 
         pytest_main = pytest.main
-    return int(pytest_main(['-q', *tests]))
+    return int(pytest_main(argv))
 
 
 def main(argv: list[str] | None = None) -> int:
