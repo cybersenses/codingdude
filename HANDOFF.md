@@ -6,7 +6,36 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
-**Start here, 2026-01-01.** Branch `codingdude/r116-503-499` (one branch, one
+**Start here, 2026-01-01 (batch 2).** Branch `codingdude/r118-506-edit-read-gate`
+(one branch, one PR) carries R118 items **#506**, **#512**, **#513** and
+**#514**:
+
+- **#512** `edit_file` never changes line endings outside the edited lines,
+  mixed CRLF/LF files included; new lines use the ending of the lines around
+  them (`editmatch._restore_endings`, `adapt_newlines`, `anchor_ending`;
+  `tests/test_editmatch.py`).
+- **#513** `read_file` takes optional `start_line` / `end_line`; a range read
+  reports the total number of lines and what was left out, and the byte cap
+  now says how many lines it omitted (`tests/test_tools.py`).
+- **#514** `gates.bat` with no arguments runs ruff, mypy and the covering
+  tests of the changed files via the #496 check (`tools/gate_changed.py`);
+  `gates.bat --full` runs the whole suite and keeps the workers and watchdog
+  even with options such as `-k` or `--lf` (`tools/gate_pytest.py
+  --full`; `tests/test_gate_changed.py`, `tests/test_gate_pytest.py`,
+  `tests/test_gates_parity.py`).
+- **#506** a worktree or branch copy outside the project folder is refused
+  naming the folder; a sandbox copy the agent created is removed on the run's
+  exit path (abort and error included); a crash leftover is listed on the next
+  start and removed with `worktree_remove(name)` in one call
+  (`tests/test_worktrees.py`, `tests/test_delegate_branch.py`,
+  `tests/test_sandbox.py`).
+
+**Project rule (user, 2026-01-01): never run the full test suite on this PC.**
+The full suite runs once on GitHub CI. Locally use `gates.bat` with no
+arguments (ruff, mypy, covering tests of changed files). `gates.bat --full`
+exists for CI parity and is not run here.
+
+**Earlier on the same day.** Branch `codingdude/r116-503-499` (one branch, one
 PR, checked out in the session workdir — the delegate/apply toolchain reads only
 the session workdir, so the branch lives there) carries R118 items **a**
 and **b**:
@@ -15,7 +44,8 @@ and **b**:
   overrides, `0` = serial) and a watchdog prints every live thread's stack 30 s
   after the session finished, ends the leftover workers and exits with the real
   exit status (`tools/gate_pytest.py`, `tests/test_gate_pytest.py`). Collected
-  node ids are identical with `-n 0` and `-n 4` (2482 both).
+  node ids are identical with `-n 0` and `-n 4` (2532 collected now; 2482 when
+  #503 was measured).
 - **#499** `delegate` takes `branch=` / `worktree=` and names the copy in its
   envelope (`tree:`); a reviewer refuses an empty diff in a git workdir; the
   evaluator grades the tree the work landed in (`copy=`), records
@@ -41,7 +71,7 @@ Follow-ups on the same branch (2026-01-01, all delegated to `coder`):
 Then, after the evaluator passes on #503 and #499, branch
 `codingdude/r118-followups` (2026-01-01):
 
-- #503: a serial run (`PYTEST_WORKERS=0`) of 2,511 tests on `3821da8` gave the
+- #503: a serial run (`PYTEST_WORKERS=0`) of 2,511 tests on branch codingdude/r118-followups gave the
   same counts as the 4-worker run (2,510 passed, 1 skipped; 1,197 s vs 519 s).
   It also exposed two gate tests that read the ambient `PYTEST_WORKERS` while
   pinning the default; they now pass an explicit empty env.

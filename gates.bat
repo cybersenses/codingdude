@@ -14,8 +14,9 @@
 @REM You should have received a copy of the GNU Affero General Public License
 @REM along with this program.  If not, see <https://www.gnu.org/licenses/>.
 @echo off
-rem Run all quality gates from the project venv (ruff, mypy, pytest).
-rem Usage: gates.bat          - full suite
+rem Run quality gates from the project venv (ruff, mypy, pytest).
+rem Usage: gates.bat          - ruff, mypy and the covering tests of changed files
+rem        gates.bat --full [pytest args] - the whole suite on workers
 rem        gates.bat tests/foo.py - pytest on specific paths only
 setlocal
 cd /d "%~dp0"
@@ -26,8 +27,23 @@ echo [gates] ruff ...
 uv run ruff check src tests tools bench.py || exit /b 1
 echo [gates] mypy ...
 uv run mypy || exit /b 1
-echo [gates] pytest %* ...
-rem #503: tools/gate_pytest.py owns the pytest invocation - the full suite on
+rem #503/#506: tools/gate_pytest.py owns the pytest invocation - the full suite on
 rem PYTEST_WORKERS workers (default 4), named test files serially.
+rem #496: with no arguments the local gate is the cheap one - ruff, mypy and the
+rem covering tests of the files this tree changed. The full suite runs in CI;
+rem --full is the explicit opt-in, and options such as -k keep its workers.
+if "%~1"=="" goto changed
+if "%~1"=="--full" goto full
+echo [gates] pytest %* ...
+uv run python tools\gate_pytest.py %*
+exit /b %ERRORLEVEL%
+
+:changed
+echo [gates] pytest covering tests of the changed files ...
+uv run python tools\gate_changed.py
+exit /b %ERRORLEVEL%
+
+:full
+echo [gates] pytest %* ...
 uv run python tools\gate_pytest.py %*
 exit /b %ERRORLEVEL%

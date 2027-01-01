@@ -34,7 +34,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
-from codingdude.editmatch import find_similar_lines, replace_most_similar_chunk
+from codingdude.editmatch import (
+    adapt_newlines,
+    anchor_ending,
+    find_similar_lines,
+    replace_most_similar_chunk,
+)
 from codingdude.langs import LanguageSpec, spec_for
 from codingdude.processes import ProcessRegistry
 from codingdude.pyparse import parse_python
@@ -606,7 +611,17 @@ def build_toolset(
             f"{'d' if e.is_dir() else '-'} {e.name}" for e in entries
         ) or '(empty)'
 
-    def read_file(path: str) -> str:
+    def read_file(
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        """Read a text file, optionally a 1-based inclusive line range.
+
+        Without a range the file is returned verbatim (up to the byte cap).
+        With `start_line`/`end_line`, only those lines are returned and the
+        result names the total number of lines and what was left out.
+        """
         target = resolve(path)
         if not target.is_file():
             raise ModelRetry(f'{path!r} is not a file (list_dir first to explore).')
@@ -617,7 +632,46 @@ def build_toolset(
             with open(target, encoding='utf-8', errors='replace', newline='') as f:
                 text = f.read()
         observe(path, target)
-        return text[:MAX_READ_BYTES]
+        if start_line is None and end_line is None:
+            if len(text) <= MAX_READ_BYTES:
+                return text
+            shown = text[:MAX_READ_BYTES]
+            total = len(re.findall(r'[^\n]*\n|[^\n]+', text))
+            lines_shown = len(re.findall(r'[^\n]*\n|[^\n]+', shown))
+            return shown + (
+                f'\n[read_file: truncated at {MAX_READ_BYTES} bytes; '
+                f'lines 1-{lines_shown} of {total} shown, '
+                f'{total - lines_shown} lines omitted]'
+            )
+        if start_line is not None and start_line < 1:
+            raise ModelRetry('start_line is 1-based; it must be at least 1.')
+        if end_line is not None and end_line < 1:
+            raise ModelRetry('end_line is 1-based; it must be at least 1.')
+        lines = re.findall(r'[^\n]*\n|[^\n]+', text)
+        total = len(lines)
+        first = start_line if start_line is not None else 1
+        last = end_line if end_line is not None else total
+        if last < first:
+            raise ModelRetry(
+                f'end_line {last} is before start_line {first}.')
+        if first > total:
+            body = ''
+        else:
+            body = ''.join(lines[first - 1:last if last <= total else total])
+        last_shown = min(last, total)
+        before = first - 1
+        after = max(0, total - last_shown)
+        note = (
+            f'[read_file: lines {first}-{last_shown} of {total}'
+            f' ({before} before, {after} after omitted)]\n'
+            if first <= total else
+            f'[read_file: 0 lines selected; file has {total} lines]\n'
+        )
+        if len(body) > MAX_READ_BYTES:
+            body = body[:MAX_READ_BYTES]
+            note = note.rstrip('\n') + (
+                f'; truncated at {MAX_READ_BYTES} bytes]\n')
+        return note + body
 
     def grep(pattern: str, path: str = '.') -> str:
         target = resolve(path)
@@ -748,7 +802,9 @@ def build_toolset(
                     f'({before.count(old_text)} times). Include more '
                     'surrounding context so the match is unique.'
                 )
-            after = before.replace(old_text, new_text, 1)
+            index = before.find(old_text)
+            eol = anchor_ending(before, index, len(old_text))
+            after = before.replace(old_text, adapt_newlines(new_text, eol), 1)
         else:
             replaced = replace_most_similar_chunk(before, old_text, new_text)
             if replaced is None:

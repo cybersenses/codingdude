@@ -4294,7 +4294,7 @@ between. The poll now waits for the stubbed payload itself; both assertions are
 unchanged. Proven with a slow `compact_message` monkeypatch: the old poll fails
 on the payload assertion, the new poll passes.
 
-Recorded baseline, same tree (`3821da8`, 2,511 tests): 4 workers - 2,510 passed,
+Recorded baseline, same tree (branch codingdude/r118-followups, 2,511 tests): 4 workers - 2,510 passed,
 1 skipped in 518.6 s; serial (`PYTEST_WORKERS=0`) - 2,510 passed, 1 skipped in
 1197.2 s. Same counts both ways. The earlier 2,482-node collect figure predates
 tests added on this branch; on `7c26cfe` the collected set is 2,507 and the

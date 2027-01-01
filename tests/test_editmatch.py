@@ -81,6 +81,17 @@ class TestCRLF:
         out = replace_most_similar_chunk(whole, 'b = 2\n', 'b = 20\n')
         assert out == 'a = 1\r\nb = 20\r\n'
 
+    def test_mixed_endings_outside_the_edit_are_untouched(self):
+        whole = 'a = 1\r\nb = 2\nc = 3\r\n'
+        out = replace_most_similar_chunk(whole, 'b = 2\n', 'b = 20\n')
+        assert out == 'a = 1\r\nb = 20\nc = 3\r\n'
+
+    def test_a_new_line_takes_the_ending_of_the_line_it_replaces(self):
+        whole = 'a = 1\r\nb = 2\r\nc = 3\n'
+        out = replace_most_similar_chunk(whole, 'b = 2\n', 'b = 20\nb = 21\n')
+        assert out == 'a = 1\r\nb = 20\r\nb = 21\r\nc = 3\n'
+
+
 
 class TestEditFileFeedback:
     @pytest.fixture()
@@ -107,3 +118,23 @@ class TestEditFileFeedback:
         )
         assert 'edited mod.py' in result
         assert '    return 1' in (tmp_project / 'mod.py').read_text('utf-8')
+
+    def test_direct_edit_adds_crlf_lines_to_a_crlf_file(self, tmp_path: Path):
+        target = tmp_path / 'crlf.py'
+        target.write_bytes(b'a = 1\r\nb = 2\r\n')
+        _tool(build_toolset(tmp_path), 'edit_file')(
+            'crlf.py', 'b = 2', 'b = 3\nb = 4')
+        assert target.read_bytes() == b'a = 1\r\nb = 3\r\nb = 4\r\n'
+
+    def test_direct_edit_in_a_mixed_file_keeps_every_other_ending(self, tmp_path: Path):
+        target = tmp_path / 'mixed.py'
+        target.write_bytes(b'a = 1\r\nb = 2\nc = 3\r\n')
+        _tool(build_toolset(tmp_path), 'edit_file')('mixed.py', 'b = 2', 'b = 20\nb = 21')
+        assert target.read_bytes() == b'a = 1\r\nb = 20\nb = 21\nc = 3\r\n'
+
+    def test_direct_edit_writes_lf_lines_into_an_lf_file(self, tmp_path: Path):
+        target = tmp_path / 'lf.py'
+        target.write_bytes(b'a = 1\nb = 2\n')
+        _tool(build_toolset(tmp_path), 'edit_file')(
+            'lf.py', 'b = 2', 'b = 3\r\nb = 4')
+        assert target.read_bytes() == b'a = 1\nb = 3\nb = 4\n'

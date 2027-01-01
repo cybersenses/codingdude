@@ -67,6 +67,14 @@ def test_named_test_files_run_without_workers():
         "-q", "tests/a.py", "tests/b.py"]
 
 
+def test_full_keeps_workers_and_watchdog_under_options():
+    argv = gate.gate_argv(["--full", "-k", "foo"], {})
+    assert argv == ["-q", "-n", "4", "-k", "foo"]
+    assert gate.arm_watchdog(["--full", "--lf"], {}).seconds == 30
+    assert gate.gate_argv(["--full", "--lf"], {"PYTEST_WORKERS": "2"}) == [
+        "-q", "-n", "2", "--lf"]
+
+
 def test_the_same_node_ids_under_four_workers_as_serial(tmp_path):
     (tmp_path / "test_alpha.py").write_text(
         "def test_one():\n    assert True\n\ndef test_two():\n    assert True\n",

@@ -102,6 +102,12 @@ def test_local_gate_and_ci_run_the_same_pytest_runner() -> None:
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert re.search(r"uv run python tools\\gate_pytest\.py %\*", local), (
         "gates.bat does not hand its arguments to the gate pytest runner")
+    assert 'if "%~1"==""' in local and "tools\\gate_changed.py" in local, (
+        "gates.bat with no arguments must run the changed-files covering gate")
+    assert 'if "%~1"=="--full"' in local, (
+        "gates.bat --full must route to the full-suite runner")
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gate_changed  # noqa: F401 - the default gate script must exist
     assert "PYTEST_WORKERS: ${{ vars.PYTEST_WORKERS }}" in ci, (
         "ci.yml does not pass the PYTEST_WORKERS repository variable")
     assert "run: uv run python tools/gate_pytest.py" in ci, (

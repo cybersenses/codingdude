@@ -369,9 +369,54 @@ def remove_container(name: str) -> None:
     _docker_remove(CONTAINER_PREFIX + name)
 
 
+def _iter_toolsets(toolsets):
+    if isinstance(toolsets, (list, tuple)):
+        for item in toolsets:
+            yield from _iter_toolsets(item)
+        return
+    yield toolsets
+    wrapped = getattr(toolsets, 'wrapped', None)
+    if wrapped is not None:
+        yield from _iter_toolsets(wrapped)
+    inner = getattr(toolsets, 'toolsets', None)
+    if inner is not None:
+        yield from _iter_toolsets(inner)
+
+
+def cleanup_created_sandboxes(toolsets, workdir: Path) -> list[str]:
+    """Remove the sandbox copies the agent created during this task (#506).
+
+    Runs on the run's exit path (success, failure or abort): a copy the agent
+    made for a task is not left behind, and `git worktree list` stops naming
+    it. Explicit `sandbox_create` names are tracked on the toolset's metadata
+    by `build_sandbox_toolset`; lane worktrees are created directly and are
+    the run's work product, not an agent copy.
+    """
+    removed: list[str] = []
+    seen: set[str] = set()
+    for toolset in _iter_toolsets(toolsets):
+        meta = getattr(toolset, 'metadata', None)
+        if not isinstance(meta, dict):
+            continue
+        created = meta.get('created_copies')
+        if not isinstance(created, list):
+            continue
+        for name in list(created):
+            if name in seen:
+                continue
+            seen.add(name)
+            remove_container(name)
+            remove_worktree(workdir, name)
+            removed.append(name)
+        created.clear()
+    return removed
+
+
 def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
     """sandbox_create / sandbox_exec / sandbox_teardown / sandbox_promote:
     the tier-1 prototype lifecycle on top of git worktrees."""
+
+    created: list[str] = []
 
     def sandbox_path(name: str) -> Path:
         return workdir / WORKTREE_DIRNAME / name
@@ -380,7 +425,10 @@ def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
         return await container_running(container)
 
     async def sandbox_create(name: str, tier: str = '') -> str:
-        return await create_sandbox(workdir, name, tier)
+        result = await create_sandbox(workdir, name, tier)
+        if result.startswith('sandbox ready') and name not in created:
+            created.append(name)
+        return result
 
     async def sandbox_exec(name: str, command: str) -> str:
         return await exec_in_sandbox_dir(workdir, name, command, policy)
@@ -395,6 +443,8 @@ def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
         _git(workdir, 'worktree', 'remove', '--force', str(sandbox))
         _git(workdir, 'worktree', 'prune')
         _git(workdir, 'branch', '-D', f'{BRANCH_PREFIX}{name}')
+        if name in created:
+            created.remove(name)
         after = _status(workdir)
         clean = 'workdir clean' if after == before else 'workdir CHANGED'
         return f'sandbox {name} torn down; {clean} {_tier_line()}'
@@ -420,6 +470,8 @@ def build_sandbox_toolset(workdir: Path, policy) -> FunctionToolset:
         teardown = await sandbox_teardown(name)
         return f'promoted {name}: {message}; {teardown}'
 
-    return FunctionToolset([sandbox_create, sandbox_exec, sandbox_teardown,
-                            sandbox_promote])
+    return FunctionToolset(
+        [sandbox_create, sandbox_exec, sandbox_teardown, sandbox_promote],
+        metadata={'created_copies': created},
+    )
 
