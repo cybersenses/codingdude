@@ -1132,6 +1132,87 @@ def sleep_seconds(command: str) -> float:
     return total
 
 
+def out_of_project_copy(command: str, workdir: Path) -> str:
+    """Reason a shell command would create a checkout outside the project, or ''.
+
+    Ceiling: a script invoked by name that clones internally is not detected
+    (same as _is_direct_git_push); closing that needs the sandbox/lane layer.
+    """
+    from .worktrees import _inside_project
+
+    resolved_workdir = workdir.resolve()
+    tokens = command.split()
+
+    # A leading `cd <dir>` or a `-C <dir>` flag moves the target's base.
+    base = resolved_workdir
+    for i, tok in enumerate(tokens):
+        if tok == 'cd' and i + 1 < len(tokens):
+            base = Path(tokens[i + 1]).resolve()
+            break
+        if tok == '-C' and i + 1 < len(tokens):
+            base = Path(tokens[i + 1]).resolve()
+            break
+
+    def _resolve(target: str) -> Path:
+        p = Path(target)
+        return p.resolve() if p.is_absolute() else (base / p).resolve()
+
+    # git worktree add <path> ...
+    for i, tok in enumerate(tokens):
+        if tok == 'worktree' and i + 1 < len(tokens) and tokens[i + 1] == 'add':
+            if any(t == 'git' for t in tokens[:i]):
+                j = i + 2
+                path = None
+                while j < len(tokens):
+                    tok = tokens[j]
+                    if tok.startswith('-'):
+                        if tok in ('-b', '-c', '-g') and j + 1 < len(tokens):
+                            j += 2
+                        else:
+                            j += 1
+                    else:
+                        path = tok
+                        break
+                if path and not _inside_project(resolved_workdir, _resolve(path)):
+                    return (
+                        f'git worktree add {path!r} would create a checkout '
+                        f'outside the project folder {resolved_workdir}'
+                    )
+                break
+
+    # git clone <url> [<path>]
+    for i, tok in enumerate(tokens):
+        if tok == 'clone' and any(t == 'git' for t in tokens[:i]):
+            j = i + 1
+            url = None
+            path = None
+            while j < len(tokens):
+                tok = tokens[j]
+                if tok.startswith('-'):
+                    if tok in ('-b', '-c', '-g', '-m', '-o', '-r', '-u', '-w',
+                               '--branch', '--depth') and j + 1 < len(tokens):
+                        j += 2
+                    else:
+                        j += 1
+                else:
+                    if url is None:
+                        url = tok
+                    elif path is None:
+                        path = tok
+                    j += 1
+            if url is None:
+                break
+            target = path if path else url.rstrip('/').split('/')[-1]
+            if not _inside_project(resolved_workdir, _resolve(target)):
+                return (
+                    f'git clone {url!r} would create a checkout at {target!r}, '
+                    f'outside the project folder {resolved_workdir}'
+                )
+            break
+
+    return ''
+
+
 def _is_direct_git_push(command: str) -> bool:
     """True when a shell command spells out a git push (R92 #339).
 
@@ -1208,6 +1289,15 @@ def build_shell_toolset(
                 '`git push` through the shell bypasses the pre-push review gate '
                 '(R92 #339). Use the git_push tool — it refuses unless a recorded '
                 'review covers the diff — or call record_review first.'
+            )
+        reason = out_of_project_copy(command, workdir)
+        if reason:
+            # R118: the shell is a second route to a checkout, and a copy
+            # created outside the project folder is invisible to the agent.
+            raise ModelRetry(
+                f'{reason}. Code copies must stay inside the project folder '
+                f'{workdir.resolve()}: create them in .codingdude-worktrees/ via '
+                'the worktree tools, or in .scratch/.'
             )
         if lane is not None and lane.sandbox_ready:
             # DE-3: the lane owns gating + execution (exec_in_sandbox_dir

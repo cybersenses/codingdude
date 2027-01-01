@@ -1063,7 +1063,13 @@ class Engine:
             if spec is not None:
                 from .sandbox import cleanup_created_sandboxes
 
-                cleanup_created_sandboxes(spec.toolsets, workdir)
+                copies = cleanup_created_sandboxes(spec.toolsets, workdir)
+                kept = [c for c in copies if 'kept' in c]
+                if kept:
+                    # #517: a copy with work that is not on main is kept, and
+                    # named, never dropped silently.
+                    logger.warning(
+                        'sandbox copies kept at run exit: %s', ', '.join(kept))
 
         self._failover_sink = traced  # the repair turns are still this run
         try:

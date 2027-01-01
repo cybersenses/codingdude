@@ -314,6 +314,16 @@ def covering_tests(workdir: Path, changed: Sequence[str]) -> list[str]:
     return sorted(_covering_by_distance(workdir, changed))
 
 
+def covering_tests_within(
+    workdir: Path, changed: Sequence[str], max_hops: int = 1,
+) -> list[str]:
+    """Sorted runnable test paths within `max_hops` hops of `changed`."""
+    return sorted(
+        rel for rel, hops in _covering_by_distance(workdir, changed).items()
+        if hops <= max_hops
+    )
+
+
 def covering_order(workdir: Path, changed: Sequence[str]) -> list[str]:
     """Covering tests nearest first: the changed file's own tests lead."""
     distances = _covering_by_distance(workdir, changed)
