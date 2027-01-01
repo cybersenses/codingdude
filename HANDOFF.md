@@ -28,12 +28,6 @@ still open are in `code-design.md`, search `R116`.
 **Also on main, not built:** roadmap item R117 in `ROADMAP.md` — a configured API
 key must not be printed by any tool output.
 
-**Open PR #421** (branch `codingdude/r116-batch`, ticket #502): the #496 finish
-and the top tool-waste causes, plus a follow-up commit — the duplicate-read memo
-is concurrency-safe (20 identical reads in one response cost one real read, and a
-read that was running during an edit is not remembered) and the dead code after
-the return in `_end_tree` is gone. The merge waits on its two CI checks.
-
 **Still open:** the tickets under "Next work" below, and **#487 (359) the fan-out
 probe** — merged, with one finished fan-out behind it: 3 of 4 units right in the
 tree, two of three runs unfinished in 15 minutes. The user decides whether that

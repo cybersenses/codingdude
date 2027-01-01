@@ -24,6 +24,7 @@ Two defects this pins (#368):
 """
 
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -80,3 +81,51 @@ def test_pytest_is_bounded_so_one_hang_cannot_burn_the_job_cap() -> None:
 
     dev = " ".join(pyproject["dependency-groups"]["dev"])
     assert "pytest-timeout" in dev, "pytest-timeout is not declared, so the setting is inert"
+
+
+def test_local_gate_and_ci_run_the_same_pytest_runner() -> None:
+    """#503: one runner, one worker count, both gates.
+
+    The count is `DEFAULT_WORKERS` in the runner and `PYTEST_WORKERS` is the
+    override; restating either number in gates.bat or ci.yml is the drift this
+    pins out.
+    """
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gate_pytest
+
+    dev = " ".join(tomllib.loads(
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )["dependency-groups"]["dev"])
+    assert "pytest-xdist" in dev, "pytest-xdist is not declared, so -n has nothing to run on"
+
+    local = (ROOT / "gates.bat").read_text(encoding="utf-8")
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert re.search(r"uv run python tools\\gate_pytest\.py %\*", local), (
+        "gates.bat does not hand its arguments to the gate pytest runner")
+    assert "PYTEST_WORKERS: ${{ vars.PYTEST_WORKERS }}" in ci, (
+        "ci.yml does not pass the PYTEST_WORKERS repository variable")
+    assert "run: uv run python tools/gate_pytest.py" in ci, (
+        "ci.yml does not run the gate pytest runner")
+    for name, text in (("gates.bat", local), ("ci.yml", ci)):
+        assert not re.search(r"-n\s+\d", text), (
+            f"{name} restates the worker count instead of PYTEST_WORKERS")
+
+    assert gate_pytest.DEFAULT_WORKERS == "4"
+    assert gate_pytest.gate_argv([]) == ["-q", "-n", "4"]
+
+
+def test_no_live_doc_states_a_different_worker_count() -> None:
+    """CONTRIBUTING restates the default in prose; a changed default must not
+    leave that sentence lying.
+    """
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gate_pytest
+
+    for name in ("CONTRIBUTING.md", "README.md", "docs/TECHNICAL-DESIGN-MANUAL.md"):
+        path = ROOT / name
+        if not path.exists():
+            continue
+        for count in re.findall(r"(\d+) worker", path.read_text(encoding="utf-8")):
+            assert count == gate_pytest.DEFAULT_WORKERS, (
+                f"{name} states {count} workers but the runner defaults to"
+                f" {gate_pytest.DEFAULT_WORKERS}")
