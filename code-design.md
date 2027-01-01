@@ -4281,7 +4281,10 @@ A write delegation refuses the session's own workdir: `existing_worktree` with
 the session's absolute path and `branch_worktree` with the branch checked out
 here both resolved to the session tree, so a coding child would have edited it
 directly. The check runs inside the `with copy_cm` block, before the brief and
-before any model spend. Tests: `tests/test_delegate_branch.py` (three new).
+before any model spend, and only when a `branch` or `worktree` was named: the
+no-git fallback of `delegation_worktree` still yields the session workdir
+unisolated, and must stay reachable (its child is refused at exec instead).
+Tests: `tests/test_delegate_branch.py` (three new).
 
 CI flake `tests/test_memory_compactor.py::test_the_server_loop_compacts_without_anyone_awaiting_it`:
 the poll broke on the first archive row, but `sweep_history` stubs newest-first
