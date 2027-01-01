@@ -2420,3 +2420,27 @@ Tickets only. Nothing is built yet.
 
 **Tickets only.** Nothing is built yet.
 
+## R118 — The remaining fleet work the user listed on 2026-12-31: a parallel suite, session copies and messages, the short route, a remembered green run, package briefs, per-ticket cost, splitting big files
+**Status:** open
+
+**Tickets, in the order the user gave them (2026-12-31).** Logged, not built; each ticket carries its own "Done when" test. Checked first against the board and the open GitHub issues: no board ticket existed for any of them, so new ones were made and each names the GitHub issue it relates to.
+
+| | item | ticket |
+|---|---|---|
+| a | full suite in parallel: 4 workers by default, same tests and same results | #503 |
+| b | delegate works on a named branch or worktree, and a reviewer always gets the diff | #499 (extended) |
+| c | a second session while another works; own code copy; local model jobs queue | #504 |
+| d | a message to a working session, read at the next step without Stop | #505 |
+| e | copies refused outside the project folder; own copies removed when the task ends | #506 |
+| f | the short route: a small change gets build, related tests and finish | #507 |
+| g | a full green run remembered for that exact code, not repeated before a push | #508 |
+| - | the stronger model after two failed tries, not only after an error | #497 (R116) |
+| h | a small package per agent: the ticket, files to change, callers and tests | #509 |
+| j | time, tokens and change size per ticket; warn when similar work gets slower | #510 |
+| i | plan for splitting the biggest code files and archiving old document history | #511 |
+
+Also open: #495 (R111), #498 (R116), #500 (R116), #501 (R117).
+
+**Scope:** tickets only. Nothing is built yet.
+
+

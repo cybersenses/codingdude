@@ -324,15 +324,22 @@ def covering_order(workdir: Path, changed: Sequence[str]) -> list[str]:
 
 
 CoverReason = Literal[
-    'passed', 'passed-so-far', 'failed', 'no-covering-tests', 'error']
+    'passed', 'passed-so-far', 'failed', 'no-test-finished',
+    'no-covering-tests', 'error']
 
 
-def _reason_for(failing: Sequence[str], left: Sequence[str]) -> CoverReason:
-    """The one place the reason of a finished check is decided."""
+def _reason_for(
+    failing: Sequence[str], left: Sequence[str], ran: Sequence[str] = (),
+) -> CoverReason:
+    """The one place the reason of a finished check is decided.
+
+    `ran` is what actually finished: with nothing finished there is nothing to
+    call passed, however many files the budget still had left (#502).
+    """
     if failing:
         return 'failed'
     if left:
-        return 'passed-so-far'
+        return 'passed-so-far' if ran else 'no-test-finished'
     return 'passed'
 
 
@@ -356,6 +363,10 @@ class CoverReport:
         if self.reason == 'passed-so-far':
             head = (f'covering tests: passed so far, '
                     f'{len(self.left_for_full_run)} files left for the full run')
+        elif self.reason == 'no-test-finished':
+            head = ('covering tests: no test file finished inside the budget, '
+                    f'{len(self.left_for_full_run)} covering test files '
+                    'were not run')
         elif self.reason == 'passed':
             head = f'covering tests: passed ({len(self.tests)} files)'
         elif self.reason == 'failed':
@@ -372,8 +383,6 @@ class CoverReport:
         lines = [self._header()]
         for t in self.tests:
             lines.append(f'  {t}')
-        if self.reason == 'passed-so-far' and not self.tests:
-            lines.append('  no test file finished inside the budget')
         if self.failing:
             lines.append('failing:')
             for node in self.failing:
@@ -454,6 +463,9 @@ def covering_env(workdir: Path) -> dict:
 
 
 _FAIL_RE = re.compile(r'^(?:FAILED|ERROR) (\S+)')
+#: vitest / jest name a failing test file as `FAIL  src/x.test.ts` or prefix the
+#: failing case with a cross.
+_JS_FAIL_RE = re.compile(r'^\s*(?:FAIL|[×✕])\s+(\S+)')
 
 
 def _parse_failing(stdout: str, stderr: str) -> tuple[str, ...]:
@@ -461,7 +473,7 @@ def _parse_failing(stdout: str, stderr: str) -> tuple[str, ...]:
     out: list[str] = []
     for stream in (stdout, stderr):
         for line in stream.splitlines():
-            m = _FAIL_RE.match(line)
+            m = _FAIL_RE.match(line) or _JS_FAIL_RE.match(line)
             if m:
                 node = m.group(1)
                 if node not in seen:
@@ -504,6 +516,45 @@ def pytest_argv(workdir: Path, tests: Sequence[str]) -> list[str]:
     if (Path(workdir) / 'pyproject.toml').is_file() and shutil.which('uv'):
         return ['uv', 'run', 'pytest', '-q', *tests]
     return [sys.executable, '-m', 'pytest', '-q', *tests]
+
+
+def _js_runner(workdir: Path) -> str:
+    """Which JS/TS runner the repo declares: `jest` or `vitest` (#502)."""
+    try:
+        pkg = json.loads((Path(workdir) / 'package.json').read_text(
+            encoding='utf-8'))
+    except (OSError, ValueError):
+        return 'vitest'
+    if not isinstance(pkg, dict):
+        return 'vitest'
+    deps: dict = {}
+    for key in ('dependencies', 'devDependencies'):
+        section = pkg.get(key)
+        if isinstance(section, dict):
+            deps.update(section)
+    if 'jest' in deps and 'vitest' not in deps:
+        return 'jest'
+    return 'vitest'
+
+
+def js_test_argv(workdir: Path, tests: Sequence[str]) -> list[str]:
+    """The repo's own JS/TS runner for `tests` — never pytest (#502).
+
+    `npx` is resolved to its real path: on Windows it is `npx.cmd`, which
+    `create_subprocess_exec` cannot start by the bare name.
+    """
+    npx = shutil.which('npx') or 'npx'
+    if _js_runner(workdir) == 'jest':
+        return [npx, '--no-install', 'jest', *tests]
+    return [npx, '--no-install', 'vitest', 'run', *tests]
+
+
+def test_argv(workdir: Path, rel: str) -> list[str]:
+    """The command that runs one covering test file: pytest for Python, the
+    repo's own JS/TS runner for a `.test.ts` / `.spec.js` file (#502)."""
+    if Path(rel).suffix in _JS_TS_EXTS:
+        return js_test_argv(workdir, [rel])
+    return pytest_argv(workdir, [rel])
 
 
 async def cover_files(
@@ -557,7 +608,7 @@ async def _cover_files(
     for rel in run_now:
         if ran and deadline - _now() <= 0:
             break
-        argv = pytest_argv(workdir, [rel])
+        argv = test_argv(workdir, rel)
         command = ' '.join(argv)
         started = _now()
         # The budget is the clock, not a file count: every file gets only what
@@ -580,7 +631,7 @@ async def _cover_files(
     done = set(ran)
     left = tuple(rel for rel in ordered if rel not in done)
     report = CoverReport(
-        True, _reason_for(failing, left),
+        True, _reason_for(failing, left, ran),
         tests=tuple(ran),
         command=command,
         exit_code=exit_code,
@@ -680,7 +731,7 @@ def _merge_reports(reports: Sequence[CoverReport]) -> CoverReport | None:
     failing = tuple(n for r in reports for n in r.failing)
     left = tuple(t for r in reports for t in r.left_for_full_run)
     return CoverReport(
-        True, _reason_for(failing, left),
+        True, _reason_for(failing, left, tests),
         tests=tests,
         command=reports[-1].command,
         exit_code=next((r.exit_code for r in reports if r.exit_code), 0),

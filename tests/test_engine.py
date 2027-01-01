@@ -219,3 +219,46 @@ async def test_onboarding_check_runs_after_the_drain(engine, workdir, monkeypatc
     assert order.index('boot-end') < order.index('onboarding-check')
     assert order.index('drain-end') < order.index('onboarding-check')
     assert 'boot-start' in order and 'drain-start' in order
+
+
+async def test_a_failing_covering_report_reaches_the_agent_before_the_answer(
+        engine, workdir, monkeypatch):
+    """#502: the end-of-run covering check used to be flushed after the model
+    had said it was done, and nothing read the report - so a red covering test
+    was a surprise at the push gate instead of the agent's own next turn."""
+    from pydantic_ai.messages import ToolCallPart
+
+    from codingdude import covering
+
+    async def failing_report(_workdir, changed, budget_seconds=30):
+        return covering.CoverReport(
+            True, 'failed', tests=('tests/test_alpha.py',),
+            command='pytest -q tests/test_alpha.py', exit_code=1,
+            failing=('tests/test_alpha.py::test_x',), summary='1 failed',
+        )
+
+    monkeypatch.setattr(covering, 'cover_files', failing_report)
+    turns: list[str] = []
+
+    def model_fn(messages, info):
+        texts = [
+            str(p.content) for m in messages for p in m.parts
+            if hasattr(p, 'content')
+        ]
+        turns.append(' '.join(texts))
+        if not any(isinstance(p, ToolCallPart) for m in messages for p in m.parts):
+            return ModelResponse(parts=[ToolCallPart(
+                tool_name='edit_file',
+                args={'path': 'src/app.py', 'old_text': 'return "hi"',
+                      'new_text': 'return "hello"'},
+            )])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    outcome = await engine.run(
+        prompt='change the greeting', workdir=workdir, model=scripted(model_fn))
+
+    assert outcome.output == 'done'
+    # the report arrived as an agent turn, before the answer stood
+    assert any('covering tests: failed' in t for t in turns[2:]), turns
+    assert outcome.covering is not None
+    assert outcome.covering.reason == 'failed'

@@ -18,6 +18,7 @@
 import ast
 import asyncio
 import functools
+import json
 import logging
 import os
 import re
@@ -214,7 +215,8 @@ _KILL_GRACE_SECONDS = 5.0
 
 async def _end_tree(
     proc: asyncio.subprocess.Process, registry: 'ProcessRegistry | None',
-) -> None:
+    *, drain: bool = False,
+) -> tuple[bytes, bytes]:
     """Kill a command's process tree and return once it has exited (#494).
 
     One teardown for the timeout and the cancellation path, so neither can
@@ -222,6 +224,10 @@ async def _end_tree(
     `taskkill` is itself a process that can fail or time out on a loaded
     machine; the direct child is then terminated by handle, so waiting for its
     exit always ends.
+
+    `drain` collects what the pipes still hold before they are closed: a
+    command killed at its timeout has usually printed the reason by then
+    (#502), and that output used to be thrown away with the pipes.
     """
     await asyncio.to_thread(_kill_tree_sync, proc.pid)
     deadline = time.monotonic() + _KILL_GRACE_SECONDS
@@ -232,9 +238,16 @@ async def _end_tree(
             except ProcessLookupError:
                 pass
         await asyncio.sleep(0.05)
+    stdout = stderr = b''
+    if drain:
+        if proc.stdout is not None:
+            stdout, _ = await _drain(proc.stdout)
+        if proc.stderr is not None:
+            stderr, _ = await _drain(proc.stderr)
     _close_pipes(proc)
     if registry is not None:
         registry.finish(proc.pid, status='killed', exit_code=proc.returncode)
+    return stdout, stderr
 
 
 class Captured(NamedTuple):
@@ -256,8 +269,14 @@ async def run_captured(
     env: dict | None = None,
     shell: bool = False,
     registry: 'ProcessRegistry | None' = None,
+    keep_partial: bool = False,
 ) -> Captured | None:
     """Run a command, capture output, kill on timeout.
+
+    `keep_partial` (#502): a command killed at its timeout returns what it had
+    already printed, as `Captured(code=-1)`, instead of None. The old contract
+    still holds for every caller that did not ask: None means "killed at the
+    timeout", with the output gone.
 
     Returns None when the process was killed after  seconds —
     callers format their own timeout message. One place so timeout
@@ -296,7 +315,14 @@ async def run_captured(
         while proc.returncode is None and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         if proc.returncode is None:
-            await _end_tree(proc, registry)
+            partial_out, partial_err = await _end_tree(
+                proc, registry, drain=keep_partial)
+            if keep_partial:
+                return Captured(
+                    code=-1,
+                    stdout=partial_out.decode(errors='replace'),
+                    stderr=partial_err.decode(errors='replace'),
+                )
             return None
 
         # Drain the pipes with a per-read grace window: stop as soon as the
@@ -694,7 +720,12 @@ def build_toolset(
         return '\n'.join(lines)
 
     def edit_file(path: str, old_text: str, new_text: str) -> str:
-        """Replace `old_text` with `new_text` — the match must be unique."""
+        """Replace `old_text` with `new_text` — the match must be unique.
+
+        Keep one call under 30 KB of new text: a bigger payload is cut off by
+        the output limit and arrives as invalid JSON. Split a large rewrite
+        into several edits.
+        """
         _guard_project_context(path)
         if capture:
             capture(resolve(path))
@@ -768,6 +799,10 @@ def build_toolset(
         `new_body` is the complete replacement definition (dedented if needed).
         Preferred over edit_file for whole-symbol rewrites — it cannot miss or
         duplicate matches.
+
+        Keep one call under 30 KB of new text: larger arrives truncated, as
+        invalid JSON. Replace the symbol with a shorter body first, then fill
+        the rest in with edit_file.
         """
         import textwrap
 
@@ -910,6 +945,10 @@ def build_toolset(
         their whitespace breaks them. Compose files with generated code and
         text content; when replacing heredoc-heavy code in an existing file,
         include the entire heredoc (delimiters included) in the match.
+
+        Keep one call under 30 KB: a bigger payload is cut off by the output
+        limit and arrives as invalid JSON. For a longer file, write the first
+        part, then append the rest with edit_file.
         """
         _guard_project_context(path)
         if capture:
@@ -997,7 +1036,44 @@ async def _resolve_gate(policy, command: str, always: bool = False,
             policy.on_pattern(pattern)
 
 
+#: The most a shell call may run for (#502): a longer job is a wait_for, not
+#: a longer timeout. The default stays 120 s.
+MAX_SHELL_TIMEOUT_SECONDS = 1800
+#: The most a shell command may sleep for before it is refused outright (#502).
+MAX_SHELL_SLEEP_SECONDS = 30
+
 _GIT_PUSH_RE = re.compile(r'\bgit\b[^;&|\n]*\bpush\b')
+#: A sleep that is a statement of its own - PowerShell's Start-Sleep (seconds
+#: or -Milliseconds), cmd's `timeout /t`, POSIX `sleep`. Anchored to a statement
+#: boundary so a pattern that merely says "sleep" is not read as one.
+_SLEEP_RE = re.compile(
+    r'(?:^|[;\n&|{(])\s*'
+    r'(?:start-sleep\s+(?:-seconds\s+|-s\s+)?(\d+(?:\.\d+)?)'
+    r'|start-sleep\s+-milliseconds\s+(\d+)'
+    r'|sleep\s+(\d+(?:\.\d+)?)'
+    r'|timeout\s+/t\s+(\d+))',
+    re.IGNORECASE,
+)
+
+
+def sleep_seconds(command: str) -> float:
+    """The total this shell command would sleep, in seconds (#502).
+
+    Every sleep statement it contains is added up, so a polling loop written
+    as two sleeps is refused on the sum, not on the larger one.
+    """
+    total = 0.0
+    for m in _SLEEP_RE.finditer(command or ''):
+        seconds, millis, posix, cmd_timeout = m.groups()
+        if millis:
+            total += int(millis) / 1000.0
+        elif cmd_timeout:
+            total += float(cmd_timeout)
+        elif posix:
+            total += float(posix)
+        else:
+            total += float(seconds)
+    return total
 
 
 def _is_direct_git_push(command: str) -> bool:
@@ -1053,6 +1129,21 @@ def build_shell_toolset(
         return masked
 
     async def shell(command: str, timeout: int = 120) -> str:
+        """Run one shell command in the project workdir.
+
+        The shell is PowerShell on Windows, bash elsewhere. There is no grep,
+        head, tail or sed: `Select-String -Pattern x` replaces grep,
+        `-TotalCount N` / `-Tail N` replace head and tail, and
+        `-replace 'a', 'b'` replaces sed. Anything longer than one line of
+        Python goes in a file under `.scratch/`, run as a file - a long
+        `python -c` one-liner is where quoting goes wrong.
+
+        `timeout` is seconds: default 120, **at most 1800**. A command that
+        runs out of time is killed and whatever it had printed is returned.
+
+        Do not wait with `Start-Sleep` over 30 seconds: use `wait_for`, which
+        returns the moment the process or the CI run ends.
+        """
         if _is_direct_git_push(command):
             # R92 #339: the shell is a second route to the remote and knows
             # nothing about the review record. Pushing goes through git_push,
@@ -1066,15 +1157,35 @@ def build_shell_toolset(
             # DE-3: the lane owns gating + execution (exec_in_sandbox_dir
             # core); the per-call timeout arg is the core's EXEC_TIMEOUT.
             return await lane.run(command)
+        waited = sleep_seconds(command)
+        if waited > MAX_SHELL_SLEEP_SECONDS:
+            # #502: polling a CI run or a process with a sleep was the single
+            # largest cost in a month of traces. Waiting has its own tool,
+            # and it returns the moment the thing ends.
+            raise ModelRetry(
+                f'a sleep of {waited:g} s is refused (limit '
+                f'{MAX_SHELL_SLEEP_SECONDS} s): this is polling, not work. '
+                'Use wait_for(pid=...) for a process this session started, or '
+                'wait_for(ci=...) for a CI run - it returns as soon as it ends.'
+            )
+        timeout = max(1, min(int(timeout), MAX_SHELL_TIMEOUT_SECONDS))
         decision = policy.decide(_mask_workdir(command))
         if decision in (NEEDS_GATE, DENIED):
             await _resolve_gate(policy, command, always=decision == DENIED)
         argv = shell_argv(command, shell_bin)
         started = time.time()
         cap = await run_captured(argv, cwd=workdir, timeout=timeout,
-                                 registry=registry)
-        if cap is None:
+                                 registry=registry, keep_partial=True)
+        if cap is None:  # legacy callers of run_captured: nothing kept
             return 'exit code: -1 (timed out)'
+        if cap.code == -1 and 'spawn failed' not in cap.stderr:
+            # #502: killed at the timeout - the output produced so far is
+            # the reason it hung, so it is returned, not thrown away.
+            partial = cap.combined
+            head = f'exit code: -1 (timed out after {timeout}s)'
+            if not partial:
+                return head + '\nno output before the timeout'
+            return head + '\n' + partial
         if on_render is not None:
             _register_new_renders(workdir, started, on_render)
         output = cap.combined
@@ -1139,10 +1250,147 @@ def build_shell_toolset(
         return f'[{status}]\n{out}' if out or status != 'running' else (
             out or '[no new output]')
 
+    async def wait_for(pid: str = '', ci: str = '', timeout: int = 600) -> str:
+        """Wait until a process or a CI run has ended; returns the moment it does.
+
+        `pid` is a process this session started (see `process_list`). `ci` is a
+        GitHub Actions run id, a run URL, or a branch name (its latest run).
+        `timeout` is the longest wait in seconds: default 600, at most 1800. On
+        a timeout it says what is still running and kills nothing. Use this
+        instead of a shell sleep that polls: it costs one call and returns as
+        soon as the thing ends.
+        """
+        if not pid and not ci:
+            raise ModelRetry(
+                'wait_for needs pid=... (a process from process_list) or '
+                'ci=... (a run id, run URL or branch) - nothing to wait for'
+            )
+        waited = max(1, min(int(timeout), MAX_SHELL_TIMEOUT_SECONDS))
+        if pid:
+            return await _wait_for_process(registry, pid, waited)
+        return await _wait_for_ci(workdir, ci, waited)
+
     return FunctionToolset([
         shell, process_list, process_poll, process_kill,
-        process_write, process_read,
+        process_write, process_read, wait_for,
     ])
+
+
+async def _wait_for_process(
+    registry: ProcessRegistry | None, pid: str, timeout: int,
+) -> str:
+    """`wait_for(pid=...)`: poll the registry until the process has ended (#502).
+
+    Polling the registry rather than the OS handle is what makes this end the
+    moment `run_captured` has recorded the exit; nothing is killed here.
+    """
+    if registry is None:
+        return 'process registry unavailable'
+    started = time.monotonic()
+    deadline = started + timeout
+    while True:
+        record = registry.poll(_pid(pid))
+        if record is None:
+            return (
+                f'pid {pid} was not registered by this session; use '
+                'process_list to see known processes.'
+            )
+        if record['status'] != 'running':
+            break
+        if time.monotonic() >= deadline:
+            return (
+                f'pid {pid} is still running after {timeout}s '
+                f'({record["command"]}); it was left running.'
+            )
+        await asyncio.sleep(0.5)
+    elapsed = time.monotonic() - started
+    tail = ''
+    session = registry.sessions.get(_pid(pid))
+    if session is not None:
+        out = session.read_new()
+        if out:
+            tail = '\n' + out[-4000:]
+    return (
+        f'pid {pid} {record["status"]} after {elapsed:.0f}s, exit code '
+        f'{record.get("exit_code")}{tail}'
+    )
+
+
+async def _ci_run_id(workdir: Path, ref: str) -> tuple[str | None, str]:
+    """Resolve a run id, URL or branch to the run id - and an error to show."""
+    text = (ref or '').strip()
+    if text.isdigit():
+        return text, ''
+    if '/actions/runs/' in text:
+        tail = text.rstrip('/').rsplit('/', 1)[-1]
+        if tail.isdigit():
+            return tail, ''
+    cap = await run_captured(
+        ['gh', 'run', 'list', '--branch', text, '--limit', '1',
+         '--json', 'databaseId'],
+        cwd=workdir, timeout=60,
+    )
+    if cap is None:
+        return None, f'gh run list timed out for branch {text!r}'
+    if cap.code == -1 and 'spawn failed' in cap.stderr:
+        return None, ('gh is not installed - waiting on CI needs the GitHub '
+                      'CLI (https://cli.github.com).')
+    if cap.code != 0:
+        return None, f'gh run list failed: {cap.combined[:400]}'
+    try:
+        runs = json.loads(cap.stdout or '[]')
+    except ValueError:
+        return None, f'gh run list gave no JSON: {cap.combined[:400]}'
+    if not runs:
+        return None, f'no CI run found for branch {text!r}'
+    return str(runs[0].get('databaseId')), ''
+
+
+async def _wait_for_ci(workdir: Path, ref: str, timeout: int) -> str:
+    """`wait_for(ci=...)`: poll a CI run until it is completed (#502).
+
+    One call instead of a `Start-Sleep` loop: the loop that cost 584 minutes
+    in a month of traces cost that because the wait was written in the shell.
+    """
+    run_id, problem = await _ci_run_id(workdir, ref)
+    if run_id is None:
+        return problem
+    started = time.monotonic()
+    deadline = started + timeout
+    while True:
+        cap = await run_captured(
+            ['gh', 'run', 'view', run_id, '--json',
+             'status,conclusion,displayTitle,headSha'],
+            cwd=workdir, timeout=60,
+        )
+        if cap is None:
+            return f'gh run view {run_id} timed out'
+        if cap.code == -1 and 'spawn failed' in cap.stderr:
+            return ('gh is not installed - waiting on CI needs the GitHub CLI '
+                    '(https://cli.github.com).')
+        data: dict = {}
+        try:
+            data = json.loads(cap.stdout or '{}')
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        status = str(data.get('status') or '')
+        if status == 'completed':
+            elapsed = time.monotonic() - started
+            return (
+                f'run {run_id} completed: {data.get("conclusion")} '
+                f'after {elapsed:.0f}s'
+                + (f' - {data.get("displayTitle")}' if data.get('displayTitle')
+                   else '')
+            )
+        if time.monotonic() >= deadline:
+            return (
+                f'run {run_id} is still {status or "unknown"} after {timeout}s'
+                + (f' ({data.get("displayTitle")})' if data.get('displayTitle')
+                   else '')
+            )
+        await asyncio.sleep(5)
 
 
 def _pid(raw: str) -> int:
@@ -1547,7 +1795,7 @@ def build_delegation_toolset(
         from pydantic_ai.settings import ModelSettings
 
         from .capabilities import will_think
-        from .child_run import child_guards, run_child
+        from .child_run import child_guards, run_child, said_so_far
         from .delegation import (
             CodingBrief,
             brief_prompt,
@@ -1701,6 +1949,10 @@ def build_delegation_toolset(
             from codingdude.tool_errors import error_feedback_toolset
 
             toolsets = [error_feedback_toolset(toolsets)]
+            # #502: the same read-once rule the main agent gets.
+            from codingdude.read_dedup import read_dedup_toolset
+
+            toolsets = [read_dedup_toolset(toolsets)]
             # R93-A: the operator kill-switch must be observed inside a delegation
             # too — otherwise AGENT_STOP goes unseen for the whole delegated run.
             # Applied OUTSIDE error feedback so `OperatorHalt` escapes unconverted
@@ -1727,6 +1979,8 @@ def build_delegation_toolset(
             # feeds both the Agent name and the DELEGATION_COMPLETED event, so the
             # trace and the event cannot drift into two vocabularies.
             span_name = delegate_span_name(function)
+            from .run_pipeline import TOOL_RETRIES
+
             sub_agent: Agent = Agent(
                 name=span_name,
                 model=session_model,
@@ -1734,6 +1988,11 @@ def build_delegation_toolset(
                 toolsets=toolsets,
                 model_settings=settings,
                 capabilities=delegation_caps,
+                # #502: the main agent's tool-retry budget, not pydantic-ai's
+                # default of 1 - a child hit the same deterministic edit
+                # failures (gate findings, stale reads) and stopped on the
+                # first one.
+                retries=TOOL_RETRIES,
             )
             sandbox_diff: str | None = None
             limits = child_usage_limits(
@@ -1750,11 +2009,14 @@ def build_delegation_toolset(
             aborted = False
             abort_reason: str | None = None
             output, unrepaired = '', []
+            # #502: every message the child produced, so a delegation aborted
+            # at its request budget can still return what it found.
+            seen: list = []
 
             async def _ask(prompt: str, history: list | None = None):
                 return await run_child(
                     sub_agent, prompt, usage=usage, usage_limits=limits,
-                    thinking=thinks, message_history=history,
+                    thinking=thinks, message_history=history, seen=seen,
                     on_retry=lambda exc: _emit({
                         'type': 'DELEGATION_RETRY',
                         'delegation_id': delegation_id,
@@ -1800,6 +2062,9 @@ def build_delegation_toolset(
                 # exactly what the operator needs (R94-B #346).
                 aborted = True
                 abort_reason = str(exc)
+                # #502: the request budget ran out mid-way - hand the parent
+                # what the child had said, instead of an empty return.
+                output = said_so_far(seen)
             if not aborted and write and isolated:
                 sandbox_diff = await _worktree_patch(agent_workdir, base_sha)
         # The accumulator holds the spend either way; `result.usage` is the
@@ -1856,9 +2121,17 @@ def build_delegation_toolset(
             message = delegation_abort_message(
                 abort_reason, limits, used_requests, cfg.max_requests
             )
-            stopped = _result(status='budget', reason=message)
+            # #502: what it had found before the budget ran out is the only
+            # part of an aborted delegation worth anything - return it.
+            found = output
+            stopped = _result(status='budget', reason=message,
+                              child_output=found)
             _record_outcome(stopped, write, time.monotonic() - started)
-            return message + render_envelope(stopped), stopped
+            body = message
+            if found:
+                body += ('\n\nWhat it had found before the budget ran out:\n'
+                         + found)
+            return body + render_envelope(stopped), stopped
         diff = (sandbox_diff or '') if (write and isolated) else ''
         returned = _result(status='returned', child_output=output, diff=diff)
         returned.could_not_do.extend(

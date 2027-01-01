@@ -149,3 +149,18 @@ def test_semgrep_layer_flags_fstring_sql_execute(tmp_path):
 @pytest.mark.skipif(not _semgrep_on_path, reason='semgrep not installed')
 def test_semgrep_layer_clean_source_stays_clean(tmp_path):
     assert scan_source('ok.py', CLEAN_PY, '.py', tmp_path) == []
+
+
+def test_a_scratch_probe_may_assert_and_nothing_else_is_excused(tmp_path):
+    """#502: a probe under .scratch is a throwaway script - its asserts are
+    checks it runs, the same sense B101 has in a test file. Every other rule
+    still applies there, and B101 still fires in shipped source."""
+    probe = 'assert 1 == 1\n'
+    assert scan_source('.scratch/probe.py', probe, '.py', tmp_path) == []
+    assert scan_source('src/ship.py', probe, '.py', tmp_path), (
+        'assert in shipped source is still a finding'
+    )
+    vuln = scan_source('.scratch/probe.py', VULN_PY, '.py', tmp_path)
+    assert any('B602' in f['id'] for f in vuln), (
+        f'a shell=True probe under .scratch must still be flagged; got {vuln}'
+    )

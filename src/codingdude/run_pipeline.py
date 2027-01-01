@@ -59,6 +59,11 @@ logger = logging.getLogger(__name__)
 # ponytail: flat 120s; per-model tuning only if legit audits start timing out.
 _POST_RUN_LLM_TIMEOUT_S = 120
 
+#: Tool retries one agent gets before its run stops (#502): the main agent's
+#: budget, and now the subagent's too - a child used to run with pydantic-ai's
+#: default of 1, so the first deterministic edit failure ended it.
+TOOL_RETRIES = 5
+
 #: Tools whose results carry verification evidence for the claims audit
 #: (#312): evaluate_work/submit_verdict verdicts were invisible, so true
 #: 'Evaluator verdict: PASS' claims got challenged. Review round on
@@ -290,7 +295,7 @@ class PromptAssembler:
         return model_settings
 
     def agent(self, resolved: Model, instructions: str, toolsets, settings=None,
-              retries: int = 5, capabilities: list | None = None,
+              retries: int = TOOL_RETRIES, capabilities: list | None = None,
               name: str = 'agent') -> Agent:
         """The run's Agent: model + instructions + toolsets + settings.
 
