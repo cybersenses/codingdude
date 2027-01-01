@@ -411,7 +411,7 @@ def test_evaluate_keeps_its_ticket_contract():
     from codingdude.evaluator import WorkEvaluator
 
     assert list(inspect.signature(WorkEvaluator.evaluate).parameters) == [
-        'self', 'ticket_id', 'attempt_id', 'trigger', 'step_index']
+        'self', 'ticket_id', 'attempt_id', 'trigger', 'step_index', 'copy']
 
 
 # --- it still loads (R111) --------------------------------------------------
