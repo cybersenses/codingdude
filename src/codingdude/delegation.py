@@ -23,9 +23,10 @@ Two halves, both about the parent-to-subagent boundary:
   task text, existence-verified by a bounded scan of the workdir, plus the
   governing `## Contract` section from docs/specs/*.md when one references a
   verified symbol. No codegraph dependency — it's an MCP server, not a library.
-- **Budget (R93-A)**: the delegated run shares the parent's usage accumulator,
-  so its request allowance is a *slice* of the session total rather than a
-  fresh grant (`child_usage_limits`).
+- **Budget (R93-A, #519)**: the delegated run spends on its OWN accumulator
+  and gets its own request allowance (`child_usage_limits`); the spend is
+  added to the parent's accumulator when the child ends, so the session's
+  cost and token ceilings still bind the whole run.
 """
 
 import re
@@ -200,7 +201,15 @@ def coding_brief_prompt(brief: CodingBrief) -> str:
     REQ-1 names.
     """
     parts = [brief.task]
-    extras: list[str] = []
+    extras: list[str] = [
+        # #520: the child has a shell, and on Windows any text-mode write
+        # there (`python -c open(p,'w')`, PowerShell `Set-Content`/`>`) turns
+        # every LF into CRLF - git diff then reports the whole file replaced.
+        'Write files with edit_file or write_file (edit_symbol for a whole '
+        'function), never through a shell command or a python one-liner: a '
+        'Windows text-mode write turns every LF into CRLF and the returned '
+        'diff becomes a whole-file rewrite.',
+    ]
     if brief.files_in_scope:
         extras.append(
             'Files in scope (touch nothing outside these): '
@@ -232,21 +241,19 @@ def child_usage_limits(
     used_requests: int, parent_limits: UsageLimits | None, max_requests: int,
     *, used_cost: float | Decimal | None = None, max_cost_usd: float | None = None,
 ) -> UsageLimits:
-    """`UsageLimits` for a delegated run that shares the parent's accumulator.
+    """`UsageLimits` for a delegated run: its own `RunUsage` and its own budget.
 
-    A delegated run is handed the parent's `ctx.usage` so its spend is visible
-    to the run that caused it (R93-A). That accumulator already holds whatever
-    the session spent, so the child cannot be given a bare
-    `UsageLimits(request_limit=max_requests)`: on any session that had already
-    made `max_requests` requests, the delegation's *first* request would trip
-    the limit. Instead the child's cap is the session total it is allowed to
-    reach — `used + max_requests` — which preserves "this delegation may spend
-    at most `max_requests` more requests".
+    #519: every delegation spends on its OWN accumulator, so the request cap is
+    the delegate's own allowance — `used_requests` is that child's prior spend
+    (zero when the accumulator is fresh) plus `max_requests`. A sibling job
+    running at the same time has its own counter and cannot eat this budget.
+    The child's spend is added to the run's accumulator when it ends
+    (`RunUsage.incr`), so the run still pays for it.
 
-    The parent's other limits (cost, tokens) are carried over unchanged: a
-    delegation that pushes the session over a cost cap must abort exactly as
-    the parent would. The parent's own `request_limit`, when tighter than the
-    delegation slice, still wins — a delegation may never outrun the session.
+    R93-A: the parent's cost and token ceilings are carried over unchanged, so
+    a delegation that pushes the session over a cost cap still aborts exactly
+    as the parent would. The parent's own `request_limit`, when tighter than
+    this budget, still wins — a delegation may never outrun the session.
 
     R94-B (#346): `max_cost_usd` is now a *ceiling*, not a receipt. It is
     translated into the same slice arithmetic — `already spent + allowance`,
@@ -363,11 +370,11 @@ def delegation_abort_message(
     session_cap = limits.request_limit
     slice_cap = delegation_slice(used_requests, max_requests)
     if session_cap is not None and session_cap < slice_cap:
-        # The session's own limit bound the delegation, not its slice
-        # (child_usage_limits takes the min) — say which one fired.
+        # What was left of the session's own limit bound the delegation, not
+        # its budget (child_usage_limits takes the min) — say which one fired.
         return (
-            'delegation aborted: the session request limit of '
-            f'{session_cap} was reached before the delegation slice of '
+            'delegation aborted: the session had only '
+            f'{session_cap} request(s) left before the delegation budget of '
             f'{max_requests} could be spent. Raise '
             '[models].request_limit or split the task.'
         )
@@ -413,8 +420,9 @@ class NetUsage:
 class DelegatedSpend:
     """What this run's delegations spent, so usage rows stay disjoint.
 
-    R93-A hands every delegated run the parent's `ctx.usage`, so the parent's
-    own `result.usage` already contains the delegated requests and tokens. The
+    #519 has every delegated run spend on its own `RunUsage`, then add that
+    spend to the run's accumulator (`RunUsage.incr`), so the parent's own
+    `result.usage` still contains the delegated requests and tokens. The
     delegation still writes its own usage row (that's the `by_function`
     attribution from #298) — and two rows describing the same spend double-count
     in `db.session_usage`, which sums the table and is what the Budget Cap

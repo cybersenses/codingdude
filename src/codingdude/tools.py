@@ -1138,10 +1138,29 @@ def out_of_project_copy(command: str, workdir: Path) -> str:
     Ceiling: a script invoked by name that clones internally is not detected
     (same as _is_direct_git_push); closing that needs the sandbox/lane layer.
     """
+    import shlex
+
     from .worktrees import _inside_project
 
     resolved_workdir = workdir.resolve()
-    tokens = command.split()
+
+    def _tokenize(command: str) -> list[str]:
+        # Quote-aware: a double- or single-quoted argument is ONE token, even
+        # with spaces inside. posix=False keeps backslashes literal (no escape
+        # handling); surrounding quotes are stripped afterwards. On a tokeniser
+        # error, fall back to the plain split.
+        try:
+            tokens = shlex.split(command, posix=False)
+        except ValueError:
+            return command.split()
+        out = []
+        for tok in tokens:
+            if len(tok) >= 2 and (tok[0] == tok[-1] == '"' or tok[0] == tok[-1] == "'"):
+                tok = tok[1:-1]
+            out.append(tok)
+        return out
+
+    tokens = _tokenize(command)
 
     # A leading `cd <dir>` or a `-C <dir>` flag moves the target's base.
     base = resolved_workdir
@@ -1599,12 +1618,10 @@ def _usage_totals(usage) -> _UsageTotals:
 def _usage_delta(before: _UsageTotals, after) -> _UsageTotals:
     """What *this delegation* spent, not what the session has spent so far.
 
-    R93-A hands the delegated run the parent's `RunUsage` so its spend is
-    visible to the run that caused it. That makes `result.usage` the session's
-    cumulative total, so billing it directly would charge the whole session to
-    every delegation — and the parent bills the same spend again on its own
-    result. The difference against the snapshot taken before the run is the
-    delegation's own share.
+    #519: a delegated run's `usage` is its own `RunUsage`, so this is now a
+    read of that accumulator (the snapshot before the run is zero). It stays
+    as the one place that difference is computed, so a caller holding a
+    cumulative accumulator still bills only its own slice.
     """
     now = _usage_totals(after)
     return _UsageTotals(
@@ -1633,6 +1650,60 @@ async def _head_sha(worktree: Path) -> str:
     return cap.stdout.strip() if cap and cap.code == 0 else 'HEAD'
 
 
+#: What a child's diff is taken over: the whole tree minus bytecode, which is
+#: not a change and, being binary, would make the patch unappliable.
+_DIFF_SCOPE = ['--', '.', ':(exclude,glob)**/__pycache__/**']
+
+
+async def _restore_base_endings(worktree: Path, base_sha: str) -> list[str]:
+    """Undo a wholesale line-ending conversion in the child's own files (#520).
+
+    A child has a shell, and on Windows any text-mode write there - `python -c
+    open(p,'w')`, PowerShell `Set-Content`/`>`, a here-string - turns every LF
+    of the written text into CRLF (probe: `python -c
+    "open('t.txt','w').write('a\\nb\\n')"` writes b'a\\r\\nb\\r\\n'). The file's
+    content is unchanged, so `git diff` then reports every line replaced and
+    the returned patch is a whole-file rewrite.
+
+    A file is repaired only when the base blob has no CR at all, the copy on
+    disk contains CRLF, and the copy has no bare LF (so it is not a mixed file
+    someone means to have). Returns the rewritten paths.
+    """
+    listing = await run_captured(
+        ['git', 'diff', '--name-only', '-z', base_sha, *_DIFF_SCOPE],
+        cwd=worktree, timeout=60)
+    if not listing or listing.code != 0:
+        return []
+    repaired: list[str] = []
+    for rel in (name for name in listing.stdout.split('\0') if name):
+        target = worktree / rel
+        if not target.is_file():
+            continue
+        try:
+            current = target.read_bytes()
+        except OSError:
+            continue
+        if b'\r\n' not in current:
+            continue
+        if b'\n' in current.replace(b'\r\n', b''):
+            continue  # mixed endings in the copy: not a text-mode rewrite
+        base = await run_captured(
+            ['git', 'show', f'{base_sha}:{rel}'], cwd=worktree, timeout=60)
+        if not base or base.code != 0 or '\r' in base.stdout:
+            continue  # no base blob, or a base that already carried CR
+        try:
+            text = current.replace(b'\r\n', b'\n').decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        _atomic_write(target, text)
+        repaired.append(rel)
+    if repaired:
+        logging.getLogger('codingdude.tools').warning(
+            'line endings restored to the base file (LF): %s',
+            ', '.join(repaired))
+    return repaired
+
+
 async def _worktree_patch(worktree: Path, base_sha: str) -> str:
     """Everything the child changed since `base_sha`, as git wrote it (#483).
 
@@ -1641,12 +1712,17 @@ async def _worktree_patch(worktree: Path, base_sha: str) -> str:
     Against the commit the worktree started from, so work the child staged or
     committed is in it. Bytecode is not a change, and as a binary file it
     would make the whole patch unappliable.
+
+    #520: a text-mode write in the child's own shell converts an LF file to
+    CRLF, so `_restore_base_endings` puts the base file's endings back first:
+    the diff is then the change the child made, not every line of the file.
     """
+    await _restore_base_endings(worktree, base_sha)
     # intent-to-add so newly created files appear in the diff
     await run_captured(['git', 'add', '-N', '-A'], cwd=worktree, timeout=60)
     cap = await run_captured(
-        ['git', 'diff', '--no-color', '--no-ext-diff', base_sha, '--', '.',
-         ':(exclude,glob)**/__pycache__/**'], cwd=worktree, timeout=60)
+        ['git', 'diff', '--no-color', '--no-ext-diff', base_sha, *_DIFF_SCOPE],
+        cwd=worktree, timeout=60)
     return cap.stdout if cap and cap.code == 0 else ''
 
 
@@ -1697,10 +1773,12 @@ def build_delegation_toolset(
     R93-A: `ctx` is pydantic-ai's run context, so it is the first parameter
     and is absent from the model-visible schema. The subagent keeps its own
     message history — it never sees the parent conversation, which is the
-    documented shape for delegation — but it shares the parent's `usage`
-    accumulator, so delegated requests and tokens count against the run that
-    caused them, and its request budget is the delegation slice
-    `used + [delegation].max_requests` rather than a fresh allowance.
+    documented shape for delegation — and #519 gives it its own `usage`
+    accumulator with a request budget of `[delegation].max_requests` per job,
+    so jobs running at the same time do not spend one budget between them.
+    Its spend is added to the run's accumulator when it ends, so delegated
+    requests and tokens still count against the run that caused them and the
+    session's cost and token ceilings still bind.
 
     `spend_ledger` (a `delegation.DelegatedSpend`) records each delegation's
     slice so the run's own usage row can be charged the remainder; without it
@@ -1895,21 +1973,49 @@ def build_delegation_toolset(
         neither makes a fresh worktree and tears it down as before.'''
         if depth >= MAX_DEPTH:
             return _depth_refusal(task, function)
-        delegation_id, before = _new_delegation_id(), _usage_totals(ctx.usage)
+        from pydantic_ai.usage import RunUsage
+
+        from .delegation import fanout_share
+
+        delegation_id = _new_delegation_id()
         started = time.monotonic()
+        # #519: the child spends on its OWN accumulator, so its request budget
+        # (`cfg.max_requests`) is neither shared with the parent nor with a
+        # sibling delegation running at the same time. The spend is added to
+        # the run's accumulator when the child ends, so the session's cost and
+        # token ceilings still bind the whole run (see _run_child's `usage`).
+        #
+        # What the child may still reach of each session ceiling is the
+        # REMAINDER (`fanout_share(..., 1)`), not the absolute limit: with a
+        # counter of its own a child given the absolute limit could spend the
+        # whole ceiling on top of what the session already spent. Two sibling
+        # delegations in one turn each take the remainder as measured when they
+        # start, so the ceiling can be overshot by a concurrent pair;
+        # ponytail: no shared lock across concurrent children, add one when
+        # the overshoot is observed in a run.
+        child_usage = RunUsage()
         try:
-            # R93-A: a single delegation runs on the parent's own accumulator.
-            text, _ = await _run_child(
-                ctx.usage, ctx.usage_limits, delegation_id, task,
-                write=write, function=function, files_in_scope=files_in_scope,
-                acceptance=acceptance, partition=partition, forbidden=forbidden,
-                evidence_required=evidence_required, branch=branch, worktree=worktree)
+            remaining = fanout_share(ctx.usage_limits, ctx.usage, 1)
+        except ValueError as exc:
+            _refused('DELEGATION_REFUSED', 'budget-exhausted', detail=str(exc))
+            raise ModelRetry(f'budget-exhausted: {exc}') from exc
+        try:
+            try:
+                text, _ = await _run_child(
+                    child_usage, remaining, delegation_id, task,
+                    write=write, function=function,
+                    files_in_scope=files_in_scope, acceptance=acceptance,
+                    partition=partition, forbidden=forbidden,
+                    evidence_required=evidence_required, branch=branch,
+                    worktree=worktree)
+            finally:
+                ctx.usage.incr(child_usage)
         except ModelRetry:
             raise  # refused before it ran: the agent is asked to correct itself
         except Exception as exc:
             _record_outcome(
                 _dead_child(delegation_id, function, exc,
-                            _usage_delta(before, ctx.usage)), write,
+                            _usage_totals(child_usage)), write,
                 time.monotonic() - started)
             raise
         return text
@@ -1941,10 +2047,12 @@ def build_delegation_toolset(
         fanned_out: bool = False,
     ) -> tuple[str, DelegationResult]:
         """One child, from brief to envelope: what the model reads, and the
-        same as data. `usage` is the accumulator it spends on - the parent's
-        for `delegate`, its own for each child of a fan-out, which then bills
-        them itself (`bill=False`). The acceptance of a fan-out is written for
-        the whole plan, so it briefs the child but does not judge its unit."""
+        same as data. `usage` is the child's OWN accumulator (#519), so its
+        request budget is `cfg.max_requests` whether it runs alone or beside
+        other jobs; the caller adds that spend to the run's accumulator. A
+        fan-out bills its children itself (`bill=False`). The acceptance of a
+        fan-out is written for the whole plan, so it briefs the child but does
+        not judge its unit."""
         from pydantic_ai import Agent
         from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.settings import ModelSettings
@@ -2066,10 +2174,10 @@ def build_delegation_toolset(
             else:
                 run_input = brief_prompt(brief)
                 instruction_prompt = 'delegation'
-            # R93-A: the delegated run is handed the parent's `ctx.usage`, so its
-            # request budget is measured from what the session has already spent
-            # (see delegation.child_usage_limits for why a bare limit is wrong),
-            # and its bill is the difference against this snapshot.
+            # #519: `usage` is the child's OWN accumulator, so its request
+            # budget starts from zero (`child_usage_limits` caps it by
+            # `cfg.max_requests` and by whatever the caller left of the
+            # session's ceilings), and its bill is what that accumulator holds.
             usage_before = _usage_totals(usage)
             used_requests = usage_before.requests
             _emit({'type': 'DELEGATION_STARTED', 'task': task[:200],
@@ -2463,6 +2571,14 @@ def build_delegation_toolset(
             _refused('DELEGATION_REFUSED', 'budget-exhausted', plan_id=plan_id,
                      detail=str(exc))
             raise ModelRetry(f'budget-exhausted: {exc}') from exc
+        if share is not None and share.request_limit is not None:
+            # #519: a child's request budget is its own allowance, capped by
+            # its share of what the session has left - so no job is starved by
+            # a sibling and the session's own request ceiling still holds.
+            from dataclasses import replace
+
+            share = replace(share, request_limit=min(
+                share.request_limit, max(1, int(cfg.max_requests))))
         registry.retire(plan_id)
         await _consent(
             f'delegate_many {plan_id}: {len(tasks)} subagents write in '

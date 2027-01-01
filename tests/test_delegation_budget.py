@@ -263,17 +263,79 @@ async def test_an_aborted_delegation_is_still_billed_and_traced(workdir, tmp_pat
 
 
 async def test_the_abort_message_names_the_limit_that_actually_fired(workdir):
-    """`child_usage_limits` takes the min of the delegation slice and the
-    session cap; blaming the delegation's 40 when the session's own limit bound
-    it sends the operator to the wrong setting."""
+    """`child_usage_limits` takes the min of the delegation's own budget and
+    what is left of the session's; blaming the delegation's 40 when a tighter
+    session limit bound it sends the operator to the wrong setting."""
+    ctx = _ctx(requests=8, limits=UsageLimits(request_limit=10))
+    toolset = build_delegation_toolset(
+        workdir, _chatty(), session_id='s1',
+        delegation_config=DelegationConfig(max_requests=40),
+    )
+    out = await _tool(toolset).function(ctx, task='loop')
+    assert 'only 2 request(s) left' in out
+    assert 'exceeded the delegation budget' not in out
+
+
+async def test_a_session_at_its_ceiling_refuses_before_spending(workdir):
+    """The run's ceiling holds: nothing is left, so the delegation never runs."""
+    from pydantic_ai import ModelRetry
+
+    ctx = _ctx(requests=10, limits=UsageLimits(request_limit=10))
+    toolset = build_delegation_toolset(
+        workdir, _chatty(), session_id='s1',
+        delegation_config=DelegationConfig(max_requests=40),
+    )
+    with pytest.raises(ModelRetry, match='budget-exhausted'):
+        await _tool(toolset).function(ctx, task='loop')
+    assert ctx.usage.requests == 10
+
+
+async def test_a_session_with_room_gives_the_delegation_its_own_budget(workdir):
+    """#519: the child has its own counter, so a session with room left hands
+    it the full `max_requests` and pays for what it spent."""
+    ctx = _ctx(requests=10, limits=UsageLimits(request_limit=500))
+    toolset = build_delegation_toolset(
+        workdir, _chatty(), session_id='s1',
+        delegation_config=DelegationConfig(max_requests=3),
+    )
+    out = await _tool(toolset).function(ctx, task='loop')
+    assert 'delegation budget of 3' in out
+    assert 'session request limit' not in out
+    assert ctx.usage.requests == 13
+
+
+async def test_only_the_sessions_remaining_budget_is_offered(workdir):
+    """The run's ceiling stays the run's ceiling: a session one request from
+    its limit does not hand a child a fresh 40 on top of what it spent."""
     ctx = _ctx(requests=100, limits=UsageLimits(request_limit=101))
     toolset = build_delegation_toolset(
         workdir, _chatty(), session_id='s1',
         delegation_config=DelegationConfig(max_requests=40),
     )
     out = await _tool(toolset).function(ctx, task='loop')
-    assert 'session request limit of 101' in out
-    assert 'budget of 40' not in out
+    assert 'delegation aborted' in out
+    assert ctx.usage.requests == 101
+
+
+async def test_two_concurrent_delegations_each_get_their_own_requests(workdir):
+    """#519: two jobs in one turn share neither the counter nor the budget.
+
+    With one shared accumulator the first child to reach the limit aborted the
+    other as well, and the pair spent one budget between them."""
+    import asyncio
+
+    ctx = _ctx()
+    toolset = build_delegation_toolset(
+        workdir, _chatty(), session_id='s1',
+        delegation_config=DelegationConfig(max_requests=3),
+    )
+    tool = _tool(toolset).function
+    first, second = await asyncio.gather(
+        tool(ctx, task='one'), tool(ctx, task='two'))
+    assert 'delegation budget of 3' in first
+    assert 'delegation budget of 3' in second
+    # each child spent its own 3, and the run's accumulator holds both
+    assert ctx.usage.requests == 6
 
 
 async def test_the_abort_message_names_the_delegation_budget_when_it_binds(workdir):

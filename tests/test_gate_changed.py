@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import gate_changed  # noqa: E402 - after the sys.path insert by design
+import gate_pytest  # noqa: E402 - after the sys.path insert by design
 
 
 def _git(workdir: Path, *args: str) -> None:
@@ -86,7 +87,7 @@ def test_run_calls_pytest_with_the_covering_files(tmp_path):
     (repo / "src" / "beta.py").write_text("B = 2\n", encoding="utf-8")
     seen: list[list[str]] = []
 
-    def fake_pytest(argv):
+    def fake_pytest(argv, plugins=None):
         seen.append(list(argv))
         return 0
 
@@ -154,7 +155,7 @@ def test_run_distance_two_not_run_and_left_for_ci_line(tmp_path, capsys):
     (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
     seen: list[list[str]] = []
 
-    def fake_pytest(argv):
+    def fake_pytest(argv, plugins=None):
         seen.append(list(argv))
         return 0
 
@@ -182,17 +183,38 @@ def _repo_six_tests(tmp_path):
     return repo
 
 
-def test_run_with_six_covering_files_adds_n_4(tmp_path):
+def test_run_with_six_covering_files_adds_n_workers(tmp_path, monkeypatch):
+    """#514: the worker count is read from the env, so pin the env, not the
+    ambient one: a machine with PYTEST_WORKERS set must not fail this test."""
+    monkeypatch.setenv("PYTEST_WORKERS", "2")
     repo = _repo_six_tests(tmp_path)
     (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
     seen: list[list[str]] = []
 
-    def fake_pytest(argv):
+    def fake_pytest(argv, plugins=None):
         seen.append(list(argv))
         return 0
 
     assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
-    assert seen == [["-q", "-n", "4", "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py", "tests/test_alpha_5.py"]]
+    assert seen == [["-q", "-n", "2", "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py", "tests/test_alpha_5.py"]]
+
+
+def test_run_with_six_covering_files_arms_the_whole_suite_watchdog(tmp_path):
+    repo = _repo_six_tests(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    plugins_seen: list[list] = []
+
+    def fake_pytest(argv, plugins=None):
+        plugins_seen.append(plugins)
+        return 0
+
+    assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
+    assert len(plugins_seen) == 1
+    watchdog = plugins_seen[0][0]
+    assert isinstance(watchdog, gate_pytest.Watchdog)
+    # the documented default delay, as a literal: comparing against
+    # gate_pytest.linger_seconds() would agree even if the default drifted
+    assert watchdog.seconds == 30.0
 
 
 def test_run_with_five_covering_files_has_no_n(tmp_path):
@@ -203,7 +225,7 @@ def test_run_with_five_covering_files_has_no_n(tmp_path):
     (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
     seen: list[list[str]] = []
 
-    def fake_pytest(argv):
+    def fake_pytest(argv, plugins=None):
         seen.append(list(argv))
         return 0
 

@@ -19,6 +19,10 @@
 #496 covering check which test files cover the changed paths (the import
 graph, never the whole suite) and runs only those. The full suite runs once in
 CI; `gates.bat --full` is the explicit opt-in.
+
+More than 5 covering test files run on `gate_pytest.workers()` workers, with
+the same `Watchdog` plugin the full-suite run gets (#514); 5 or fewer run
+serially in this process.
 """
 from __future__ import annotations
 
@@ -108,13 +112,19 @@ def run(workdir: Path | None = None, pytest_main=None) -> int:
         print(f'[gates] {len(transitive) - len(tests)} covering test file(s) left for CI')
     print(f'[gates] pytest {len(tests)} covering test file(s) ...')
     argv = ['-q']
-    if len(tests) > 5:
+    workers_run = len(tests) > 5
+    if workers_run:
         argv += ['-n', gate_pytest.workers()]
     argv += tests
     if pytest_main is None:
         import pytest
 
         pytest_main = pytest.main
+    if workers_run:
+        # #514: the same watchdog the full-suite run arms - a workers run can
+        # leave live threads behind just as the whole suite can.
+        return int(pytest_main(
+            argv, plugins=[gate_pytest.Watchdog(gate_pytest.linger_seconds())]))
     return int(pytest_main(argv))
 
 
