@@ -132,8 +132,14 @@ async def test_spend_is_charged_once_and_to_the_child_that_spent_it(repo, tmp_pa
     extra = set_to('beta', 3) + f'\nRUN: {PY} -c "print(1)"'
     await fleet.run(await fleet.plan('alpha', 'beta'), [set_to('alpha', 2), extra])
     done = {e['delegation_id']: e['requests'] for e in fleet.of('DELEGATION_COMPLETED')}
-    order = [e['delegation_id'] for e in fleet.of('DELEGATION_STARTED')]
-    assert [done[i] for i in order] == [2, 3]
+    # The two children start concurrently (max_parallel 2), so the STARTED
+    # order is a race: the charge is matched to the task that spent it.
+    def charged_to(tag: str) -> list[int]:
+        return [done[e['delegation_id']] for e in fleet.of('DELEGATION_STARTED')
+                if tag in e['task']]
+
+    assert charged_to('alpha to 2') == [2]
+    assert charged_to('beta to 3') == [3]
     assert fleet.ctx.usage.requests == fleet.spend.requests == 5
     assert db.session_usage(session)['requests'] == 5
     assert fleet.spend.net(fleet.ctx.usage).requests == 0
