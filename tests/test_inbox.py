@@ -17,22 +17,37 @@
 request fails or the run ends first."""
 
 import pytest
+from pydantic_ai.exceptions import FallbackExceptionGroup
 from pydantic_ai.messages import ToolReturnPart, UserPromptPart
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from codingdude.inbox import Inbox
 from codingdude.messages import decode_messages
 
 
+@pytest.fixture(autouse=True)
+def no_backup_model(monkeypatch):
+    """A provider key left in the environment by another test arms the engine's
+    own backup model, which then answers, or fails, for the scripted one."""
+    for key in ('ZAI_API_KEY', 'DEEPSEEK_API_KEY'):
+        monkeypatch.delenv(key, raising=False)
+
+
 def prompts(messages):
     return [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)]
 
 
-async def drive(engine, workdir, respond, inbox, **kwargs):
+async def drive(engine, workdir, respond, inbox, backup=None, **kwargs):
     events = []
+    model = FunctionModel(stream_function=respond, model_name='scripted')
+    if backup:
+        model = FallbackModel(
+            model, FunctionModel(stream_function=backup, model_name='backup'),
+            fallback_on=(TimeoutError,))
     outcome = await engine.run(
         prompt='start', workdir=workdir, emit=events.append, inbox=inbox,
-        model=FunctionModel(stream_function=respond, model_name='scripted'), **kwargs)
+        model=model, **kwargs)
     stored = prompts(decode_messages(engine._db.load_messages(outcome.session_id)))
     return outcome, events, stored
 
@@ -139,3 +154,52 @@ async def test_a_message_after_the_last_answer_is_never_called_stored(engine, wo
     _, events, stored = await drive(engine, workdir, respond, inbox)
     inbox.put('m1', 'too late')
     assert kinds(events, READ, STORED) == [] and 'too late' not in stored
+
+
+async def test_the_backup_model_reads_the_message_too(engine, workdir):
+    inbox, first, second = Inbox(), [], []
+
+    async def respond(messages, info):
+        first.append(prompts(messages))
+        if len(first) == 1:
+            inbox.put('m1', 'use tabs')
+            yield {0: DeltaToolCall(name='read_file', json_args='{"path": "README.md"}')}
+        else:
+            raise TimeoutError('request timed out')
+
+    async def backup(messages, info):
+        second.append(prompts(messages))
+        yield 'tabs then'
+
+    outcome, events, stored = await drive(engine, workdir, respond, inbox, backup)
+    assert outcome.output == 'tabs then'
+    assert second[0].count('use tabs') == 1 and stored.count('use tabs') == 1
+    assert kinds(events, READ, STORED) == [(READ, 'm1'), (STORED, 'm1')]
+
+
+async def test_a_message_survives_when_the_backup_fails_as_well(engine, workdir):
+    """The failure then arrives as a group, and nothing was stored: the message
+    is still unread for the worker's resume, or for the server's next run."""
+    inbox, calls, down = Inbox(), [], [True]
+
+    async def respond(messages, info):
+        calls.append(prompts(messages))
+        if len(calls) == 1:
+            inbox.put('m1', 'use tabs')
+            yield {0: DeltaToolCall(name='read_file', json_args='{"path": "README.md"}')}
+        elif down[0]:
+            raise TimeoutError('request timed out')
+        else:
+            yield 'tabs then'
+
+    async def backup(messages, info):
+        raise TimeoutError('request timed out')
+        yield  # pragma: no cover - makes it a generator
+
+    session = engine._db.create_session(workdir)
+    with pytest.raises(FallbackExceptionGroup):
+        await drive(engine, workdir, respond, inbox, backup, session_id=session)
+    down[0] = False
+    _, events, stored = await drive(engine, workdir, respond, inbox, backup, session_id=session)
+    assert calls[-1].count('use tabs') == 1 and stored.count('use tabs') == 1
+    assert kinds(events, STORED) == [(STORED, 'm1')]
