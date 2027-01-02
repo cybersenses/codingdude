@@ -194,12 +194,20 @@ async def review_diff_findings(db, session_id: str, config_home, review_model, t
     from .config import config_home as _ch
     from .directives import build_directive_layers
 
-    workdir = db.session_workdir(session_id)
+    workdir = _session_files(db, session_id)
     checklist = build_directive_layers(_ch(), Path(workdir)) if workdir else ''
     return await _review_impl(
         db, session_id, review_model, checklist, plan=None, thinking=thinking,
         models=models,
     )
+
+
+def _session_files(db, session_id: str) -> str | None:
+    """Where the session's files are: its own copy when it has one (#504)."""
+    from .session_copies import session_folder
+
+    workdir = db.session_workdir(session_id)
+    return str(session_folder(workdir, session_id)) if workdir else None
 
 
 async def _run_review(db, session_id: str, review_model, plan: dict, thinking: ThinkingSetting | None = None, models=None) -> str:
@@ -212,7 +220,7 @@ async def _run_review(db, session_id: str, review_model, plan: dict, thinking: T
     from .config import config_home
     from .directives import build_directive_layers
 
-    workdir = db.session_workdir(session_id)
+    workdir = _session_files(db, session_id)
     checklist = build_directive_layers(config_home(), Path(workdir)) if workdir else ''
     return await _review_impl(
         db, session_id, review_model, checklist, plan=plan, thinking=thinking,
@@ -256,7 +264,7 @@ async def _review_impl(db, session_id: str, review_model, checklist: str, plan, 
     from .prompts import load_prompt
 
 
-    workdir = db.session_workdir(session_id)
+    workdir = _session_files(db, session_id)
     # R92 #339: review the BRANCH, not just the work tree. The old `git diff
     # HEAD` is empty once work is committed — which is exactly when a pre-push
     # review runs — so the seam reviewed nothing and reported CLEAN. The same

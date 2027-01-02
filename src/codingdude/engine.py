@@ -41,6 +41,7 @@ from .errors import failure_text
 from .failover_fit import FitsOwnWindow
 from .load_check import import_problems, listed, new_problems
 from .operator_files import OperatorHalt
+from .project_key import project_root
 from .run_pipeline import (
     HistoryManager,
     PostRunPipeline,
@@ -1132,12 +1133,14 @@ class Engine:
         #305: a given id whose row is missing is recreated under the SAME id
         — the worker's auto-resume re-enters run() after attempt 1's husk
         cleanup deleted the brand-new empty session, and the resumed run must
-        stay visible and writable under the id the UI already knows."""
+        stay visible and writable under the id the UI already knows. A session
+        always belongs to the project, also when it works in a copy (#504)."""
+        project = project_root(workdir)
         if session_id is None:
-            return self._db.create_session(workdir, title=prompt[:80]), True
+            return self._db.create_session(project, title=prompt[:80]), True
         if self._db.session_workdir(session_id) is None:
             recreated = self._db.create_session(
-                workdir, title=prompt[:80], session_id=session_id)
+                project, title=prompt[:80], session_id=session_id)
             return recreated, True
         return session_id, False
 
@@ -1165,7 +1168,11 @@ class Engine:
         from .scaffold import ensure_project_scaffold
 
         try:
-            scaffold = ensure_project_scaffold(workdir)
+            # A session's own copy (#504) has what the project committed; seed
+            # files in it would only look like unsaved work.
+            scaffold = (
+                ensure_project_scaffold(workdir) if project_root(workdir) == workdir
+                else {'created': [], 'errors': []})
             boot_status = boot_codegraph(workdir)
         except Exception as exc:  # noqa: BLE001 - boot must never kill a run
             logger.warning('project boot failed: %s: %s', type(exc).__name__, exc)
@@ -1433,6 +1440,11 @@ class Engine:
         )
         if mcp_block:
             instructions += '\n\n' + mcp_block
+        from .session_copies import copy_note
+
+        own_copy = copy_note(workdir)
+        if own_copy:
+            instructions += '\n\n' + own_copy
         from .codegraph_boot import boot_hint
 
         hint = boot_hint(

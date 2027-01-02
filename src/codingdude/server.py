@@ -29,6 +29,7 @@ import secrets
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -168,6 +169,14 @@ def _image_extension(data: bytes) -> str:
     return '.png'
 
 
+#: What a run is waiting for after an event; events not named change nothing.
+_WAITING = {
+    'ASK_USER': 'ask', 'GATE_REQUEST': 'gate',
+    'ASK_USER_RESOLVED': '', 'GATE_RESOLVED': '',
+    **dict.fromkeys(TERMINAL_EVENTS, ''),
+}
+
+
 class RunChannel:
     """Bridges worker WebSocket events to SSE subscribers.
 
@@ -195,13 +204,28 @@ class RunChannel:
         self.boot_seen = False       # worker connected its WebSocket
         self.created = time.monotonic()
         self.reaped = False          # _reap_worker already handled this run
+        # #504: the project folder this run occupies, '' when it has its own
+        # copy, and what to do with that copy once the worker is gone.
+        self.occupies = ''
+        self.on_exit: Callable[[], object] | None = None
+        self.prompt = ''
+        self.waiting = ''            # 'ask' | 'gate' while it needs the user
+        self.sent = 0                # events broadcast so far, the SSE ids
+
+    def live(self) -> bool:
+        """Starting or working. A worker that delivered its terminal event is
+        only finishing its own bookkeeping."""
+        return not self.saw_terminal() and (
+            self.worker is None or self.worker.poll() is None)
 
     def _broadcast(self, event: dict) -> None:
+        self.waiting = _WAITING.get(event.get('type', ''), self.waiting)
+        self.sent += 1
         self.history.append(event)
         if len(self.history) > self._HISTORY_CAP:
             del self.history[: len(self.history) - self._HISTORY_CAP]
         for q in list(self.subscribers):
-            q.put_nowait(event)
+            q.put_nowait((self.sent, event))
 
     def push(self, event: dict) -> None:
         # Sync endpoints run in threadpool threads: marshal onto the loop once
@@ -228,13 +252,16 @@ class RunChannel:
         logging.getLogger('codingdude.server').info(
             'SSE_ATTACH run=%s subscribers=%d', self.run_id, len(self.subscribers))
         try:
-            for event in list(self.history):
-                yield f'data: {json.dumps(event)}\n\n'
+            # The id lets a browser that reconnects skip what it already has:
+            # the replay below starts at the beginning every time (#504).
+            replay = list(self.history)
+            for seq, event in enumerate(replay, self.sent - len(replay) + 1):
+                yield f'id: {seq}\ndata: {json.dumps(event)}\n\n'
                 if event.get('type') in TERMINAL_EVENTS:
                     return
             while True:
-                event = await queue.get()
-                yield f'data: {json.dumps(event)}\n\n'
+                seq, event = await queue.get()
+                yield f'id: {seq}\ndata: {json.dumps(event)}\n\n'
                 if event.get('type') in TERMINAL_EVENTS:
                     return
         finally:
@@ -283,6 +310,12 @@ async def _reap_worker(channel, db: 'Database | None' = None) -> None:
     log.info(
         'WORKER_EXITED run=%s worker_pid=%s exit=%s terminal_seen=%s',
         channel.run_id, worker.pid, worker.returncode, channel.saw_terminal())
+    if channel.on_exit is not None:
+        # #504: the session's copy goes when nothing in it can be lost.
+        try:
+            await asyncio.to_thread(channel.on_exit)
+        except Exception:  # noqa: BLE001 - a kept copy is harmless, a dead reaper is not
+            log.warning('SESSION_COPY_CHECK_FAILED run=%s', channel.run_id, exc_info=True)
     # #369: one read of the worker log decides both the durable row and the
     # RUN_ERROR below, so the two surfaces cannot disagree about the death.
     terminal_lost = (
@@ -753,6 +786,14 @@ def create_app(
         # True/False is the chat panel's trace checkbox, forced either way.
         telemetry: bool | None = None
 
+    def _session_files(session_id: str) -> str | None:
+        """The folder a session's files are in: its own copy when it has one
+        (#504), else the project. None when there is no such session."""
+        from .session_copies import session_folder
+
+        workdir = db.session_workdir(session_id)
+        return str(session_folder(workdir, session_id)) if workdir else None
+
     @app.post('/sessions')
     def create_session(body: SessionIn, _: None = Depends(authorize)) -> dict:
         resolved = _validated_workdir(body.workdir)
@@ -769,7 +810,11 @@ def create_app(
         import dataclasses
 
         rows = db.list_sessions(Path(workdir).resolve())
-        return [dataclasses.asdict(r) for r in rows]
+        from .session_copies import copy_info
+
+        # #504: a session that works in its own copy says so in the chat.
+        return [{**dataclasses.asdict(r), 'copy': copy_info(r.workdir, r.session_id)}
+                for r in rows]
 
     @app.get('/sessions/{session_id}/messages')
     def session_messages(
@@ -825,9 +870,15 @@ def create_app(
         for existing in list(channels.values()):
             if existing.session_id != session_id:
                 continue
+            # Before the worker ends: its reaper must find a terminal event.
+            existing.push({'type': 'RUN_CANCELLED'})
             if existing.worker is not None and existing.worker.poll() is None:
                 existing.worker.terminate()
-            existing.push({'type': 'RUN_CANCELLED'})
+                try:
+                    # #504: its copy may be removed next, so it must be out.
+                    existing.worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    existing.worker.kill()
 
         # A leading '-' would make argv `--run-id -x...` parse as an unknown
         # option (argparse exit 2, worker dies before its first log line);
@@ -836,7 +887,51 @@ def create_app(
         while run_id.startswith('-'):
             run_id = secrets.token_urlsafe(8)
         channel = RunChannel(run_id, session_id, channels)
-        channels[run_id] = channel
+        channel.prompt = body.prompt
+        folder = _claim_folder(channel, Path(workdir))
+        try:
+            return _spawn_run(channel, folder, body)
+        except BaseException:
+            # A channel without a worker would hold the project folder forever.
+            channels.pop(run_id, None)
+            raise
+
+    def _claim_folder(channel: RunChannel, project: Path) -> Path:
+        """The folder this run works in, and its channel registered as there.
+
+        #504: the first live run has the project folder; one that starts beside
+        it gets its own copy. Deciding and registering are one step under the
+        lock, so two runs started together cannot both find the folder free.
+        """
+        from .session_copies import drop_finished_copy, folder_for_run, folder_lock
+        from .worktrees import WorktreeError
+
+        here = os.path.normcase(str(project))
+        with folder_lock:
+            occupied = any(
+                other.occupies == here and other.session_id != channel.session_id
+                and other.live() for other in list(channels.values()))
+            try:
+                folder = folder_for_run(project, channel.session_id, occupied)
+            except (WorktreeError, subprocess.SubprocessError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=(
+                    'another session is working in this project, and this one '
+                    f'could not get its own copy: {exc}')) from exc
+            channel.occupies = here if folder == project else ''
+            channels[channel.run_id] = channel
+
+        def settle() -> None:
+            with folder_lock:
+                if not any(other.session_id == channel.session_id and other.live()
+                           for other in list(channels.values())):
+                    drop_finished_copy(project, channel.session_id)
+
+        channel.on_exit = settle
+        return folder
+
+    def _spawn_run(channel: RunChannel, folder: Path, body: RunIn) -> dict:
+        """Start the worker of a registered run in `folder`."""
+        run_id, session_id = channel.run_id, channel.session_id
         # R58: stale cards are retired by the user, never automatically. A
         # pending card left by an earlier run stays visible (and answerable)
         # until they click dismiss — expiring it behind their back would hide
@@ -856,7 +951,7 @@ def create_app(
             sys.executable, '-m', 'codingdude.worker',
             '--server', f'ws://{HOST}:{app.state.port}/runs/{run_id}/ws',
             '--session', session_id,
-            '--workdir', workdir,
+            '--workdir', str(folder),
             '--prompt-file', str(prompt_file),
             '--run-id', run_id,
         ]
@@ -904,10 +999,13 @@ def create_app(
         db.record_run_start(
             run_id, session_id, pid=channel.worker.pid, long_run=body.long_run)
         logging.getLogger('codingdude.server').info(
-            'RUN_START run=%s session=%s worker_pid=%s prompt=%r',
-            run_id, session_id, channel.worker.pid, body.prompt[:120])
+            'RUN_START run=%s session=%s worker_pid=%s folder=%s prompt=%r',
+            run_id, session_id, channel.worker.pid, folder, body.prompt[:120])
 
-        return {'run_id': run_id}
+        from .session_copies import copy_info
+
+        return {'run_id': run_id,
+                'copy': copy_info(db.session_workdir(session_id) or folder, session_id)}
 
     class ApprovalIn(BaseModel):
         decision: str  # 'approve' | 'pattern' | 'deny'
@@ -920,8 +1018,11 @@ def create_app(
         from 'run already finished while detached'.
         """
         channel = channels.get(run_id)
-        alive = channel is not None and channel.worker is not None and channel.worker.poll() is None
-        return {'alive': alive}
+        if channel is None or channel.worker is None or channel.worker.poll() is not None:
+            return {'alive': False}
+        # #504: the replayed stream starts after the user's words, so a screen
+        # that did not send them itself needs them from here.
+        return {'alive': True, 'prompt': channel.prompt}
 
     @app.post('/runs/{run_id}/approve')
     def approve(run_id: str, body: ApprovalIn, _: None = Depends(authorize)) -> dict:
@@ -1325,7 +1426,7 @@ def create_app(
 
     @app.get('/sessions/{session_id}/diff')
     def session_diff(session_id: str, _: None = Depends(authorize)) -> dict:
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         import subprocess
@@ -1357,7 +1458,7 @@ def create_app(
 
     @app.get('/sessions/{session_id}/files')
     def session_files(session_id: str, _: None = Depends(authorize)) -> list[str]:
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         root = Path(workdir)
@@ -1379,7 +1480,7 @@ def create_app(
     @app.get('/sessions/{session_id}/tree')
     def session_tree(session_id: str, _: None = Depends(authorize)) -> dict:
         """Nested file explorer tree (folders + files), Workdir-confined."""
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         root = Path(workdir)
@@ -1420,7 +1521,7 @@ def create_app(
     def get_file(session_id: str, path: str, _: None = Depends(authorize)) -> dict:
         from codingdude.tools import resolve_workdir_path
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target, error = resolve_workdir_path(workdir, path)
@@ -1446,7 +1547,7 @@ def create_app(
 
         from .callgraph import build_call_graph
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target, error = resolve_workdir_path(workdir, path)
@@ -1466,7 +1567,7 @@ def create_app(
         """Module-level architecture map — files as nodes, imports as edges (#101)."""
         from .callgraph import build_module_graph
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         return build_module_graph(Path(workdir))
@@ -1476,7 +1577,7 @@ def create_app(
         """Trust-my-tests: which tests reference this file (#103, R43)."""
         from .trustreport import build_trust_report
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target = Path(workdir) / path
@@ -1500,7 +1601,7 @@ def create_app(
 
         from .cfg import build_cfg
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target, error = resolve_workdir_path(workdir, path)
@@ -1528,7 +1629,7 @@ def create_app(
         """Per-file symbol outlines — human project overview (#95, R42)."""
         from .structure import project_structure
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         return project_structure(Path(workdir))
@@ -1576,7 +1677,7 @@ def create_app(
 
         from codingdude.tools import resolve_workdir_path
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target, error = resolve_workdir_path(workdir, path)
@@ -1612,7 +1713,7 @@ def create_app(
                 except ValueError:
                     session_start = 0
                 break
-        root = Path(workdir)
+        root = Path(_session_files(session_id) or workdir)
         exts = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'}
         # An artifact scan: the shared rule (#374) with `.scratch` kept, since
         # that is where a run writes its screenshots.
@@ -1651,7 +1752,7 @@ def create_app(
         """Serve one rendered image (Workdir-confined)."""
         from codingdude.tools import resolve_workdir_path
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target, error = resolve_workdir_path(workdir, path)
@@ -1674,7 +1775,7 @@ def create_app(
     def save_file(session_id: str, body: FileSaveIn, _: None = Depends(authorize)) -> dict:
         from codingdude.tools import _atomic_write, resolve_workdir_path
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         target, error = resolve_workdir_path(workdir, body.path)
@@ -2046,7 +2147,7 @@ def create_app(
                            _: None = Depends(authorize)) -> dict:
         from .checkpoints import CheckpointStore
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         store = CheckpointStore(home)
@@ -2061,7 +2162,7 @@ def create_app(
     def rewind_checkpoint(session_id: str, cp_id: str, _: None = Depends(authorize)) -> dict:
         from .checkpoints import CheckpointStore
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         return CheckpointStore(home).rewind_to(session_id, cp_id, Path(workdir))
@@ -2069,14 +2170,13 @@ def create_app(
     @app.get('/runs/active')
     def active_runs(_: None = Depends(authorize)) -> list[dict]:
         out = []
-        for run_id, ch in channels.items():
+        for run_id, ch in list(channels.items()):
             # Terminal already delivered: the worker may still be draining
             # its post-run tail (memory extraction), but the run is over —
             # listing it makes the UI show a stop button after 'finished'.
-            if ch.saw_terminal():
-                continue
-            if ch.worker is None or ch.worker.poll() is None:
-                out.append({'run_id': run_id, 'session_id': ch.session_id})
+            if ch.live():
+                out.append({'run_id': run_id, 'session_id': ch.session_id,
+                            'waiting': ch.waiting})
         return out
 
     @app.get('/sessions/{session_id}/trace')
@@ -2364,7 +2464,7 @@ def create_app(
         """Run a shell command in the Workdir and return the output (Terminal panel)."""
         from .tools import run_captured, shell_argv
 
-        workdir = db.session_workdir(session_id)
+        workdir = _session_files(session_id)
         if not workdir:
             raise HTTPException(status_code=404, detail='no such session')
         cap = await run_captured(

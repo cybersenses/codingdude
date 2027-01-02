@@ -34,6 +34,7 @@ import re
 from pydantic_ai.toolsets import FunctionToolset
 
 from .db import utc_now_iso as _now
+from .project_key import project_key
 
 _SOURCES = ('history', 'memory')
 
@@ -152,7 +153,7 @@ class MemoryArchiveStore:
         if kind is not None:
             rows = [r for r in rows if r['kind'] == kind]
         if workdir is not None:
-            rows = [r for r in rows if r['workdir'] in (None, workdir)]
+            rows = [r for r in rows if r['workdir'] in (None, project_key(workdir))]
 
         def score(row) -> tuple[int, str]:
             hay = (

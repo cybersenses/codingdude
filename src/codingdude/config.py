@@ -35,6 +35,7 @@ from .agent_caps import (
     validate_cache_settings,
 )
 from .functions import FUNCTIONS
+from .project_key import project_root
 
 
 def _default_config_toml(lineup: ModelLineup) -> str:
@@ -1714,6 +1715,8 @@ def load_project_config(workdir: Path) -> dict:
     apply_project_models, which merges it over the global lineup.
     """
     path = workdir / '.codingdude.toml'
+    if not path.exists():  # a session's copy lacks the file when git does
+        path = project_root(workdir) / '.codingdude.toml'
     if not path.exists():
         return {}
     raw = tomllib.loads(path.read_text(encoding='utf-8'))

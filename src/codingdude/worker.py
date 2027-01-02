@@ -320,6 +320,31 @@ async def _resolve_model(
                 yield gated_response(messages).parts[0].content
 
         return FunctionModel(gated, stream_function=gated_stream, model_name='test-gated')
+    if name == 'codingdude-test:side-by-side':
+        # #504: changes shared.txt to the prompt's last word, waits until the
+        # test says every session has written (a `go` file in the config home),
+        # then answers with what the file holds by then.
+        from pydantic_ai.messages import ToolReturnPart, UserPromptPart
+        from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+        async def side_by_side(messages, info):
+            parts = [p for m in messages for p in m.parts]
+            word = [p for p in parts if isinstance(p, UserPromptPart)][-1].content.split()[-1]
+            returns = [str(p.content) for p in parts if isinstance(p, ToolReturnPart)]
+            if not returns:
+                yield {0: DeltaToolCall(name='edit_file', json_args=json.dumps(
+                    {'path': 'shared.txt', 'old_text': 'base', 'new_text': word}))}
+            elif len(returns) == 1:
+                for _ in range(600):  # a test that failed never says go
+                    if (config_home() / 'go').exists():
+                        break
+                    await asyncio.sleep(0.1)
+                yield {0: DeltaToolCall(name='read_file', json_args=json.dumps(
+                    {'path': 'shared.txt'}))}
+            else:
+                yield f'file says: {returns[-1]}'
+
+        return FunctionModel(stream_function=side_by_side, model_name='test-side-by-side')
     if name == 'codingdude-test:ask2':
         import json as _json
 
@@ -544,7 +569,9 @@ async def ask_user_interaction(on_event, trace, run_id, payload, fut, timeout=18
         answers = await asyncio.wait_for(fut, timeout)
     except TimeoutError:
         answers = {'error': 'no answer (timed out)'}
-    trace({'type': 'ASK_USER_RESOLVED', 'run_id': run_id, 'timed_out': 'error' in answers})
+    resolved = {'type': 'ASK_USER_RESOLVED', 'run_id': run_id, 'timed_out': 'error' in answers}
+    trace(resolved)
+    on_event(resolved)  # #504: the session list stops saying it waits for you
     return answers
 
 
@@ -557,7 +584,9 @@ async def gate_interaction(on_event, trace, run_id, command, fut, timeout=600):
         decision = await asyncio.wait_for(fut, timeout)
     except TimeoutError:
         decision = 'deny'
-    trace({'type': 'GATE_RESOLVED', 'run_id': run_id, 'decision': decision})
+    resolved = {'type': 'GATE_RESOLVED', 'run_id': run_id, 'decision': decision}
+    trace(resolved)
+    on_event(resolved)
     return decision
 
 

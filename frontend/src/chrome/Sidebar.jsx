@@ -21,7 +21,7 @@ import logoUrl from '../assets/logo.png'
 // R64: also carries the panel list — the dock shell's only always-visible
 // catalogue of what can be put on screen (the palette knows, but only once
 // opened).
-export function Sidebar({ workdir, setWorkdir, sessions, activeSession, onSelect, onNewSession, width, runningSessions, projects, activeProject, onSelectProject, onAddProject, onDeleteProject, panels = null, onShowPanel }) {
+export function Sidebar({ workdir, setWorkdir, sessions, activeSession, onSelect, onNewSession, width, sessionStates, projects, activeProject, onSelectProject, onAddProject, onDeleteProject, panels = null, onShowPanel }) {
   const [newProjectName, setNewProjectName] = useState(null)
   const [panelsOpen, setPanelsOpen] = useState(true)
   return (
@@ -142,7 +142,9 @@ export function Sidebar({ workdir, setWorkdir, sessions, activeSession, onSelect
           )}
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      {/* #504: the panel list shrinks first; without a share of its own this
+          list was squeezed to nothing on a laptop-height window. */}
+      <div className="min-h-[30%] flex-1 overflow-y-auto" data-session-list>
         {sessions.map((s) => (
           <button
             key={s.session_id}
@@ -155,8 +157,13 @@ export function Sidebar({ workdir, setWorkdir, sessions, activeSession, onSelect
             title={s.title || s.session_id}
           >
             {s.title || s.session_id.slice(0, 12)}
-            {runningSessions.has(s.session_id) && (
-              <span className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-success" />
+            {sessionStates.has(s.session_id) && (
+              <span className={`float-left mr-1.5 rounded px-1 text-[10px] ${
+                sessionStates.get(s.session_id) === 'waiting'
+                  ? 'bg-warning/20 text-warning' : 'bg-success/15 text-success'}`}
+              >
+                {sessionStates.get(s.session_id) === 'waiting' ? 'needs you' : 'working'}
+              </span>
             )}
             {s.context_limit != null && s.context_tokens != null && s.context_tokens > 0 && (
               <span className="mt-0.5 flex items-center gap-1" title={`Context: ${Math.round((s.context_tokens / s.context_limit) * 100)}% of ${Math.round(s.context_limit / 1000)}k tokens`}>

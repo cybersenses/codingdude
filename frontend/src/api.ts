@@ -16,6 +16,7 @@
 // Typed API client for the codingdude server.
 // Auth: the server sets an HttpOnly session cookie at /login; all requests
 // send it automatically (same-origin).
+import type { LiveRun } from './sessionRuns'
 
 export interface SessionInfo {
   session_id: string
@@ -25,6 +26,8 @@ export interface SessionInfo {
   title: string | null
   context_tokens: number | null
   context_limit: number | null
+  /** #504: set while the session works in its own copy of the project. */
+  copy?: { path: string; branch: string } | null
 }
 
 export interface TraceEvent {
@@ -224,8 +227,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ disabled }),
     }),
-  activeRuns: (): Promise<{ run_id: string; session_id: string }[]> =>
-    call('/runs/active') as Promise<{ run_id: string; session_id: string }[]>,
+  activeRuns: (): Promise<LiveRun[]> => call('/runs/active') as Promise<LiveRun[]>,
   askResponse: (runId: string, answers: Record<string, unknown>): Promise<unknown> =>
     call(`/runs/${runId}/ask`, { method: 'POST', body: JSON.stringify({ answers }) }),
   eventStreamUrl: (runId: string) =>

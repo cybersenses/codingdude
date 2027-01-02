@@ -488,6 +488,9 @@ def test_start_run_passes_long_run_to_worker(tmp_path, monkeypatch):
             def terminate(self):
                 return None
 
+            def wait(self, timeout=None):
+                return 0
+
         return W()
 
     # Server's module reference (see the 422 test: never patch the shared

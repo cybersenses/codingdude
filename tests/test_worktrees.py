@@ -299,3 +299,22 @@ def test_leftover_copies_are_named_for_the_next_start(repo):
     block = leftover_copies_block(copies)
     assert 'left-by-crash' in block and 'worktree_remove' in block
     assert leftover_copies_block([]) == ''
+
+
+@pytest.mark.parametrize('git_removes_it', [True, False])
+def test_remove_worktree_leaves_nothing_in_gits_list(repo, monkeypatch, git_removes_it):
+    """#506: when git cannot remove the folder and the fallback does, git must
+    still forget the worktree, or its branch cannot be deleted either."""
+    from codingdude import worktrees
+
+    path = worktrees.create_worktree(repo, 'gone')
+    real = worktrees._git
+    if not git_removes_it:
+        monkeypatch.setattr(worktrees, '_git', lambda wd, *a, check=True: (
+            '' if a[:2] == ('worktree', 'remove') else real(wd, *a, check=check)))
+
+    worktrees.remove_worktree(repo, 'gone')
+
+    assert not path.exists()
+    assert 'gone' not in real(repo, 'worktree', 'list')
+    assert 'gone' not in real(repo, 'branch', '--list')
