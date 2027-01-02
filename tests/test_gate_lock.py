@@ -81,27 +81,38 @@ def test_the_exit_code_is_the_commands(tmp_path):
     assert _gate(tmp_path, 'raise SystemExit(3)').wait(30) == 3
 
 
-def test_gates_bat_runs_itself_through_the_lock():
+def _gates_start() -> str:
+    """The lines of the real gates.bat that start it again through the lock."""
     text = (ROOT / 'gates.bat').read_text(encoding='utf-8')
-    guard = text.index('if not defined CODEDUDE_GATES_HELD')
-    assert 'tools\\gate_lock.py "%~f0" %*' in text
-    assert guard < text.index('ruff check')
+    return text[text.index('if defined CODEDUDE_GATES_HELD'):text.index('echo [gates] ruff')]
+
+
+def test_gates_bat_runs_itself_through_the_lock():
+    start = _gates_start()
+    assert 'tools\\gate_lock.py "%~f0" %*\nexit /b %ERRORLEVEL%\n' in start
+    assert start.rstrip().endswith(':gates')
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='batch files run on Windows only')
-def test_batch_arguments_and_exit_code_survive_the_second_start(tmp_path):
+@pytest.mark.parametrize(('step', 'code'), [(0, 5), (7, 1)])
+def test_batch_arguments_and_exit_code_survive_the_second_start(tmp_path, step, code):
+    """A red run ends red, by its last line (5) and by a failed step (1)."""
+    start = _gates_start().replace(
+        'uv run python tools\\gate_lock.py', f'"{sys.executable}" "{LOCK}"')
+    assert str(LOCK) in start
     bat = tmp_path / 'a b.bat'
     bat.write_text(
         '@echo off\n'
-        'if not defined CODEDUDE_GATES_HELD (\n'
-        f'  "{sys.executable}" "{LOCK}" "%~f0" %*\n'
-        '  exit /b\n'
-        ')\n'
+        'setlocal\n'
+        f'{start}'
         'echo [%~1] [%~2] [%~3]\n'
-        'exit /b 5\n')
+        f'"{sys.executable}" -c "raise SystemExit({step})" || goto failed\n'
+        'exit /b 5\n'
+        ':failed\n'
+        'exit /b 1\n')
     env = {k: v for k, v in os.environ.items() if k != 'CODEDUDE_GATES_HELD'}
     ran = subprocess.run(
         [str(bat), '--full', '-k', 'one or two'], capture_output=True, text=True,
         env={**env, 'TEMP': str(tmp_path), 'TMP': str(tmp_path)}, timeout=60)
     assert '[--full] [-k] [one or two]' in ran.stdout
-    assert ran.returncode == 5
+    assert ran.returncode == code
