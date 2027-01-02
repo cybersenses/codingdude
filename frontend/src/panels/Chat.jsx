@@ -41,7 +41,7 @@ function CiteLink({ href, children }) {
 
 // R59 P0: moved verbatim out of App.jsx. Becomes the `chat` panel in P1; the
 // prompt row is a separate panel (Prompt.jsx).
-export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing, loadProblems = [], takeovers = [], copy = null }) {
+export function Chat({ messages, queued = [], waiting = false, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing, loadProblems = [], takeovers = [], copy = null }) {
   // R67 #254: stick-to-bottom autoscroll. The old bottomRef.scrollIntoView()
   // fired on EVERY messages change - i.e. on every streaming delta - and
   // yanked the scroller to the bottom no matter where the user had scrolled
@@ -63,7 +63,7 @@ export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggest
     if (!el) return
     const userJustSent = messages.length > 0 && messages[messages.length - 1].role === 'user'
     if (stickRef.current || userJustSent) el.scrollTop = el.scrollHeight
-  }, [messages])
+  }, [messages, queued])
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {copy && (
@@ -116,6 +116,18 @@ export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggest
                 </div>
               </>
             )}
+          </div>
+        ))}
+        {queued.map((q) => (
+          <div key={q.id} className="text-right">
+            <div className="inline-block max-w-[85%] whitespace-pre-wrap break-words rounded-lg border border-dashed border-line px-3 py-2 text-base text-ink">
+              {q.text}
+            </div>
+            <div role="status" className="text-xs text-ink-muted">
+              {q.nextRun || !streaming ? 'Starts when this run has ended.'
+                : waiting ? 'Waiting. This does not answer the question above; the agent reads it after that.'
+                  : 'Waiting. The agent reads this at its next step.'}
+            </div>
           </div>
         ))}
         {takeovers.map((line) => (

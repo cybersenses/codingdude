@@ -208,13 +208,17 @@ export const api = {
     // R100: per-run OTel recording. null = no opinion, so the worker falls back
     // to `[telemetry] enabled`; true/false forces this run either way.
     telemetry: boolean | null = null,
-  ): Promise<{ run_id: string }> =>
-    call<{ run_id: string }>(`/sessions/${sessionId}/runs`, {
+    // #505: with an id, a working session gets this as a message to its agent
+    // (`queued`) instead of a new run that replaces the running one.
+    messageId: string | null = null,
+  ): Promise<{ run_id: string; queued?: boolean }> =>
+    call<{ run_id: string; queued?: boolean }>(`/sessions/${sessionId}/runs`, {
       method: 'POST',
       body: JSON.stringify({
         prompt, model, fix_loop: fixLoop, image_b64: imageB64, yolo,
         ...(longRun ? { long_run: longRun } : {}),
         ...(telemetry === null ? {} : { telemetry }),
+        ...(messageId ? { message_id: messageId } : {}),
       }),
     }),
   cancelRun: (runId: string): Promise<unknown> => call(`/runs/${runId}`, { method: 'DELETE' }),

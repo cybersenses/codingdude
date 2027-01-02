@@ -256,7 +256,7 @@ export default function App() {
   }
 
   function send(prompt, image) {
-    if (!activeSession || streaming) return
+    if (!activeSession) return
     // Invariant guard (RC-4): never send into a session that isn't in the
     // selected project's session list (wrong-folder execution).
     if (!sessions.some((s) => s.session_id === activeSession)) {
@@ -264,7 +264,7 @@ export default function App() {
       return
     }
     setError('')
-    sessionRuns.send(activeSession, prompt, () => api.startRun(
+    sessionRuns.send(activeSession, prompt, image, (messageId) => api.startRun(
       activeSession,
       prompt,
       resolveModelSend(models, model).send,
@@ -274,6 +274,7 @@ export default function App() {
       longRun || null,
       // R100: per-run recording switch; null = let [telemetry] decide.
       otel,
+      messageId,
     ))
   }
 
@@ -369,8 +370,10 @@ export default function App() {
   const promptProps = {
     sessionId: activeSession,
     onSend: send,
-    disabled: !activeSession || streaming,
+    disabled: !activeSession,
     running: streaming,
+    returned: run.returned,
+    onReturnedTaken: () => sessionRuns.takeReturned(activeSession),
     suggestMode,
     setSuggestMode: (v) => { setSuggestMode(v); localStorage.setItem('cd-suggest', v ? '1' : '0') },
     fixLoop,
@@ -391,6 +394,8 @@ export default function App() {
   }
   const chatProps = {
     messages,
+    queued: run.queued,
+    waiting: streaming && status.startsWith('waiting'),
     streaming,
     onStop: () => sessionRuns.stop(activeSession),
     onDecide: (decision) => sessionRuns.decide(activeSession, decision),

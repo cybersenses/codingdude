@@ -32,7 +32,13 @@ export interface ChatMessage {
   review?: unknown
   /** Loaded from the server while the run was live; its replay replaces it. */
   restored?: boolean
+  /** #505: the id of a message sent while the agent was working. */
+  sentId?: string
 }
+
+/** #505: a message the agent has not read yet. `nextRun`: it has an image, so
+ * it starts a run of its own when this one ends. */
+export interface QueuedMessage { id: string; text: string; nextRun?: boolean; image?: unknown }
 
 export interface SessionRun {
   messages: ChatMessage[]
@@ -44,11 +50,15 @@ export interface SessionRun {
   changedNothing: boolean
   takeovers: string[]
   loadProblems: string[]
+  queued: QueuedMessage[]
+  /** Unread when the run was stopped: goes back into the message box. */
+  returned: { text: string; image?: unknown } | null
 }
 
 export const IDLE_RUN: SessionRun = {
   messages: [], runId: null, streaming: false, status: 'idle', error: '',
   hasChanges: false, changedNothing: false, takeovers: [], loadProblems: [],
+  queued: [], returned: null,
 }
 
 const TERMINAL = ['RUN_FINISHED', 'RUN_ERROR', 'RUN_CANCELLED', 'WORKER_HALTED']
@@ -62,7 +72,7 @@ const answerSlot = (): ChatMessage => ({ role: 'assistant', text: '', streaming:
 /** The user sent a message: show it, with an empty answer to stream into. */
 export function startRun(run: SessionRun, prompt: string): SessionRun {
   return {
-    ...run, ...IDLE_RUN, hasChanges: run.hasChanges,
+    ...run, ...IDLE_RUN, hasChanges: run.hasChanges, returned: run.returned,
     messages: [...run.messages, { role: 'user', text: prompt }, answerSlot()],
     streaming: true, status: 'running',
   }
@@ -79,7 +89,9 @@ export function resumeRun(
   const before = at < 0 ? [...history, { role: 'user' as const, text: prompt }] : history.slice(0, at + 1)
   const sofar = at < 0 ? [] : history.slice(at + 1).map((m) => ({ ...m, restored: true }))
   return {
-    ...run, ...IDLE_RUN, hasChanges: run.hasChanges,
+    ...run, ...IDLE_RUN, hasChanges: run.hasChanges, returned: run.returned,
+    // A message the last run never read may be what started this one.
+    queued: run.queued.filter((q) => q.text !== prompt),
     messages: [...before, ...sofar, answerSlot()], runId, streaming: true, status: 'running',
   }
 }
@@ -97,6 +109,39 @@ export function endRun(run: SessionRun, status: string, error = ''): SessionRun 
     ...run, streaming: false, status, error,
     messages: clearPendingPrompts(run.messages).map((m) => (m.streaming ? { ...m, streaming: false } : m)),
   }
+}
+
+/** #505: show a message the working agent will read at its next step. */
+export function queueMessage(run: SessionRun, message: QueuedMessage): SessionRun {
+  const known = run.queued.some((q) => q.id === message.id)
+    || run.messages.some((m) => m.sentId === message.id)
+  return known ? run : { ...run, queued: [...run.queued, message] }
+}
+
+/** Unread messages go back to the message box: all of them, or only one. */
+export function giveBack(run: SessionRun, id?: string): SessionRun {
+  const back = run.queued.filter((q) => !id || q.id === id)
+  if (!back.length) return run
+  return {
+    ...run,
+    queued: run.queued.filter((q) => !back.includes(q)),
+    returned: {
+      text: [run.returned?.text, ...back.map((q) => q.text)].filter(Boolean).join('\n\n'),
+      image: run.returned?.image || back.find((q) => q.image)?.image,
+    },
+  }
+}
+
+/** The agent reads it now: it takes its place in the chat, and what the agent
+ * says from here on is a new answer below it. */
+function readMessage(run: SessionRun, id: string, text: string): SessionRun {
+  const queued = run.queued.filter((q) => q.id !== id)
+  if (run.messages.some((m) => m.sentId === id)) return { ...run, queued }
+  const last = run.messages[run.messages.length - 1]
+  const unused = last?.streaming && !last.text && !last.toolEvents?.length && !last.edits?.length
+  const before = unused
+    ? run.messages.slice(0, -1) : run.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m))
+  return { ...run, queued, messages: [...before, { role: 'user', text, sentId: id }, answerSlot()] }
 }
 
 function endCommand(msg: ChatMessage, ev: TraceEvent): ChatMessage {
@@ -145,12 +190,17 @@ export function applyEvent(run: SessionRun, ev: TraceEvent, askId = 0): SessionR
       const line = takeover(ev)
       return line && !run.takeovers.includes(line) ? { ...run, takeovers: [...run.takeovers, line] } : run
     }
+    case 'USER_MESSAGE':
+      return queueMessage(run, { id: String(ev.id), text: String(ev.text), nextRun: Boolean(ev.next_run) })
+    case 'USER_MESSAGE_READ':
+      return readMessage(run, String(ev.id), String(ev.text))
+    // Unread messages stay listed here: the server starts the next run with them.
     case 'RUN_ERROR':
       return endRun(run, `error: ${ev.message || ''}`, String(ev.message || 'run error'))
     // #295: the operator pulled AGENT_STOP — stopped, not failed, not finished.
     case 'WORKER_HALTED':
     case 'RUN_CANCELLED':
-      return endRun(run, 'stopped')
+      return giveBack(endRun(run, 'stopped'))
     case 'RUN_FINISHED':
       return {
         ...endRun(run, 'finished'), changedNothing: changedNoFiles(ev), loadProblems: loadProblems(ev),

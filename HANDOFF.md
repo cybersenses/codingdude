@@ -26,7 +26,21 @@ user's request, on branch `claude/project-thread-aml3oe`:
   (`tools/gate_lock.py`); the lock ends with its process.
 
 Both tickets are still open: the user closes them after the evaluator's PASS.
-Next: #505, a message to a working session.
+
+**#505, a message to a working session.** Built, open until the user closes it.
+
+- The chat always sends `message_id` with `POST /sessions/{id}/runs`. A working
+  session then gets the text as a message (`queued`); without an id a new run
+  still replaces the running one.
+- `src/codingdude/inbox.py` offers it to the running agent, which reads it with
+  its next model request. It counts as stored only when that exchange is
+  persisted, so a failed request does not lose it.
+- What a finished or failed run never read starts the next run
+  (`RunChannel.on_unread`). After Stop it goes back into the message box.
+- It never answers a question or an approval. An image message waits for a run
+  of its own. During the fix-until-green loop a message waits for the next run.
+- Tests: `tests/test_inbox.py`, the #505 part of `tests/test_server.py`,
+  `frontend/src/sessionRuns.test.ts`.
 
 **Start here, 2026-01-01 (batch 2).** Branch `codingdude/r118-506-edit-read-gate`
 (one branch, one PR) carries R118 items **#506**, **#512**, **#513** and

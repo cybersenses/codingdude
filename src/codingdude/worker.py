@@ -345,6 +345,23 @@ async def _resolve_model(
                 yield f'file says: {returns[-1]}'
 
         return FunctionModel(stream_function=side_by_side, model_name='test-side-by-side')
+    if name == 'codingdude-test:listen':
+        # #505: answers 'heard <last user message>'. A message ending in 'hold'
+        # is answered only once the test has made a `go` file.
+        from pydantic_ai.messages import UserPromptPart
+        from pydantic_ai.models.function import FunctionModel
+
+        async def listen(messages, info):
+            last = [p.content for m in messages for p in m.parts
+                    if isinstance(p, UserPromptPart)][-1].split()[-1]
+            yield 'heard '
+            for _ in range(600 if last == 'hold' else 0):
+                if (config_home() / 'go').exists():
+                    break
+                await asyncio.sleep(0.1)
+            yield last
+
+        return FunctionModel(stream_function=listen, model_name='test-listen')
     if name == 'codingdude-test:ask2':
         import json as _json
 
@@ -531,8 +548,9 @@ async def _sender_loop(ws, queue: 'asyncio.Queue') -> bool:
             return not dead
 
 
-async def _reader_loop(ws, pending_gate: dict, pending_ask: dict) -> None:
-    """Consume server messages (approval/ask-user responses).
+async def _reader_loop(ws, pending_gate: dict, pending_ask: dict, inbox=None) -> None:
+    """Consume server messages (approval/ask-user responses, and #505 messages
+    to the working agent, which never count as an answer or an approval).
 
     #73: connection drops end the iteration with ConnectionClosedError; that
     is expected once the server is gone — return instead of raising (which
@@ -550,6 +568,8 @@ async def _reader_loop(ws, pending_gate: dict, pending_ask: dict) -> None:
                 fut = pending_ask.pop('fut', None)
                 if fut and not fut.done():
                     fut.set_result(msg.get('answers', {}))
+            elif msg.get('type') == 'USER_MESSAGE' and inbox is not None:
+                inbox.put(msg['id'], msg['text'])
     except ConnectionClosed:
         log.warning('WORKER_WS_LOST pid=%s — reader exiting (server gone)', os.getpid())
 
@@ -644,6 +664,7 @@ async def run(args) -> int:
     from codingdude.config import apply_project_models, load_config
     from codingdude.db import Database
     from codingdude.engine import Engine
+    from codingdude.inbox import Inbox
 
     config = load_config()
     # #210: per-project [models] overrides from the workdir's .codingdude.toml.
@@ -690,6 +711,7 @@ async def run(args) -> int:
     queue: asyncio.Queue = asyncio.Queue()
     pending_gate: dict[str, asyncio.Future] = {}
     pending_ask: dict[str, asyncio.Future] = {}
+    inbox = Inbox()
 
     def on_event(event: dict) -> None:
         loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -703,7 +725,7 @@ async def run(args) -> int:
         server_url += ('&' if '?' in server_url else '?') + 'token=' + worker_token
     async with websockets.connect(server_url) as ws:
         sender_task = asyncio.create_task(_sender_loop(ws, queue))
-        reader_task = asyncio.create_task(_reader_loop(ws, pending_gate, pending_ask))
+        reader_task = asyncio.create_task(_reader_loop(ws, pending_gate, pending_ask, inbox))
 
         halted = False
         end_code: dict[str, int] = {'code': 0}
@@ -721,7 +743,7 @@ async def run(args) -> int:
             while True:
                 try:
                     outcome = await engine.run(
-                        **kwargs, approvals=policy, emit=on_event,
+                        **kwargs, approvals=policy, emit=on_event, inbox=inbox,
                     )
                     break
                 except Exception as exc:  # noqa: BLE001 — reported to the UI, not crashed

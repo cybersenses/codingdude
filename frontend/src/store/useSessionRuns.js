@@ -21,10 +21,16 @@ import { api, call } from '../api'
 import { parseRevealArgs } from '../citations'
 import { SSE_MAX_RETRIES, runToReattach, sseRetryDelayMs } from '../reattach'
 import {
-  IDLE_RUN, applyEvent, dropRestored, endRun, isTerminal, resumeRun, sessionStates, startRun, turnsFrom,
+  IDLE_RUN, applyEvent, dropRestored, endRun, giveBack, isTerminal, queueMessage, resumeRun, sessionStates, startRun, turnsFrom,
 } from '../sessionRuns'
 
 const LIVE_POLL_MS = 5000
+// #505: a run ended with unread messages and the server starts the next one
+// with them. Look for it often, and after this many looks give the text back.
+const NEXT_RUN_POLL_MS = 1000
+const NEXT_RUN_POLLS = 10
+
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 
 /** `onStatus(sessionId, status)` fires once per change, also for sessions in
  * the background; `onRunsChanged()` when a run started or ended somewhere. */
@@ -33,6 +39,8 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
   const streams = useRef(new Map()) // session_id -> { runId, es, timer, seq, lastEvent }
   const ended = useRef(new Set()) // run ids this screen saw the end of
   const askSeq = useRef(0)
+  const stopping = useRef(new Map()) // session_id -> the Stop request on its way
+  const pollNow = useRef(() => {})
   const [, redraw] = useReducer((n) => n + 1, 0)
   const [live, setLive] = useState(() => new Map()) // session_id -> { run_id, waiting }
   const latest = useRef({})
@@ -72,6 +80,7 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
     update(sid, change)
     loadMessages(sid)
     latest.current.onRunsChanged()
+    if (get(sid).queued.length) pollNow.current()
   }, [close, update, loadMessages])
 
   const connect = useCallback((sid, s, attempt = 0) => {
@@ -136,12 +145,58 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
     return s
   }, [])
 
-  function send(sid, prompt, start) {
-    if (!sid || get(sid).streaming) return
+  /** Follow a run this screen did not start: the stored chat first, then the
+   * run's replayed events. */
+  const resume = useCallback((sid, runId) => {
+    close(sid)
+    const s = open(sid, runId)
+    Promise.all([api.getMessages(sid), call(`/runs/${runId}/alive`)]).then(([raw, { alive, prompt }]) => {
+      if (streams.current.get(sid) !== s) return
+      if (!alive) {
+        settle(sid, (run) => (run.streaming ? endRun(run, 'finished') : run))
+        return
+      }
+      update(sid, (run) => resumeRun(run, turnsFrom(raw), prompt || '', runId))
+      connect(sid, s)
+    }).catch(() => { // not followed after all: the next poll tries again
+      if (streams.current.get(sid) !== s) return
+      streams.current.delete(sid)
+      update(sid, (run) => (run.streaming ? endRun(run, 'connection lost') : run))
+    })
+  }, [close, open, connect, settle, update])
+
+  /** #505: a message to a session that is working. */
+  function sendMore(sid, prompt, image, start) {
+    const id = newId()
+    update(sid, (run) => queueMessage(run, { id, text: prompt, image, nextRun: Boolean(image) }))
+    start(id).then(({ run_id, queued }) => {
+      // Not queued: the run was over by then, and this is the next one.
+      if (queued || streams.current.get(sid)?.runId === run_id) return
+      if (get(sid).queued.some((q) => q.id === id)) {
+        resume(sid, run_id)
+        return
+      }
+      ended.current.add(run_id) // Stop already gave the text back
+      api.cancelRun(run_id).catch(() => {})
+    }).catch((e) => update(sid, (run) => ({ ...giveBack(run, id), error: String(e.message) })))
+  }
+
+  /** `start(messageId)` asks the server to run the prompt. */
+  function send(sid, prompt, image, start) {
+    if (!sid) return
+    if (get(sid).streaming) {
+      sendMore(sid, prompt, image, start)
+      return
+    }
     close(sid)
     const s = open(sid, null)
     update(sid, (run) => startRun(run, prompt))
-    start().then(({ run_id }) => {
+    // A Stop still on its way must not meet this message.
+    Promise.resolve(stopping.current.get(sid)).then(() => start(newId())).then(({ run_id, queued }) => {
+      if (queued) { // working after all, started in another tab
+        if (streams.current.get(sid) === s) resume(sid, run_id)
+        return
+      }
       s.runId = run_id
       if (streams.current.get(sid) !== s) { // Stop came before the run had an id
         ended.current.add(run_id)
@@ -160,10 +215,15 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
 
   function stop(sid) {
     const { runId } = get(sid)
-    if (runId) api.cancelRun(runId).catch(() => {})
+    if (runId) {
+      const sent = api.cancelRun(runId).catch(() => {}).then(() => {
+        if (stopping.current.get(sid) === sent) stopping.current.delete(sid)
+      })
+      stopping.current.set(sid, sent)
+    }
     close(sid)
     // #145: no card may outlive its run.
-    update(sid, (run) => ({ ...endRun(run, 'stopped'), runId: null }))
+    update(sid, (run) => giveBack({ ...endRun(run, 'stopped'), runId: null }))
   }
 
   function decide(sid, decision) {
@@ -182,27 +242,60 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
     }))
   }
 
+  /** No next run came. A short one may have come and gone between two looks:
+   * then its message is in the stored chat. */
+  const giveBackUnread = useCallback(async (sid) => {
+    const raw = await api.getMessages(sid).catch(() => null)
+    if (!raw || streams.current.has(sid)) return
+    const messages = turnsFrom(raw)
+    const words = messages.filter((m) => m.role === 'user').map((m) => m.text)
+    update(sid, (run) => giveBack({
+      ...run, messages, queued: run.queued.filter((q) => !words.some((w) => w.endsWith(q.text))),
+    }))
+  }, [update])
+
+  const takeReturned = useCallback((sid) => {
+    update(sid, (run) => (run.returned ? { ...run, returned: null } : run))
+  }, [update])
+
   // Which sessions work, also those started elsewhere.
   useEffect(() => {
     if (!loggedIn) return undefined
     let timer
     let gone = false
     let known = ''
+    let turn = 0
+    const looks = new Map() // session_id -> polls without the run it waits for
+    const unread = () => [...runs.current].filter(
+      ([sid, r]) => r.queued.length && !r.streaming && !streams.current.has(sid)).map(([sid]) => sid)
     const poll = async () => {
+      clearTimeout(timer)
+      const mine = ++turn
       const active = await api.activeRuns().catch(() => null)
-      if (gone) return
+      if (gone || mine !== turn) return
       if (active) {
         const now = active.filter((r) => !ended.current.has(r.run_id))
         setLive(new Map(now.map((r) => [r.session_id, r])))
         const ids = now.map((r) => r.run_id).sort().join()
         if (ids !== known) latest.current.onRunsChanged()
         known = ids
+        for (const sid of unread()) {
+          const next = now.find((r) => r.session_id === sid)
+          const tries = next ? 0 : (looks.get(sid) || 0) + 1
+          looks.set(sid, tries)
+          if (next) resume(sid, next.run_id)
+          else if (tries >= NEXT_RUN_POLLS) {
+            looks.delete(sid)
+            giveBackUnread(sid)
+          }
+        }
       }
-      timer = setTimeout(poll, LIVE_POLL_MS)
+      timer = setTimeout(poll, unread().length ? NEXT_RUN_POLL_MS : LIVE_POLL_MS)
     }
+    pollNow.current = poll
     poll()
     return () => { gone = true; clearTimeout(timer) }
-  }, [loggedIn])
+  }, [loggedIn, resume, giveBackUnread])
 
   // Selecting a session loads its history, unless its chat is being recorded.
   useEffect(() => {
@@ -216,20 +309,8 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
     const ids = new Map([...live].map(([sid, r]) => [sid, r.run_id]))
     const runId = runToReattach(ids, activeSession, following)
     if (!runId || ended.current.has(runId)) return
-    const sid = activeSession
-    const s = open(sid, runId)
-    Promise.all([api.getMessages(sid), call(`/runs/${runId}/alive`)]).then(([raw, { alive, prompt }]) => {
-      if (streams.current.get(sid) !== s) return
-      if (!alive) {
-        settle(sid, (run) => run)
-        return
-      }
-      update(sid, (run) => resumeRun(run, turnsFrom(raw), prompt || '', runId))
-      connect(sid, s)
-    }).catch(() => { // not followed after all: the next poll tries again
-      if (streams.current.get(sid) === s) streams.current.delete(sid)
-    })
-  }, [activeSession, live, open, connect, settle, update])
+    resume(activeSession, runId)
+  }, [activeSession, live, resume])
 
   useEffect(() => {
     const all = streams.current
@@ -259,5 +340,6 @@ export function useSessionRuns({ loggedIn, activeSession, onStatus, onRunsChange
     stop,
     decide,
     revertEdit,
+    takeReturned,
   }
 }
