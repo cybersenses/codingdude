@@ -38,6 +38,27 @@ retired and replaced. The full set of ladders is in
 - **Checklists** (composer picker) — run a distilled review checklist
   against the project as a dedicated run.
 
+### Small changes: the short route
+
+A small change gets build, related tests and finish. There is no design round
+and no review round, so it costs less time and fewer tokens. CodingDude decides
+from git what is small, not the model:
+
+- at most 3 source files and 100 changed source lines since `main` (tests and
+  documents do not count);
+- nothing about security, data, dependencies, the build or the checks
+  themselves;
+- no source file deleted, and not more test lines removed than added;
+- every changed source file has a related test.
+
+The agent calls `finish_small_change`. It measures the change, runs the
+project's quick check (`[fleet].gate` or `gates.bat`) or else the related tests,
+and remembers the content that passed. A push of that content needs no recorded
+review. It still asks you first, and the full suite runs on the pull request.
+Work that grows past the limits is back on the normal route, and a ticket still
+needs the evaluator's PASS, or you, to close. Ask for a review whenever you want
+one.
+
 ### The review before a push
 
 Publishing is gated on a **recorded review of the exact diff being pushed**

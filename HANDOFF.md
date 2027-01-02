@@ -42,6 +42,21 @@ Both tickets are still open: the user closes them after the evaluator's PASS.
 - Tests: `tests/test_inbox.py`, the #505 part of `tests/test_server.py`,
   `frontend/src/sessionRuns.test.ts`.
 
+**#507, the short route for small changes.** Built, open until the user closes
+it.
+
+- `src/codingdude/short_route.py` decides from git what is small: at most 3
+  source files and 100 source lines since the published main branch, no risky
+  path, no deleted source file, every changed source file covered by a test.
+- The agent calls `finish_small_change`: measure, quick check or related tests,
+  record the content that passed. `git_push` takes that record in place of
+  `record_review` and measures again. Everything else takes the normal route.
+- It does not close tickets. The agent is told the limits in its instructions
+  (`guidance.short_route_block`).
+- A JS/TS test runs in the folder of its `package.json`; `gates.bat` used to
+  hand it to pytest, which refused it.
+- Tests: `tests/test_short_route.py`, `tests/test_gate_changed.py`.
+
 **Start here, 2026-01-01 (batch 2).** Branch `codingdude/r118-506-edit-read-gate`
 (one branch, one PR) carries R118 items **#506**, **#512**, **#513** and
 **#514**:

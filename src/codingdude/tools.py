@@ -2781,18 +2781,42 @@ def build_git_toolset(workdir: Path, policy) -> FunctionToolset:
             f'{record["findings"]} finding(s) fixed)'
         )
 
+    async def finish_small_change() -> str:
+        """Finish a small change: measure it and run its related tests (#507).
+
+        CodingDude decides from git whether the change is small (few source
+        files and lines, nothing about security, data, dependencies or the
+        checks themselves). If it is and the tests pass, this content needs no
+        review round and no `record_review` before `git_push`. Otherwise the
+        answer says what is missing, or that the normal route applies.
+        """
+        from . import short_route
+
+        gate = short_route.project_gate(workdir)
+        if gate:
+            await _gate(gate)
+        _, answer = await short_route.finish(workdir, gate)
+        return answer
+
     async def git_push(remote: str = 'origin', branch: str = 'main') -> str:
-        from . import review_gate
+        from . import review_gate, short_route
         from .longrun import push_preauthorized
 
         pre = push_preauthorized(policy, branch)
+        small = False
         if not pre:
             # R92 #339: pre-push review is the gate; consent comes after it, so
             # an unreviewed push never even reaches the user for approval.
             try:
                 review_gate.require_review(workdir, branch)
             except review_gate.ReviewGateError as exc:
-                raise ModelRetry(str(exc)) from None
+                why = await asyncio.to_thread(
+                    short_route.push_objection, workdir, remote, branch)
+                if why:
+                    raise ModelRetry(
+                        f'{exc}\nThe short route for small changes does not '
+                        f'apply: {why}.') from None
+                small = True
             await _gate('git push', always=True)  # always-gated: only explicit consent
         old = await _run(['git', 'rev-parse', f'{remote}/{branch}'])
         out = await _run(['git', 'push', remote, branch])
@@ -2806,6 +2830,9 @@ def build_git_toolset(workdir: Path, policy) -> FunctionToolset:
                 ' a codingdude/longrun-* branch — open the PR as a DRAFT;'
                 ' merge stays gated)'
             )
+        if small:
+            return (f'{out}\n\nShort route: no review round. The full test '
+                    'suite runs once on the pull request; fix what it finds.')
         # R33 #67, R92 #339: post-push review is the FAILSAFE, not the review —
         # the push already carried a recorded pre-push review. The pushed range
         # feeds a second, narrower pass; fixes need a fresh record to re-push.
@@ -2902,7 +2929,7 @@ def build_git_toolset(workdir: Path, policy) -> FunctionToolset:
     return FunctionToolset(
         [
             git_status, git_log, git_diff, git_commit, git_branch, record_review,
-            git_push,
+            finish_small_change, git_push,
             gh_pr_create, gh_pr_view, publish_findings, pr_summary,
         ]
     )

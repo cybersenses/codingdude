@@ -200,10 +200,15 @@ class PromptAssembler:
 
         instructions = load_prompt('base_instructions')
 
-        from .guidance import checks_block, contract_block, platform_block
+        from .guidance import (
+            checks_block,
+            contract_block,
+            platform_block,
+            short_route_block,
+        )
 
         instructions += (platform_block(workdir) + contract_block()
-                         + checks_block(workdir))
+                         + checks_block(workdir) + short_route_block())
         from .repo_map import build_repo_map
 
         repo_map_text = build_repo_map(workdir)

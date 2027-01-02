@@ -231,3 +231,22 @@ def test_run_with_five_covering_files_has_no_n(tmp_path):
 
     assert gate_changed.run(repo, pytest_main=fake_pytest) == 0
     assert seen == [["-q", "tests/test_alpha_0.py", "tests/test_alpha_1.py", "tests/test_alpha_2.py", "tests/test_alpha_3.py", "tests/test_alpha_4.py"]]
+
+
+def test_a_screen_test_goes_to_its_own_runner_not_to_pytest(tmp_path, monkeypatch):
+    """#507: pytest answers `not found` to a .ts file and runs nothing."""
+    from codingdude import covering
+
+    repo = _repo(tmp_path)
+    (repo / "src" / "alpha.py").write_text("A = 2\n", encoding="utf-8")
+    monkeypatch.setattr(
+        covering, "covering_tests_within",
+        lambda *_: ["tests/test_alpha.py", "frontend/src/a.test.ts"])
+    screen: list[str] = []
+    monkeypatch.setattr(
+        gate_changed, "_run_js", lambda _dir, rel: screen.append(rel) or 0)
+    python: list[list[str]] = []
+    assert gate_changed.run(
+        repo, pytest_main=lambda argv, **_: python.append(argv) or 0) == 0
+    assert screen == ["frontend/src/a.test.ts"]
+    assert python == [["-q", "tests/test_alpha.py"]]
