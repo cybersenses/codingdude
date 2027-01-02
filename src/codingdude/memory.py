@@ -27,6 +27,7 @@ import re
 from pydantic_ai.toolsets import FunctionToolset
 
 from .db import utc_now_iso as _now
+from .project_key import project_key
 
 _DUPLICATE_JACCARD = 0.8
 
@@ -55,12 +56,13 @@ class MemoryStore:
         (paraphrase-tolerant). Scope-aware: only global entries or entries
         in `workdir` can be duplicates. For solutions only the problem
         section is compared — the Solution half is expected to differ (R49)."""
+        project = project_key(workdir) if workdir else workdir
         tokens = _tokens(content)
         out = []
         for r in self.all_entries():
             if r['kind'] != kind:
                 continue
-            if r['scope'] != 'global' and r['workdir'] != workdir:
+            if r['scope'] != 'global' and r['workdir'] != project:
                 continue
             text = r['content']
             if kind == 'solution':
@@ -80,7 +82,7 @@ class MemoryStore:
         cur = self._db._conn.execute(
             'INSERT INTO memory (scope, workdir, content, kind, created_at)'
             ' VALUES (?, ?, ?, ?, ?)',
-            (scope, workdir if scope == 'workdir' else None, content.strip(),
+            (scope, project_key(workdir) if workdir and scope == 'workdir' else None, content.strip(),
              kind, _now()),
         )
         self._db._conn.commit()
@@ -100,7 +102,7 @@ class MemoryStore:
             'SELECT id, scope, workdir, content, kind, created_at FROM memory'
             " WHERE kind = 'solution' AND (scope = 'global' OR workdir = ?)"
             ' ORDER BY created_at DESC LIMIT ?',
-            (workdir, limit),
+            (project_key(workdir) if workdir else workdir, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -137,7 +139,7 @@ class MemoryStore:
         rows = self._db._conn.execute(
             'SELECT id, scope, workdir, content, kind, created_at FROM memory'
             " WHERE scope = 'global' OR workdir = ?",
-            (workdir,),
+            (project_key(workdir) if workdir else workdir,),
         ).fetchall()
         if kind is not None:
             rows = [r for r in rows if r['kind'] == kind]
@@ -168,7 +170,7 @@ class MemoryStore:
         rows = self._db._conn.execute(
             'SELECT content, kind FROM memory'
             " WHERE scope = 'global' OR workdir = ?",
-            (workdir,),
+            (project_key(workdir) if workdir else workdir,),
         ).fetchall()
         if kind is not None:
             rows = [r for r in rows if r['kind'] == kind]

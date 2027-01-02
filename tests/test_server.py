@@ -376,7 +376,7 @@ def test_run_alive_watchdog_probe(server, tmp_path):
     time.sleep(3)
     alive = httpx.get(f'{base}/runs/{run_id}/alive', headers=auth(), timeout=10)
     assert alive.status_code == 200
-    assert alive.json() == {'alive': True}
+    assert alive.json() == {'alive': True, 'prompt': 'ponder'}
 
     app.state.channels[run_id].worker.kill()
     app.state.channels[run_id].worker.wait(timeout=10)
@@ -481,7 +481,7 @@ def test_sse_reattach_mid_run(server, tmp_path):
 
     # Probe says the run is still alive → the UI should reattach, not conclude.
     alive = httpx.get(f'{base}/runs/{run_id}/alive', headers=auth(), timeout=10)
-    assert alive.json() == {'alive': True}
+    assert alive.json() == {'alive': True, 'prompt': 'ponder'}
 
     # Reattach: a second consumer gets the stream and receives the terminal
     # event once the run ends (cancelled below mid-sleep).
@@ -1094,3 +1094,111 @@ def test_failed_run_records_nonzero_exit_code(server, tmp_path):
         time.sleep(0.3)
     assert row.get('status') == 'failed', row
     assert row.get('exit_code') == 1, row
+
+
+def _git_project(path: Path) -> Path:
+    import subprocess
+
+    path.mkdir()
+    (path / 'shared.txt').write_text('base\n', encoding='utf-8')
+    for args in (['init', '-b', 'main'], ['config', 'user.name', 't'],
+                 ['config', 'user.email', 't@t'], ['add', '.'], ['commit', '-m', 'init']):
+        subprocess.run(['git', *args], cwd=path, check=True, capture_output=True)
+    return path
+
+
+def _start(base, session_id, **body):
+    return httpx.post(f'{base}/sessions/{session_id}/runs', json=body, headers=auth(), timeout=60)
+
+
+def _until(what, timeout=45):
+    deadline = time.monotonic() + timeout
+    while not (value := what()):
+        assert time.monotonic() < deadline, 'timed out'
+        time.sleep(0.1)
+    return value
+
+
+def test_two_sessions_change_the_same_file_at_the_same_time(server, tmp_path):
+    """#504: both live at once, both write shared.txt, neither sees the other's."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    app, base = server
+    project = _git_project(tmp_path / 'side')
+    ids = {word: create_session(base, project) for word in ('apple', 'pear')}
+    with ThreadPoolExecutor() as pool:  # the same moment
+        started = {word: r.json() for word, r in zip(ids, pool.map(
+            lambda w: _start(base, ids[w], prompt=f'write {w}', yolo=True,
+                             model='codingdude-test:side-by-side'), ids), strict=True)}
+    copies = [word for word in ids if started[word]['copy']]
+    assert len(copies) == 1, started
+    second, = copies
+    first, = set(ids) - {second}
+    copy = project / started[second]['copy']['path']
+
+    _until(lambda: (project / 'shared.txt').read_text().strip() == first
+           and (copy / 'shared.txt').read_text().strip() == second)
+    active = httpx.get(f'{base}/runs/active', headers=auth(), timeout=10).json()
+    assert {r['session_id'] for r in active} == set(ids.values())
+    (tmp_path / 'home' / 'go').touch()
+
+    for word in ids:
+        events = collect_sse(base, started[word]['run_id'])
+        said = ''.join(e.get('delta', '') for e in events)
+        assert events[-1]['type'] == 'RUN_FINISHED', events[-1]
+        assert word in said, said
+        assert ({*ids} - {word}).pop() not in said
+
+    # both still belong to the project, and only the second names a copy
+    listed = httpx.get(f'{base}/sessions', params={'workdir': str(project)},
+                       headers=auth(), timeout=10).json()
+    assert {s['session_id']: bool(s['copy']) for s in listed} == {
+        ids[first]: False, ids[second]: True}
+    # the panels show the session's own files
+    for word in ids:
+        got = httpx.get(f'{base}/sessions/{ids[word]}/file', params={'path': 'shared.txt'},
+                        headers=auth(), timeout=10).json()
+        assert got['content'].strip() == word
+
+
+def test_a_second_session_without_git_is_refused_and_frees_nothing(server, tmp_path):
+    app, base = server
+    plain = tmp_path / 'plain'
+    a, b = create_session(base, plain), create_session(base, plain)
+    run = _start(base, a, prompt='x', model='codingdude-test:sleep').json()['run_id']
+    refused = _start(base, b, prompt='x', model='codingdude-test:echo')
+    assert refused.status_code == 409 and 'another session' in refused.json()['detail']
+    httpx.delete(f'{base}/runs/{run}', headers=auth(), timeout=10)
+    assert _start(base, b, prompt='x', model='codingdude-test:echo').json()['copy'] is None
+
+
+def test_an_unused_copy_is_removed_after_its_run(server, tmp_path):
+    app, base = server
+    project = _git_project(tmp_path / 'unused')
+    a, b = create_session(base, project), create_session(base, project)
+    run = _start(base, a, prompt='x', model='codingdude-test:sleep').json()['run_id']
+    beside = _start(base, b, prompt='x', model='codingdude-test:echo').json()
+    copy = project / beside['copy']['path']
+    assert collect_sse(base, beside['run_id'])[-1]['type'] == 'RUN_FINISHED'
+    _until(lambda: not copy.exists())
+    httpx.delete(f'{base}/runs/{run}', headers=auth(), timeout=10)
+
+
+def test_active_runs_say_which_one_waits_and_events_are_numbered(server, tmp_path):
+    app, base = server
+    sid = create_session(base, tmp_path / 'waits')
+    run = _start(base, sid, prompt='ask me', model='codingdude-test:ask2').json()['run_id']
+
+    def waiting():
+        rows = httpx.get(f'{base}/runs/active', headers=auth(), timeout=10).json()
+        return next((r['waiting'] for r in rows if r['run_id'] == run), 'gone')
+
+    _until(lambda: waiting() == 'ask')
+    _answer(base, run, {'q-one?': 'a-one'})
+    _until(lambda: [e for e in app.state.channels[run].history
+                    if e['type'] == 'ASK_USER'][1:])
+    _answer(base, run, {'q-two?': 'a-two'})
+    _until(lambda: waiting() in ('', 'gone'))
+    with httpx.stream('GET', f'{base}/runs/{run}/events', headers=auth(), timeout=30) as r:
+        ids = [int(line[4:]) for line in r.iter_lines() if line.startswith('id: ')]
+    assert ids == list(range(1, len(ids) + 1)) and len(ids) > 4

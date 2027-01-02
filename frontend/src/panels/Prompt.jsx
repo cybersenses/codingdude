@@ -93,19 +93,22 @@ export function ModelPicker({ models, model, setModel }) {
 // otelView.ts so they can be tested without React.
 import { traceSwitchState } from '../otelView'
 
-export function Prompt({ onSend, disabled, running = false, suggestMode, setSuggestMode, fixLoop, setFixLoop, models, modelsError, model, setModel, yolo, setYolo, longRun, setLongRun, notify, toggleNotify, otel, setOtel, telemetry }) {
+export function Prompt({ sessionId, onSend, disabled, running = false, suggestMode, setSuggestMode, fixLoop, setFixLoop, models, modelsError, model, setModel, yolo, setYolo, longRun, setLongRun, notify, toggleNotify, otel, setOtel, telemetry }) {
   // R100: the trace switch is tri-state — `null` means this browser has never
   // touched it, so the config default decides; true/false are a real choice.
   const trace = traceSwitchState(otel, telemetry)
-  const [text, setText] = useState('')
+  // #504: one draft per session, so text typed for one is never sent to another.
+  const [drafts, setDrafts] = useState({}) // session_id -> { text, image }
+  const { text = '', image = null } = drafts[sessionId] || {} // image: {b64, name}
+  const setText = (value) => setDrafts((d) => ({ ...d, [sessionId]: { ...d[sessionId], text: value } }))
+  const setImage = (value) => setDrafts((d) => ({ ...d, [sessionId]: { ...d[sessionId], image: value } }))
   // R85 #317 (REQ-7): the composer prefill seam's composer half — panels
   // (wireframe implement buttons) call prefillComposer; this registration is
   // the only writer of the seam's setter slot, cleared on unmount.
   useEffect(() => {
     registerComposerPrefill(setText)
     return () => registerComposerPrefill(null)
-  }, [])
-  const [image, setImage] = useState(null) // {b64, name}
+  }, [sessionId])
   const [checklists, setChecklists] = useState(null) // null = picker not opened yet
   const fileRef = useRef(null)
   // notify state is owned by App (single source of truth, L13) and passed in.

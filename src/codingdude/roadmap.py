@@ -32,6 +32,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from .db import Database
 from .db import utc_now_iso as _now
 from .gh_mirror import GitHubMirror
+from .project_key import project_key
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +186,7 @@ class RoadmapStore:
                     'INSERT OR REPLACE INTO gh_mirror'
                     ' (workdir, kind, local_id, issue_number, created_at)'
                     ' VALUES (?, ?, ?, ?, ?)',
-                    (workdir, kind, local_id, n, _now()),
+                    (project_key(workdir), kind, local_id, n, _now()),
                 )
                 self.db._conn.commit()
                 logger.info('GitHub mirror: %s %s -> issue #%d', kind, local_id, n)
@@ -198,7 +199,7 @@ class RoadmapStore:
             row = self.db._conn.execute(
                 'SELECT issue_number FROM gh_mirror'
                 ' WHERE workdir = ? AND kind = ? AND local_id = ?',
-                (workdir, kind, str(local_id)),
+                (project_key(workdir), kind, str(local_id)),
             ).fetchone()
             if row is None:
                 return
@@ -216,7 +217,7 @@ class RoadmapStore:
             'SELECT * FROM roadmap_items WHERE workdir = ?'
             " ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1"
             " ELSE 2 END, id",
-            (workdir,),
+            (project_key(workdir),),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -225,7 +226,7 @@ class RoadmapStore:
         cur = self.db._conn.execute(
             'INSERT INTO roadmap_items (workdir, title, status, body, created_at, updated_at)'
             " VALUES (?, ?, 'open', ?, ?, ?)",
-            (workdir, title, body, now, now),
+            (project_key(workdir), title, body, now, now),
         )
         self.db._conn.commit()
         assert cur.lastrowid is not None
@@ -247,14 +248,14 @@ class RoadmapStore:
         if status is not None:
             rows = self.db._conn.execute(
                 'SELECT * FROM tickets WHERE workdir = ? AND status = ? ORDER BY id',
-                (workdir, status),
+                (project_key(workdir), status),
             ).fetchall()
         else:
             rows = self.db._conn.execute(
                 'SELECT * FROM tickets WHERE workdir = ?'
                 " ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'in_progress' THEN 1"
                 " ELSE 2 END, id",
-                (workdir,),
+                (project_key(workdir),),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -267,7 +268,7 @@ class RoadmapStore:
             'INSERT INTO tickets (workdir, title, status, body, blocked_by, roadmap_id,'
             ' created_at, updated_at)'
             " VALUES (?, ?, 'todo', ?, ?, ?, ?, ?)",
-            (workdir, title, body, blocked_by, roadmap_id, now, now),
+            (project_key(workdir), title, body, blocked_by, roadmap_id, now, now),
         )
         self.db._conn.commit()
         assert cur.lastrowid is not None
@@ -296,7 +297,7 @@ class RoadmapStore:
     def list_decisions(self, workdir: str) -> list[dict]:
         rows = self.db._conn.execute(
             'SELECT * FROM design_decisions WHERE workdir = ? ORDER BY id DESC',
-            (workdir,),
+            (project_key(workdir),),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -305,7 +306,7 @@ class RoadmapStore:
         cur = self.db._conn.execute(
             'INSERT INTO design_decisions (workdir, title, body, created_at, updated_at)'
             ' VALUES (?, ?, ?, ?, ?)',
-            (workdir, title, body, now, now),
+            (project_key(workdir), title, body, now, now),
         )
         self.db._conn.commit()
         assert cur.lastrowid is not None
@@ -324,7 +325,7 @@ class RoadmapStore:
             'SELECT * FROM prds WHERE workdir = ?'
             " ORDER BY CASE status WHEN 'draft' THEN 0 WHEN 'active' THEN 1"
             " WHEN 'delivered' THEN 2 WHEN 'sunset' THEN 3 ELSE 4 END, id",
-            (workdir,),
+            (project_key(workdir),),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -335,7 +336,7 @@ class RoadmapStore:
         cur = self.db._conn.execute(
             'INSERT INTO prds (workdir, title, status, body, created_at, updated_at)'
             ' VALUES (?, ?, ?, ?, ?, ?)',
-            (workdir, title, status, body, now, now),
+            (project_key(workdir), title, status, body, now, now),
         )
         self.db._conn.commit()
         if cur.lastrowid is None:  # pragma: no cover - INSERT always sets it
@@ -349,7 +350,7 @@ class RoadmapStore:
         # Traceability: designs keep their bodies; the link is severed, not dangled.
         self.db._conn.execute(
             'UPDATE tech_designs SET prd_id = NULL WHERE workdir = ? AND prd_id = ?',
-            (workdir, prd_id),
+            (project_key(workdir), prd_id),
         )
         return self._delete('prds', workdir, prd_id)
 
@@ -360,7 +361,7 @@ class RoadmapStore:
             'SELECT * FROM tech_designs WHERE workdir = ?'
             " ORDER BY CASE status WHEN 'draft' THEN 0 WHEN 'approved' THEN 1"
             " WHEN 'delivered' THEN 2 WHEN 'superseded' THEN 3 ELSE 4 END, id",
-            (workdir,),
+            (project_key(workdir),),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -372,7 +373,7 @@ class RoadmapStore:
         cur = self.db._conn.execute(
             'INSERT INTO tech_designs (workdir, title, status, body, prd_id,'
             ' created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (workdir, title, status, body, prd_id, now, now),
+            (project_key(workdir), title, status, body, prd_id, now, now),
         )
         self.db._conn.commit()
         if cur.lastrowid is None:  # pragma: no cover - INSERT always sets it
@@ -392,7 +393,7 @@ class RoadmapStore:
             return False
         names = list(fields)
         assignments = ', '.join(f'{name} = ?' for name in names)
-        params = [fields[name] for name in names] + [_now(), row_id, workdir]
+        params = [fields[name] for name in names] + [_now(), row_id, project_key(workdir)]
         cur = self.db._conn.execute(
             f'UPDATE {table} SET {assignments}, updated_at = ? WHERE id = ? AND workdir = ?',
             params,
@@ -402,7 +403,7 @@ class RoadmapStore:
 
     def _delete(self, table: str, workdir: str, row_id: int) -> bool:
         cur = self.db._conn.execute(
-            f'DELETE FROM {table} WHERE id = ? AND workdir = ?', (row_id, workdir)
+            f'DELETE FROM {table} WHERE id = ? AND workdir = ?', (row_id, project_key(workdir))
         )
         self.db._conn.commit()
         return cur.rowcount > 0

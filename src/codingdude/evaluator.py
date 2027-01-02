@@ -40,6 +40,7 @@ from .ast_tools import reading_tools
 from .db import Database
 from .errors import failure_text
 from .execution import CONSOLIDATION_TRIGGER, NO_VERDICT, ExecutionStore, content_tree
+from .project_key import project_key
 from .tools import run_captured
 from .worktrees import WorktreeError, branch_worktree, existing_worktree
 
@@ -99,7 +100,7 @@ def resolve_evaluator_from_config(config, model_resolver=None):
 def _ticket_contract(db: Database, workdir: str, ticket_id: int) -> str:
     row = db._conn.execute(
         'SELECT title, body FROM tickets WHERE id = ? AND workdir = ?',
-        (ticket_id, workdir),
+        (ticket_id, project_key(workdir)),
     ).fetchone()
     if row is None:
         return f'(ticket #{ticket_id} not found)'

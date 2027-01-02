@@ -33,6 +33,7 @@ from pathlib import Path
 from pydantic_ai import FunctionToolset
 
 from .db import utc_now_iso as _now
+from .project_key import project_key
 from .roadmap import RoadmapStore
 
 
@@ -203,7 +204,8 @@ class ExecutionStore:
 
     def __init__(self, db, workdir: str, stale_after_s: int = 900):
         self.db = db
-        self.workdir = workdir
+        self.workdir = workdir  # where the files are
+        self.project = project_key(workdir)  # whose rows they are (#504)
         self.stale_after_s = stale_after_s
 
     def claim(
@@ -222,7 +224,7 @@ class ExecutionStore:
             "SELECT * FROM ticket_execution"
             " WHERE ticket_id = ? AND workdir = ? AND status = 'claimed'"
             ' ORDER BY id DESC LIMIT 1',
-            (ticket_id, self.workdir),
+            (ticket_id, self.project),
         ).fetchone()
         if live is not None and live['session_id'] != session_id:
             run_status = self._newest_run_status(live['session_id'])
@@ -261,7 +263,7 @@ class ExecutionStore:
             " VALUES (?, ?, ?, 'claimed', ?, ?, ?, ?, ?)",
             (
                 ticket_id,
-                self.workdir,
+                self.project,
                 session_id,
                 json.dumps(plan_steps or []),
                 json.dumps(
@@ -306,7 +308,7 @@ class ExecutionStore:
             " VALUES (?, ?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?)",
             (
                 live['ticket_id'],
-                self.workdir,
+                self.project,
                 session_id,
                 live['plan_json'],
                 live['steps_json'],
@@ -323,7 +325,7 @@ class ExecutionStore:
     def heartbeat(self, attempt_id: int) -> None:
         cur = self.db._conn.execute(
             'UPDATE ticket_execution SET heartbeat_at = ? WHERE id = ? AND workdir = ?',
-            (_now(), attempt_id, self.workdir),
+            (_now(), attempt_id, self.project),
         )
         self.db._conn.commit()
         if cur.rowcount == 0:
@@ -357,7 +359,7 @@ class ExecutionStore:
         self.db._conn.execute(
             "UPDATE tickets SET status = 'in_progress', updated_at = ?"
             ' WHERE id = ? AND workdir = ? AND status != \'done\'',
-            (_now(), attempt['ticket_id'], self.workdir),
+            (_now(), attempt['ticket_id'], self.project),
         )
         self.db._conn.commit()
         return steps[index]
@@ -385,7 +387,7 @@ class ExecutionStore:
         rows = self.db._conn.execute(
             'SELECT * FROM ticket_execution WHERE ticket_id = ? AND workdir = ?'
             ' ORDER BY id',
-            (ticket_id, self.workdir),
+            (ticket_id, self.project),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -393,7 +395,7 @@ class ExecutionStore:
         row = self.db._conn.execute(
             'SELECT * FROM ticket_execution WHERE ticket_id = ? AND workdir = ?'
             ' ORDER BY id DESC LIMIT 1',
-            (ticket_id, self.workdir),
+            (ticket_id, self.project),
         ).fetchone()
         return dict(row) if row else None
 
@@ -405,7 +407,7 @@ class ExecutionStore:
         rows = self.db._conn.execute(
             "SELECT * FROM ticket_execution"
             ' WHERE workdir = ? AND status = \'claimed\' ORDER BY id',
-            (self.workdir,),
+            (self.project,),
         ).fetchall()
         out = []
         for r in rows:
@@ -439,7 +441,7 @@ class ExecutionStore:
             "SELECT * FROM ticket_execution"
             " WHERE session_id = ? AND workdir = ? AND status = 'claimed'"
             ' ORDER BY id',
-            (session_id, self.workdir),
+            (session_id, self.project),
         ).fetchall()
         for r in rows:
             for i, s in enumerate(json.loads(r['steps_json'])):
@@ -460,7 +462,7 @@ class ExecutionStore:
         tid = nxt['ticket_id']
         row = self.db._conn.execute(
             'SELECT title, body FROM tickets WHERE id = ? AND workdir = ?',
-            (tid, self.workdir),
+            (tid, self.project),
         ).fetchone()
         title = row['title'] if row else f'ticket #{tid}'
         function = nxt.get('function') or 'main'
@@ -522,7 +524,7 @@ class ExecutionStore:
         self.db._conn.execute(
             'UPDATE ticket_execution SET waivers_json = ?'
             ' WHERE id = ? AND workdir = ?',
-            (json.dumps(waivers), attempt_id, self.workdir),
+            (json.dumps(waivers), attempt_id, self.project),
         )
         self.db._conn.commit()
         return waivers
@@ -546,7 +548,7 @@ class ExecutionStore:
         self.db._conn.execute(
             'UPDATE ticket_execution SET evaluations_json = ?'
             ' WHERE id = ? AND workdir = ?',
-            (json.dumps(evaluations), attempt_id, self.workdir),
+            (json.dumps(evaluations), attempt_id, self.project),
         )
         self.db._conn.commit()
 
@@ -612,7 +614,7 @@ class ExecutionStore:
         row = self.db._conn.execute(
             "SELECT id FROM ticket_execution WHERE session_id = ?"
             " AND workdir = ? AND status = 'claimed' ORDER BY id DESC LIMIT 1",
-            (session_id, self.workdir),
+            (session_id, self.project),
         ).fetchone()
         return row['id'] if row else None
 
@@ -708,7 +710,7 @@ class ExecutionStore:
     def _by_id(self, attempt_id: int) -> dict | None:
         row = self.db._conn.execute(
             'SELECT * FROM ticket_execution WHERE id = ? AND workdir = ?',
-            (attempt_id, self.workdir),
+            (attempt_id, self.project),
         ).fetchone()
         return dict(row) if row else None
 

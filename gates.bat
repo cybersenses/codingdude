@@ -23,10 +23,19 @@ cd /d "%~dp0"
 
 where uv >nul 2>nul || (echo [gates] uv not found - run setup-codingdude.bat first & exit /b 1)
 
+rem #504: one gates run at a time on this PC; a second one waits here.
+rem Not in a ( ) block: a bare "exit /b" there loses the code, and a red run
+rem would end as green.
+if defined CODEDUDE_GATES_HELD goto gates
+uv run python tools\gate_lock.py "%~f0" %*
+exit /b %ERRORLEVEL%
+
+:gates
+
 echo [gates] ruff ...
-uv run ruff check src tests tools bench.py || exit /b 1
+uv run ruff check src tests tools bench.py || goto failed
 echo [gates] mypy ...
-uv run mypy || exit /b 1
+uv run mypy || goto failed
 rem #503/#506: tools/gate_pytest.py owns the pytest invocation - the full suite on
 rem PYTEST_WORKERS workers (default 4), named test files serially.
 rem #496: with no arguments the local gate is the cheap one - ruff, mypy and the
@@ -47,3 +56,6 @@ exit /b %ERRORLEVEL%
 echo [gates] pytest %* ...
 uv run python tools\gate_pytest.py %*
 exit /b %ERRORLEVEL%
+
+:failed
+exit /b 1

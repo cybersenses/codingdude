@@ -284,6 +284,9 @@ def _app_with_fake_popen(tmp_path, monkeypatch):
             def terminate(self):
                 return None
 
+            def wait(self, timeout=None):
+                return 0
+
         return Worker()
 
     # Patch the server module's reference, never the shared subprocess module.

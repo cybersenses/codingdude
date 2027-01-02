@@ -30,6 +30,8 @@ from pathlib import Path
 
 from pydantic_ai import mcp
 
+from .project_key import project_root
+
 
 def _load_config_file(path: Path) -> dict:
     if not path.exists():
@@ -45,7 +47,7 @@ def _load_config_file(path: Path) -> dict:
 def merged_mcp_config(home: Path, workdir: Path) -> dict:
     """Global config overlaid by the project config (project wins per name)."""
     merged = _load_config_file(home / 'mcp.json')
-    project = _load_config_file(workdir / '.codingdude' / 'mcp.json')
+    project = _load_config_file(project_root(workdir) / '.codingdude' / 'mcp.json')
     merged['mcpServers'].update(project['mcpServers'])
     # Project `enabled` overrides a global `disabled` for that server (M8).
     merged['disabled'] = sorted(

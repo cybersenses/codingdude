@@ -32,6 +32,7 @@ import logging
 import typing
 from pathlib import Path
 
+from .project_key import project_key
 from .tools import skip_parts
 
 if typing.TYPE_CHECKING:
@@ -160,7 +161,7 @@ def onboarding_needed(store: MemoryStore, workdir: str | Path) -> bool:
     failure answers False — "do not nudge" — rather than True, so a transient
     error cannot push the agent into an onboarding flow it does not need.
     """
-    wd = str(workdir)
+    wd = project_key(str(workdir))
     try:
         entries = store.all_entries()
     except Exception as exc:  # noqa: BLE001 - onboarding must never block a run

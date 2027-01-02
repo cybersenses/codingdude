@@ -6,6 +6,28 @@ current state at each handoff; keep it concise and free of personal data
 
 ## Current state
 
+**Start here, 2027-01-02 (#506, #504).** Built by Claude in the cloud, at the
+user's request, on branch `claude/project-thread-aml3oe`:
+
+- **#506** `remove_worktree` prunes after its own file removal too, so git's
+  worktree list and the branch are clean whichever way the files went
+  (`tests/test_worktrees.py`).
+- **#504, files** the first live run in a project has the project folder. A run
+  of another session that starts beside it gets its own copy,
+  `.codingdude-worktrees/session-<id>` on branch `codingdude/session-<id>`, from
+  the last commit (`session_copies.py`). Tickets, notes and memory stay with the
+  project (`project_key.py`). The server removes a copy only when it holds no
+  unsaved and no unmerged work. Without a git commit to copy, the second run is
+  refused (`tests/test_session_copies.py`, `tests/test_server.py`).
+- **#504, screen** every session has its own run state and event stream
+  (`frontend/src/sessionRuns.ts`, `frontend/src/store/useSessionRuns.js`). The
+  session list shows `working` or `needs you`, and the chat names the copy.
+- **#504, gates** two `gates.bat` runs on one PC wait for each other
+  (`tools/gate_lock.py`); the lock ends with its process.
+
+Both tickets are still open: the user closes them after the evaluator's PASS.
+Next: #505, a message to a working session.
+
 **Start here, 2026-01-01 (batch 2).** Branch `codingdude/r118-506-edit-read-gate`
 (one branch, one PR) carries R118 items **#506**, **#512**, **#513** and
 **#514**:

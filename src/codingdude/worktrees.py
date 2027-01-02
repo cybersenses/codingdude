@@ -32,9 +32,9 @@ from pathlib import Path
 
 from pydantic_ai.toolsets import FunctionToolset
 
+from .project_key import SESSION_PREFIX, WORKTREE_DIRNAME
 from .tools import scrubbed_env
 
-WORKTREE_DIRNAME = '.codingdude-worktrees'
 BRANCH_PREFIX = 'codingdude/'
 
 
@@ -121,13 +121,15 @@ def remove_worktree(workdir: Path, name: str) -> None:
     path = workdir / WORKTREE_DIRNAME / name
     if path.exists():
         _git(workdir, 'worktree', 'remove', '--force', str(path), check=False)
-        _git(workdir, 'worktree', 'prune', check=False)
     if path.exists():
         # Git for Windows stops at a path past 260 characters, common in an
         # installed environment, when it has already forgotten the worktree.
         target = str(path.resolve())
         shutil.rmtree('\\\\?\\' + target if os.name == 'nt' else target,
                       ignore_errors=True)
+    # Last, whichever way the files went: git names a worktree until its folder
+    # is gone and pruned, and refuses to delete a branch it still names (#506).
+    _git(workdir, 'worktree', 'prune', check=False)
     _git(workdir, 'branch', '-D', f'{BRANCH_PREFIX}{name}', check=False)
 
 
@@ -195,7 +197,8 @@ def leftover_worktrees(workdir: Path) -> list[str]:
                 rel = path.relative_to(root)
             except ValueError:
                 continue
-            if rel.parts and path.is_dir():
+            if (rel.parts and path.is_dir()
+                    and not rel.parts[0].startswith(SESSION_PREFIX)):
                 names.append(rel.parts[0])
     return sorted(set(names))
 
@@ -257,6 +260,9 @@ def build_worktree_toolset(workdir: Path, approvals=None) -> FunctionToolset:
     async def worktree_remove(name: str) -> str:
         """Remove `.codingdude-worktrees/<name>` and its branch in one call
         (gated like create; the one call for a copy a crash left behind)."""
+        if name.startswith(SESSION_PREFIX):
+            return (f'error: {name} is the copy another session works in; '
+                    'CodingDude removes it when its work is merged')
         if approvals is not None:
             from .approvals import DENIED, NEEDS_GATE
             from .tools import _resolve_gate

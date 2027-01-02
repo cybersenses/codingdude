@@ -42,6 +42,8 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, WrapperToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
+from .project_key import project_root
+
 AGENT_STOP_NAME = 'AGENT_STOP'
 STEER_NAME = 'STEER.md'
 
@@ -61,8 +63,10 @@ class OperatorHalt(Exception):
 
 
 def stop_requested(workdir: Path) -> bool:
-    """True when the AGENT_STOP kill-switch file exists at the workdir root."""
-    return (workdir / AGENT_STOP_NAME).exists()
+    """True when the AGENT_STOP kill-switch file exists at the workdir root, or
+    for a session in its own copy (#504) at the root of the project."""
+    return any((root / AGENT_STOP_NAME).exists()
+               for root in (workdir, project_root(workdir)))
 
 
 def peek_steer(workdir: Path) -> str:

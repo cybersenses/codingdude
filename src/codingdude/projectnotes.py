@@ -24,6 +24,8 @@ import json
 
 from pydantic_ai.toolsets import FunctionToolset
 
+from .project_key import project_key
+
 
 class ProjectNoteStore:
     """SQLite-backed durable guidance notes per project."""
@@ -36,7 +38,7 @@ class ProjectNoteStore:
         cur = self._db._conn.execute(
             'INSERT INTO project_notes (workdir, content, status, created_at)'
             " VALUES (?, ?, 'open', ?)",
-            (workdir, content.strip(), _now()),
+            (project_key(workdir), content.strip(), _now()),
         )
         self._db._conn.commit()
         return cur.lastrowid or 0
@@ -48,7 +50,7 @@ class ProjectNoteStore:
         )
         if not include_resolved:
             sql += " AND status = 'open'"
-        rows = self._db._conn.execute(sql + ' ORDER BY id', (workdir,)).fetchall()
+        rows = self._db._conn.execute(sql + ' ORDER BY id', (project_key(workdir),)).fetchall()
         return [dict(r) for r in rows]
 
     def resolve(self, note_id: int) -> bool:

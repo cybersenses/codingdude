@@ -41,7 +41,7 @@ function CiteLink({ href, children }) {
 
 // R59 P0: moved verbatim out of App.jsx. Becomes the `chat` panel in P1; the
 // prompt row is a separate panel (Prompt.jsx).
-export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing, loadProblems = [], takeovers = [] }) {
+export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggestMode, onEditRevert, runId, changedNothing, loadProblems = [], takeovers = [], copy = null }) {
   // R67 #254: stick-to-bottom autoscroll. The old bottomRef.scrollIntoView()
   // fired on EVERY messages change - i.e. on every streaming delta - and
   // yanked the scroller to the bottom no matter where the user had scrolled
@@ -66,6 +66,13 @@ export function Chat({ messages, streaming, onStop, onDecide, sessionId, suggest
   }, [messages])
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {copy && (
+        <div role="note" className="border-b border-line bg-accent/10 px-4 py-1.5 text-xs text-ink-muted">
+          Another session was working in this project, so this one has its own copy, starting from your
+          last commit: <code className="break-all">{copy.path}</code>. To bring its work back, ask for
+          branch <code className="break-all">{copy.branch}</code> to be committed and merged.
+        </div>
+      )}
       <div ref={scrollRef} onScroll={onScroll} className="flex-1 space-y-3 overflow-y-auto p-4">
         {messages.map((m, i) => (
           <div key={i} className={m.role === 'user' ? 'text-right' : ''}>

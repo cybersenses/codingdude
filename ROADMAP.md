@@ -2431,6 +2431,11 @@ Tickets only. Nothing is built yet.
 - **#506** a worktree or branch copy outside the project folder is refused naming the project folder; agent-created sandbox copies are removed on the run exit path (success, abort, error); a crash leftover is listed on the next start and removed with `worktree_remove(name)` in one call. Tests: `tests/test_worktrees.py`, `tests/test_delegate_branch.py`, `tests/test_sandbox.py`.
 - **Project rule (user):** never run the full test suite on this PC — GitHub CI runs it once. Local gate is `gates.bat` with no arguments; `gates.bat --full` is not run here.
 
+**Built (2027-01-02, branch `claude/project-thread-aml3oe`), not closed yet:**
+
+- **#506** `remove_worktree` runs `git worktree prune` after the fallback file removal, before it deletes the branch. Tests: `tests/test_worktrees.py`.
+- **#504** sessions side by side: a second live run in a project gets its own copy and branch (`session_copies.py`), its rows stay under the project (`project_key.py`), the screen keeps run, status, questions and stream per session (`sessionRuns.ts`, `useSessionRuns.js`), and two `gates.bat` runs wait for each other (`tools/gate_lock.py`). Tests: `tests/test_session_copies.py`, `tests/test_server.py`, `tests/test_gate_lock.py`, `frontend/src/sessionRuns.test.ts`.
+
 **Fix round 2 (2026-01-02, same branch):**
 
 - **#506** clean-up compares a copy with the commit it was created from (`metadata['copied_from']`), not with `main`, so a copy cut from a `codingdude/...` branch is removed when it has no work of its own; `out_of_project_copy` tokenises quote-aware (a quoted path with spaces is one path, backslashes kept). Tests: `tests/test_sandbox.py`, `tests/test_shell_waste.py`.
