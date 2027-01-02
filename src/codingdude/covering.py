@@ -567,6 +567,20 @@ def test_argv(workdir: Path, rel: str) -> list[str]:
     return pytest_argv(workdir, [rel])
 
 
+def test_folder(workdir: Path, rel: str) -> Path:
+    """Where the command for one test file runs.
+
+    A JS/TS test runs in the nearest folder above it with a `package.json`: in a
+    project with its screen in `frontend/`, the root has no runner at all (#507).
+    """
+    root = Path(workdir)
+    if Path(rel).suffix in _JS_TS_EXTS:
+        for parent in Path(rel).parents:
+            if (root / parent / 'package.json').is_file():
+                return root / parent
+    return root
+
+
 async def cover_files(
     workdir: Path, changed: Sequence[str],
     budget_seconds: float = COVER_BUDGET_SECONDS,
@@ -618,7 +632,8 @@ async def _cover_files(
     for rel in run_now:
         if ran and deadline - _now() <= 0:
             break
-        argv = test_argv(workdir, rel)
+        folder = test_folder(workdir, rel)
+        argv = test_argv(folder, (workdir / rel).relative_to(folder).as_posix())
         command = ' '.join(argv)
         started = _now()
         # The budget is the clock, not a file count: every file gets only what
@@ -626,7 +641,7 @@ async def _cover_files(
         # the check instead of one file running to the hard cap.
         allowed = min(float(COVER_TIMEOUT_SECONDS), deadline - started)
         captured = await run_captured(
-            argv, cwd=workdir, timeout=int(max(1.0, math.ceil(allowed))),
+            argv, cwd=folder, timeout=int(max(1.0, math.ceil(allowed))),
             env=covering_env(workdir),
         )
         remember_seconds(workdir, rel, _now() - started)

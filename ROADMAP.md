@@ -2436,6 +2436,10 @@ Tickets only. Nothing is built yet.
 - **#506** `remove_worktree` runs `git worktree prune` after the fallback file removal, before it deletes the branch. Tests: `tests/test_worktrees.py`.
 - **#504** sessions side by side: a second live run in a project gets its own copy and branch (`session_copies.py`), its rows stay under the project (`project_key.py`), the screen keeps run, status, questions and stream per session (`sessionRuns.ts`, `useSessionRuns.js`), and two `gates.bat` runs wait for each other (`tools/gate_lock.py`). Tests: `tests/test_session_copies.py`, `tests/test_server.py`, `tests/test_gate_lock.py`, `frontend/src/sessionRuns.test.ts`.
 
+**Built (2027-01-02, branch `claude/project-thread-nmlcvs`), not closed yet:**
+
+- **f #507** the short route: `finish_small_change` measures the change from git (`short_route.measure`: at most 3 source files and 100 source lines, no risky path), runs the quick check or the related tests, and records the content that passed; `git_push` takes that record in place of a recorded review. Closing a ticket still needs the evaluator's PASS or the user. A JS/TS test now runs in the folder of its `package.json`, also from `gates.bat`. Tests: `tests/test_short_route.py`, `tests/test_gate_changed.py`.
+
 **Fix round 2 (2026-01-02, same branch):**
 
 - **#506** clean-up compares a copy with the commit it was created from (`metadata['copied_from']`), not with `main`, so a copy cut from a `codingdude/...` branch is removed when it has no work of its own; `out_of_project_copy` tokenises quote-aware (a quoted path with spaces is one path, backslashes kept). Tests: `tests/test_sandbox.py`, `tests/test_shell_waste.py`.

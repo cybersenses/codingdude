@@ -97,3 +97,25 @@ def checks_block(workdir: Path) -> str:
         'than the work. Run it only when the user asks for it or a push '
         'needs it, and say in your summary when you did not run it.'
     )
+
+
+def short_route_block() -> str:
+    """How a small change skips the design and review rounds (#507).
+
+    The numbers are the ones `short_route.measure` enforces: the model may
+    expect a change to be small, only the code decides that it was.
+    """
+    from .short_route import MAX_FILES, MAX_LINES
+
+    return (
+        '\n\n## Small changes: the short route\n'
+        f'- A change of at most {MAX_FILES} source files and {MAX_LINES} changed '
+        'lines, away from security, data, dependencies and the checks '
+        'themselves, goes: build, related tests, finish. No design round, no '
+        'reviewer or evaluator round, no milestone steps.\n'
+        '- When it is built, call finish_small_change. It measures the change '
+        'and runs the related tests, so do not run them yourself first. If it '
+        'answers "full route", take the normal steps.\n'
+        '- It does not close a ticket, and a push still needs the user.\n'
+        '- A review the user asks for is always done.'
+    )

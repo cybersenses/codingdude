@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Small changes
+
+- **The short route**: a small change is built, its related tests run, and it is
+  done, without a design or review round. CodingDude measures what is small;
+  anything bigger or about security, data or dependencies takes the normal
+  route.
+
 ### Chat
 
 - **Send a message while a session works**: no Stop needed. It waits in the

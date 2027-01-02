@@ -90,6 +90,15 @@ def related_tests(workdir: Path, changed: Sequence[str]) -> list[str]:
     return covering_tests(workdir, list(changed))
 
 
+def _run_js(workdir: Path, rel: str) -> int:
+    """One JS/TS test file, with the runner of the folder it belongs to."""
+    from codingdude.covering import test_argv, test_folder
+
+    folder = test_folder(workdir, rel)
+    argv = test_argv(folder, (workdir / rel).relative_to(folder).as_posix())
+    return subprocess.run(argv, cwd=folder).returncode  # nosec B603 - fixed argv
+
+
 def run(workdir: Path | None = None, pytest_main=None) -> int:
     workdir = Path(workdir or ROOT)
     changed = changed_files(workdir)
@@ -111,6 +120,15 @@ def run(workdir: Path | None = None, pytest_main=None) -> int:
     if len(transitive) > len(tests):
         print(f'[gates] {len(transitive) - len(tests)} covering test file(s) left for CI')
     print(f'[gates] pytest {len(tests)} covering test file(s) ...')
+    js = [t for t in tests if not t.endswith('.py')]
+    tests = [t for t in tests if t.endswith('.py')]
+    for rel in js:
+        # #507: pytest answers "not found" to a .ts file and runs nothing.
+        code = _run_js(workdir, rel)
+        if code:
+            return code
+    if not tests:
+        return 0
     argv = ['-q']
     workers_run = len(tests) > 5
     if workers_run:
