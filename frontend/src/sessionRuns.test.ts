@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import { describe, expect, it } from 'vitest'
 import {
-  IDLE_RUN, WAITING_ASK, WAITING_GATE, applyEvent, dropRestored, endRun, resumeRun, sessionStates,
+  IDLE_RUN, WAITING_ASK, WAITING_GATE, applyEvent, dropRestored, endRun, giveBack, queueMessage, resumeRun, sessionStates,
   startRun, turnsFrom, type SessionRun,
 } from './sessionRuns'
 
@@ -120,4 +120,50 @@ it('turnsFrom keeps tool calls with the answer they led to', () => {
     { role: 'user', text: 'q' },
     { role: 'assistant', text: 'done', toolEvents: [{ tool_name: 't', result: '{"a":1}' }] },
   ])
+})
+
+describe('a message to a working session (#505)', () => {
+  const working = play(startRun(IDLE_RUN, 'build it'), { type: 'TEXT_MESSAGE_CONTENT', delta: 'on it' })
+  const sent = queueMessage(working, { id: 'a', text: 'use tabs' })
+
+  it('waits once, then sits between what was said before and after it', () => {
+    const echoed = play(sent, { type: 'USER_MESSAGE', id: 'a', text: 'use tabs' })
+    expect(echoed.queued).toHaveLength(1)
+    const read = play(echoed, { type: 'USER_MESSAGE_READ', id: 'a', text: 'use tabs' },
+      { type: 'TEXT_MESSAGE_CONTENT', delta: 'tabs' })
+    expect(read.queued).toEqual([])
+    expect(read.messages.map((m) => m.text)).toEqual(['build it', 'on it', 'use tabs', 'tabs'])
+    expect(read.messages.map((m) => Boolean(m.streaming))).toEqual([false, false, false, true])
+    expect(play(read, { type: 'USER_MESSAGE', id: 'a', text: 'use tabs' }).queued).toEqual([])
+    expect(play(read, { type: 'USER_MESSAGE_READ', id: 'a', text: 'use tabs' }).messages).toHaveLength(4)
+  })
+
+  it('leaves no empty answer between two messages read together', () => {
+    const both = play(sent, { type: 'USER_MESSAGE', id: 'b', text: 'and docs' },
+      { type: 'USER_MESSAGE_READ', id: 'a', text: 'use tabs' },
+      { type: 'USER_MESSAGE_READ', id: 'b', text: 'and docs' })
+    expect(both.messages.map((m) => m.text)).toEqual(['build it', 'on it', 'use tabs', 'and docs', ''])
+  })
+
+  it('does not take away the question it did not answer', () => {
+    const asked = play(working, { type: 'ASK_USER', questions: [1] }, { type: 'USER_MESSAGE', id: 'a', text: 'x' })
+    expect(asked.status).toBe(WAITING_ASK)
+    expect(asked.messages[1].ask).toBeTruthy()
+  })
+
+  it('goes back to the message box on a stop, in order, with its picture', () => {
+    const two = queueMessage(sent, { id: 'b', text: 'see this', image: { b64: 'x' }, nextRun: true })
+    const stopped = play(two, { type: 'RUN_CANCELLED' })
+    expect(stopped).toMatchObject({ queued: [], returned: { text: 'use tabs\n\nsee this', image: { b64: 'x' } } })
+    expect(giveBack(two, 'a')).toMatchObject({ queued: [{ id: 'b' }], returned: { text: 'use tabs' } })
+  })
+
+  it('stays listed when the run ends first, until the run it starts is here', () => {
+    const over = play(queueMessage(sent, { id: 'b', text: 'two' }), { type: 'RUN_FINISHED' })
+    expect(over).toMatchObject({ streaming: false, returned: null })
+    expect(over.queued).toHaveLength(2)
+    const next = resumeRun(over, [{ role: 'user', text: 'build it' }], 'use tabs', 'r2')
+    expect(next.queued.map((q) => q.id)).toEqual(['b'])
+    expect(next.messages.map((m) => m.text)).toEqual(['build it', 'use tabs', ''])
+  })
 })

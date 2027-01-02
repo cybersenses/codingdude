@@ -28,7 +28,9 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -177,6 +179,24 @@ _WAITING = {
 }
 
 
+class RunIn(BaseModel):
+    prompt: str
+    model: str | None = None
+    yolo: bool = False
+    budget: float | None = None
+    fix_loop: bool = False
+    image_b64: str | None = None  # base64 data-URL payload (no prefix)
+    # #297 REQ-6: long-run work-mode level — per-run, opt-in, validated
+    # fail-fast (unknown levels are a 422, never a silent default).
+    long_run: Literal['assisted', 'unattended'] | None = None
+    # R100: per-run OTel recording. None = `[telemetry] enabled` decides;
+    # True/False is the chat panel's trace checkbox, forced either way.
+    telemetry: bool | None = None
+    # #505: with an id, a session that is working gets this as a message to the
+    # running agent. Without one, the new run replaces the running one.
+    message_id: str | None = None
+
+
 class RunChannel:
     """Bridges worker WebSocket events to SSE subscribers.
 
@@ -211,14 +231,56 @@ class RunChannel:
         self.prompt = ''
         self.waiting = ''            # 'ask' | 'gate' while it needs the user
         self.sent = 0                # events broadcast so far, the SSE ids
+        # #505: messages sent while this run works, until the agent stored them.
+        self.unread: dict[str, RunIn] = {}
+        self.closed = False          # takes no more messages
+        self.lock = threading.Lock() # a message and the run's end, one at a time
+        self.on_unread: Callable[[list[RunIn]], object] | None = None
 
     def live(self) -> bool:
         """Starting or working. A worker that delivered its terminal event is
         only finishing its own bookkeeping."""
-        return not self.saw_terminal() and (
+        return not self.closed and not self.saw_terminal() and (
             self.worker is None or self.worker.poll() is None)
 
+    def take(self, body: 'RunIn') -> bool:
+        """Hand a message to the working agent; False when the run is over.
+
+        An image needs a model chosen for it, so that message is not handed
+        over: it stays unread and becomes the next run.
+        """
+        with self.lock:
+            if not self.live():
+                return False
+            self.unread[body.message_id or ''] = body
+        message = {'type': 'USER_MESSAGE', 'id': body.message_id, 'text': body.prompt}
+        self.push({**message, 'next_run': bool(body.image_b64)})
+        if not body.image_b64:
+            self.send_to_worker(message)
+        return True
+
+    def _settle_messages(self, event: dict) -> None:
+        """Forget what the agent stored. What a finished or failed run never
+        read starts the next one; after a stop it goes back to the user."""
+        kind = event.get('type')
+        with self.lock:
+            if kind == 'USER_MESSAGE_STORED':
+                self.unread.pop(event.get('id', ''), None)
+            if kind not in TERMINAL_EVENTS or self.closed:
+                return
+            self.closed = True
+            left, self.unread = list(self.unread.values()), {}
+        if left and self.on_unread and kind in ('RUN_FINISHED', 'RUN_ERROR'):
+            # Starting a run can wait for the old worker: not on the event loop.
+            threading.Thread(target=self.on_unread, args=(left,), daemon=True).start()
+
+    def close(self) -> None:
+        """The user stopped this run: nothing sent from now on belongs to it."""
+        with self.lock:
+            self.closed, self.unread = True, {}
+
     def _broadcast(self, event: dict) -> None:
+        self._settle_messages(event)
         self.waiting = _WAITING.get(event.get('type', ''), self.waiting)
         self.sent += 1
         self.history.append(event)
@@ -645,6 +707,7 @@ def create_app(
         logging.getLogger('codingdude.server').info(
             'PROCESSES_RECONCILED orphaned=%s', orphaned)
     channels: dict[str, RunChannel] = {}
+    start_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
 
     @app.on_event('startup')
     async def _start_run_janitor() -> None:
@@ -772,20 +835,6 @@ def create_app(
             )
         return Path(raw).resolve()
 
-    class RunIn(BaseModel):
-        prompt: str
-        model: str | None = None
-        yolo: bool = False
-        budget: float | None = None
-        fix_loop: bool = False
-        image_b64: str | None = None  # base64 data-URL payload (no prefix)
-        # #297 REQ-6: long-run work-mode level — per-run, opt-in, validated
-        # fail-fast (unknown levels are a 422, never a silent default).
-        long_run: Literal['assisted', 'unattended'] | None = None
-        # R100: per-run OTel recording. None = `[telemetry] enabled` decides;
-        # True/False is the chat panel's trace checkbox, forced either way.
-        telemetry: bool | None = None
-
     def _session_files(session_id: str) -> str | None:
         """The folder a session's files are in: its own copy when it has one
         (#504), else the project. None when there is no such session."""
@@ -858,9 +907,19 @@ def create_app(
 
     @app.post('/sessions/{session_id}/runs')
     def start_run(session_id: str, body: RunIn, _: None = Depends(authorize)) -> dict:
+        # #505: "is it still working?" and "then start one" are one step, so two
+        # messages sent as a run ends cannot each start a run.
+        with start_locks[session_id]:
+            return _join_or_start(session_id, body)
+
+    def _join_or_start(session_id: str, body: RunIn) -> dict:
         workdir = db.session_workdir(session_id)
         if workdir is None:
             raise HTTPException(status_code=404, detail='no such session')
+        if body.message_id:
+            for working in list(channels.values()):
+                if working.session_id == session_id and working.take(body):
+                    return {'run_id': working.run_id, 'queued': True}
 
         # One live worker per session: a resume/redo supersedes the previous
         # run. Two live workers interleave trace/checkpoint/DB writes and the
@@ -888,6 +947,7 @@ def create_app(
             run_id = secrets.token_urlsafe(8)
         channel = RunChannel(run_id, session_id, channels)
         channel.prompt = body.prompt
+        channel.on_unread = lambda left: _start_unread(session_id, left)
         folder = _claim_folder(channel, Path(workdir))
         try:
             return _spawn_run(channel, folder, body)
@@ -895,6 +955,16 @@ def create_app(
             # A channel without a worker would hold the project folder forever.
             channels.pop(run_id, None)
             raise
+
+    def _start_unread(session_id: str, left: list[RunIn]) -> None:
+        """#505: messages a run ended without reading. The first starts the next
+        run, the others are messages to it."""
+        for body in left:
+            try:
+                start_run(session_id, body)
+            except Exception:  # noqa: BLE001 - the screen gives the text back
+                logging.getLogger('codingdude.server').exception(
+                    'UNREAD_MESSAGE_NOT_STARTED session=%s text=%r', session_id, body.prompt)
 
     def _claim_folder(channel: RunChannel, project: Path) -> Path:
         """The folder this run works in, and its channel registered as there.
@@ -2304,6 +2374,7 @@ def create_app(
         alive = channel.worker is not None and channel.worker.poll() is None
         logging.getLogger('codingdude.server').warning(
             'STOP_REQUESTED run=%s worker_pid=%s alive=%s', run_id, worker_pid, alive)
+        channel.close()
         if channel.worker and channel.worker.poll() is None:
             channel.worker.terminate()
         channel.push({'type': 'RUN_CANCELLED'})

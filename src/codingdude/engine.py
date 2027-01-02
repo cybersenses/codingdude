@@ -39,6 +39,7 @@ from .covering import CoverReport, covering_toolset, flush_covering
 from .db import Database
 from .errors import failure_text
 from .failover_fit import FitsOwnWindow
+from .inbox import Inbox
 from .load_check import import_problems, listed, new_problems
 from .operator_files import OperatorHalt
 from .project_key import project_root
@@ -853,6 +854,7 @@ class Engine:
         run_id: str | None = None,
         long_run: str | None = None,
         telemetry: bool | None = None,
+        inbox: Inbox | None = None,
     ) -> RunOutcome:
         """Flat orchestrator: each stage is a private method; no logic here."""
         if long_run is not None and long_run not in ('assisted', 'unattended'):
@@ -1016,13 +1018,14 @@ class Engine:
                     on_overflow=lambda exc: self._trim_after_overflow(
                         session_id, prepared, exc, traced,
                     ),
+                    inbox=inbox,
                 )
                 # #496/#502: the covering report reaches the agent before its
                 # answer stands, not after the run is over and nobody reads it.
                 result, covering_usages, covering_report = (
                     await self._covering_feedback(
                         result, agent_spec, session_id, prepared,
-                        traced, emit=emit, cp_holder=cp_holder,
+                        traced, emit=emit, cp_holder=cp_holder, inbox=inbox,
                     )
                 )
             except GateRequired as gate:
@@ -1926,7 +1929,7 @@ class Engine:
 
     async def _run_agent(self, agent, prompt, history, model_name, traced, cp_holder,
                          persist=None, stream: bool = True, usage_limits=None,
-                         cm=None, on_overflow=None):
+                         cm=None, on_overflow=None, inbox=None):
         """Drive one agent run; stream AG-UI deltas only when `stream` is set.
 
         History is snapshotted after every tool turn (self-review H7), so a
@@ -1967,7 +1970,7 @@ class Engine:
                 return await self._drive_agent(
                     agent, prompt, history or None, traced, cp_holder,
                     persist=persist, stream=stream, usage_limits=usage_limits,
-                    usage=usage,
+                    usage=usage, inbox=inbox,
                 )
         except Exception as exc:
             repeated = isinstance(exc, RepeatedAnswer)
@@ -1999,13 +2002,13 @@ class Engine:
                 None if _ends_with_pending_request(trimmed) else prompt,
                 trimmed or None, traced, cp_holder,
                 persist=persist, stream=stream, usage_limits=usage_limits,
-                usage=usage,
+                usage=usage, inbox=inbox,
                 model_settings={'thinking': False} if runaway else None,
             )
 
     async def _covering_feedback(
         self, result, agent_spec: AgentSpec, session_id: str,
-        prepared: PreparedRun, traced, *, emit=None, cp_holder=None,
+        prepared: PreparedRun, traced, *, emit=None, cp_holder=None, inbox=None,
     ):
         """The covering check's report, given to the agent before its answer
         stands (#496, #502).
@@ -2038,6 +2041,7 @@ class Engine:
                 on_overflow=lambda exc: self._trim_after_overflow(
                     session_id, prepared, exc, traced,
                 ),
+                inbox=inbox,
             )
             usages.append(result.usage)
             again = await flush_covering(agent_spec.toolsets)
@@ -2048,8 +2052,19 @@ class Engine:
 
     async def _drive_agent(self, agent, prompt, history, traced, cp_holder, *,
                            persist=None, stream: bool = True, usage_limits=None,
-                           usage=None, model_settings=None):
+                           usage=None, model_settings=None, inbox=None):
         """One pass of the agent loop; `_run_agent` owns retry and events."""
+        inbox = inbox if inbox is not None else Inbox()
+        try:
+            return await self._drive_with_inbox(
+                agent, prompt, history, traced, inbox, persist=persist,
+                stream=stream, usage_limits=usage_limits, usage=usage,
+                model_settings=model_settings)
+        finally:
+            inbox.detach()
+
+    async def _drive_with_inbox(self, agent, prompt, history, traced, inbox, *,
+                                persist, stream, usage_limits, usage, model_settings):
         from pydantic_ai.messages import (
             FunctionToolCallEvent,
             FunctionToolResultEvent,
@@ -2065,6 +2080,7 @@ class Engine:
         async with agent.iter(prompt, message_history=history or None,
                               usage_limits=usage_limits, usage=usage,
                               model_settings=model_settings) as run:
+            inbox.attach(run, history)
             async for node in run:
                 if agent.is_model_request_node(node):
                     if not stream:
@@ -2074,6 +2090,7 @@ class Engine:
                         thinking_limit(self._config.models, run.ctx.deps.model))
                     async with node.stream(run.ctx) as node_stream:
                         async for event in node_stream:
+                            inbox.tell_read(emit)
                             watch.see(event)
                             if isinstance(event, PartStartEvent) and isinstance(
                                 event.part, TextPart
@@ -2102,6 +2119,7 @@ class Engine:
                     # Persist incrementally so gates/stops/crashes keep history.
                     if persist is not None:
                         persist(run.all_messages())
+                    inbox.settle(emit)
                     if not stream:
                         continue
                     async with node.stream(run.ctx) as node_stream:

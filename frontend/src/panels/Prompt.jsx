@@ -93,7 +93,7 @@ export function ModelPicker({ models, model, setModel }) {
 // otelView.ts so they can be tested without React.
 import { traceSwitchState } from '../otelView'
 
-export function Prompt({ sessionId, onSend, disabled, running = false, suggestMode, setSuggestMode, fixLoop, setFixLoop, models, modelsError, model, setModel, yolo, setYolo, longRun, setLongRun, notify, toggleNotify, otel, setOtel, telemetry }) {
+export function Prompt({ sessionId, onSend, disabled, running = false, returned = null, onReturnedTaken, suggestMode, setSuggestMode, fixLoop, setFixLoop, models, modelsError, model, setModel, yolo, setYolo, longRun, setLongRun, notify, toggleNotify, otel, setOtel, telemetry }) {
   // R100: the trace switch is tri-state — `null` means this browser has never
   // touched it, so the config default decides; true/false are a real choice.
   const trace = traceSwitchState(otel, telemetry)
@@ -109,17 +109,26 @@ export function Prompt({ sessionId, onSend, disabled, running = false, suggestMo
     registerComposerPrefill(setText)
     return () => registerComposerPrefill(null)
   }, [sessionId])
+  // #505: what the agent had not read when it was stopped, before what is
+  // being typed now.
+  useEffect(() => {
+    if (!returned) return
+    setDrafts((d) => {
+      const typed = d[sessionId] || {}
+      const text = [returned.text, typed.text].filter(Boolean).join('\n\n')
+      return { ...d, [sessionId]: { text, image: typed.image || returned.image || null } }
+    })
+    onReturnedTaken()
+  }, [returned, sessionId]) // once per return
   const [checklists, setChecklists] = useState(null) // null = picker not opened yet
   const fileRef = useRef(null)
   // notify state is owned by App (single source of truth, L13) and passed in.
-  // #230: `disabled` has two causes — no session, or a run in flight. They are
-  // not interchangeable: "select a session" while the agent is working is a
-  // lie that invites the user to navigate away from a live run.
-  const placeholder = !disabled
-    ? 'describe the task… (Enter to send, Shift+Enter for newline)'
+  // #505: a working agent takes messages too; it reads them at its next step.
+  const placeholder = disabled
+    ? 'create or select a session first'
     : running
-      ? 'the agent is working — press Stop to interrupt…'
-      : 'create or select a session first'
+      ? 'the agent is working: what you send now, it reads at its next step…'
+      : 'describe the task… (Enter to send, Shift+Enter for newline)'
 
   // #93: checklist picker — load the list on first open, send a checklist run on pick.
   async function pickChecklist(name) {
@@ -283,7 +292,7 @@ export function Prompt({ sessionId, onSend, disabled, running = false, suggestMo
       <select
         className={`rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs ${longRun ? 'text-warning' : 'text-ink'}`}
         value={longRun}
-        disabled={disabled}
+        disabled={disabled || running}
         title="Long-run work mode for this run (per-run, resets to off): sandbox lane, durable resume, evidence gate, evaluator, publish cycle. assisted = still stops with one publish card at the end; unattended = publishes its branch + draft PR on its own. Composes with — but is NOT — the yolo approval switch. Merge/ready stays yours either way."
         aria-label="Long-run level"
         onChange={(e) => setLongRun(e.target.value)}

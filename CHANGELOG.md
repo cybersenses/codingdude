@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Chat
+
+- **Send a message while a session works**: no Stop needed. It waits in the
+  chat and the agent reads it at its next step. If the run ends first, it
+  starts the next one; after Stop it goes back into the message box.
+
 ### Settings
 
 - **Settings replaces the Config panel**: one line says whether CodingDude is

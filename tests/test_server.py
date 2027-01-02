@@ -1202,3 +1202,144 @@ def test_active_runs_say_which_one_waits_and_events_are_numbered(server, tmp_pat
     with httpx.stream('GET', f'{base}/runs/{run}/events', headers=auth(), timeout=30) as r:
         ids = [int(line[4:]) for line in r.iter_lines() if line.startswith('id: ')]
     assert ids == list(range(1, len(ids) + 1)) and len(ids) > 4
+
+
+# ---- #505: messages to a session that is working ----
+
+
+def _say(base, session_id, prompt, model='codingdude-test:listen', **body) -> dict:
+    """What the chat sends: a message id, so a working session is not replaced."""
+    r = httpx.post(
+        f'{base}/sessions/{session_id}/runs',
+        json={'prompt': prompt, 'model': model, 'message_id': f'id-{prompt}', **body},
+        headers=auth(), timeout=30)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _spoken(events) -> str:
+    return ''.join(e.get('delta', '') for e in events if e['type'] == 'TEXT_MESSAGE_CONTENT')
+
+
+def _next_run(base, old, timeout=20) -> str:
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        active = httpx.get(f'{base}/runs/active', headers=auth(), timeout=10).json()
+        fresh = [r['run_id'] for r in active if r['run_id'] != old]
+        if fresh:
+            return fresh[0]
+        time.sleep(0.05)
+    raise AssertionError('no follow-up run started')
+
+
+def _user_words(base, session_id) -> list[str]:
+    raw = httpx.get(f'{base}/sessions/{session_id}/messages', headers=auth(), timeout=10).json()
+    return [str(p['content']).split()[-1] for m in raw for p in m['parts']
+            if p['part_kind'] == 'user-prompt']
+
+
+def _wait_event(app, run_id, kind) -> None:
+    for _ in range(300):
+        if any(e['type'] == kind for e in list(app.state.channels[run_id].history)):
+            return
+        time.sleep(0.1)
+    raise AssertionError(f'{kind} never came')
+
+
+def test_message_reaches_the_working_run_without_stopping_it(server, tmp_path):
+    app, base = server
+    session_id = create_session(base, tmp_path / 'listen')
+    first = _say(base, session_id, 'hold')
+    assert 'queued' not in first
+    # One before the worker is even connected, one in the middle of its answer.
+    assert _say(base, session_id, 'early hold') == {'run_id': first['run_id'], 'queued': True}
+    _wait_event(app, first['run_id'], 'TEXT_MESSAGE_CONTENT')
+    assert _say(base, session_id, 'later')['queued'] is True
+    (tmp_path / 'home' / 'go').touch()
+    events = collect_sse(base, first['run_id'])
+    assert events[-1]['type'] == 'RUN_FINISHED'
+    assert _spoken(events).endswith('heard later')
+    assert [e['id'] for e in events if e['type'] == 'USER_MESSAGE_STORED'] == ['id-early hold', 'id-later']
+    assert _user_words(base, session_id) == ['hold', 'hold', 'later']
+
+
+def test_message_during_a_question_is_not_its_answer(server, tmp_path):
+    app, base = server
+    session_id = create_session(base, tmp_path / 'asks')
+    run_id = _say(base, session_id, 'start', model='codingdude-test:ask2')['run_id']
+    _wait_event(app, run_id, 'ASK_USER')
+    assert _say(base, session_id, 'a-one')['queued'] is True
+    time.sleep(1)
+    channel = app.state.channels[run_id]
+    assert channel.waiting == 'ask' and 'id-a-one' in channel.unread
+    for n, answer in enumerate(('a-one', 'a-two'), 1):
+        while sum(e['type'] == 'ASK_USER' for e in list(channel.history)) < n:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        httpx.post(f'{base}/runs/{run_id}/ask', json={'answers': {'q': answer}},
+                   headers=auth(), timeout=10)
+    events = collect_sse(base, run_id)
+    assert _spoken(events).endswith('ask2-ok')
+    assert _user_words(base, session_id) == ['start', 'a-one']
+
+
+def test_message_during_an_approval_does_not_approve(server, tmp_path):
+    app, base = server
+    session_id = create_session(base, tmp_path / 'gated')
+    run_id = _say(base, session_id, 'start', model='codingdude-test:gated')['run_id']
+    _wait_event(app, run_id, 'GATE_REQUEST')
+    _say(base, session_id, 'approve')
+    time.sleep(1)
+    assert app.state.channels[run_id].waiting == 'gate'
+    httpx.post(f'{base}/runs/{run_id}/approve', json={'decision': 'deny'},
+               headers=auth(), timeout=10)
+    events = collect_sse(base, run_id)
+    assert [e['decision'] for e in events if e['type'] == 'GATE_RESOLVED'] == ['deny']
+    assert _user_words(base, session_id) == ['start', 'approve']
+
+
+def test_messages_a_run_never_read_start_the_next_one(server, tmp_path):
+    """Too late for the agent, but the server had taken them: nobody else will
+    send them again."""
+    app, base = server
+    session_id = create_session(base, tmp_path / 'late')
+    run_id = _say(base, session_id, 'hold')['run_id']
+    _wait_event(app, run_id, 'TEXT_MESSAGE_CONTENT')
+    channel = app.state.channels[run_id]
+    channel.send_to_worker = lambda message: None  # the worker stopped listening
+    _say(base, session_id, 'one')
+    _say(base, session_id, 'two')
+    (tmp_path / 'home' / 'go').touch()
+    assert collect_sse(base, run_id)[-1]['type'] == 'RUN_FINISHED'
+    events = collect_sse(base, _next_run(base, run_id))
+    said = _spoken(events)
+    if not said.endswith('heard two'):  # 'two' came after that run's end as well
+        said += _spoken(collect_sse(base, _next_run(base, run_id)))
+    assert said.endswith('heard two')
+    assert _user_words(base, session_id) == ['hold', 'one', 'two']
+
+
+def test_message_with_an_image_waits_for_its_own_run(server, tmp_path):
+    app, base = server
+    session_id = create_session(base, tmp_path / 'picture')
+    run_id = _say(base, session_id, 'hold')['run_id']
+    _wait_event(app, run_id, 'TEXT_MESSAGE_CONTENT')
+    _say(base, session_id, 'look', image_b64='iVBORw0KGgo=')
+    (tmp_path / 'home' / 'go').touch()
+    assert 'look' not in _spoken(collect_sse(base, run_id))
+    assert _next_run(base, run_id)
+
+
+def test_stop_does_not_restart_with_waiting_messages(server, tmp_path):
+    app, base = server
+    session_id = create_session(base, tmp_path / 'stopped')
+    run_id = _say(base, session_id, 'hold')['run_id']
+    _wait_event(app, run_id, 'TEXT_MESSAGE_CONTENT')
+    _say(base, session_id, 'more')
+    httpx.delete(f'{base}/runs/{run_id}', headers=auth(), timeout=10)
+    # Sent right after Stop: a run of its own, not a message to the dying one.
+    (tmp_path / 'home' / 'go').touch()
+    after = _say(base, session_id, 'after')
+    assert after['run_id'] != run_id and 'queued' not in after
+    assert _spoken(collect_sse(base, after['run_id'])).endswith('heard after')
+    assert 'more' not in _user_words(base, session_id)
